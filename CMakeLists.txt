@@ -14,6 +14,7 @@ add_subdirectory(src/dom)
 # CSS parsing, selectors and the cascade
 add_subdirectory(src/style)
 add_subdirectory(src/layout)
+add_subdirectory(src/conc)
 # Window, input and the Vulkan surface hook
 add_subdirectory(src/platform)
 # Drawing commands shared by layout and the renderer

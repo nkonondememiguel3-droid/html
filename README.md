@@ -24,6 +24,8 @@ and a Vulkan 1.3 renderer draws it in a native window. Windows only for v1.
 ./scripts/run-example.ps1 layout_viewer                  # HTML/CSS drawn with Vulkan
 ./scripts/run-example.ps1 layout_viewer --dump 800       # element boxes at 800px
 ./scripts/run-example.ps1 layout_viewer --screenshot out.ppm 1100 720
+./scripts/run-example.ps1 conc_pages -Config Release     # parallel layout of 400 pages
+./scripts/run-example.ps1 conc_pages --pages 1000 --threads 4
 ```
 
 Or with CMake directly: `cmake --preset msvc`, `cmake --build --preset debug`,
@@ -36,6 +38,7 @@ Or with CMake directly: `cmake --preset msvc`, `cmake --build --preset debug`,
 | `src/dom/` | document tree over lexbor (`dom.h`, no lexbor types exposed): parsing, navigation, attributes, classes, id/class lookup, edits, dirty flags |
 | `src/style/` | CSS tokenizer, properties and shorthands, selectors, stylesheet parser, and the cascade engine (`style.h`): computed styles with incremental restyling |
 | `src/layout/` | box tree, block flow with margin collapsing, line breaking, inline-block, flexbox, positioning, paint order, hit testing (`layout.h`) |
+| `src/conc/` | Go-style concurrency: thread pool (`conc_go`), `conc_parallel_for`, wait groups, mutexes, channels, `conc_select` (`conc.h`) |
 | `src/platform/` | Win32 window, events, Vulkan surface hook (`plat.h`) |
 | `src/display_list/` | drawing commands (`display_list.h`) and their GPU encoding |
 | `src/render/` | Vulkan renderer (`render.h`, no Vulkan types exposed); headless mode for tests and screenshots |
@@ -134,3 +137,36 @@ callback (`layout_set_measurer`); module 6 plugs in real fonts. Not yet:
 floats, tables, grid, baseline alignment in flex, `vertical-align`,
 scrolling containers, incremental relayout (each change relays out the
 whole page: 2000 cards take about 23 ms in Release).
+
+## Concurrency
+
+`conc.h` brings Go's model to C: start work with `conc_go`, wait with a
+wait group, talk over channels, and wait on several channels with
+`conc_select`.
+
+```c
+conc_pool *pool;
+conc_pool_create(0, &pool);                   /* one thread per core */
+
+conc_chan *jobs, *results;
+conc_chan_create(sizeof(int), 16, &jobs);     /* buffered */
+conc_chan_create(sizeof(result), 0, &results); /* unbuffered: a hand-off */
+
+conc_wg wg = {0};                             /* zero value is ready */
+conc_wg_add(&wg, 1);
+conc_go(pool, worker, &ctx);                  /* worker ends with conc_wg_done */
+
+conc_select_case cases[] = {{jobs, 1, &next}, {results, 0, &r}};
+int which = conc_select(cases, 2, 100 /* ms */, &status);
+
+conc_parallel_for(pool, n, 0, process_range, &ctx); /* split [0, n) */
+```
+
+Rules: values are copied in and out of channels; receiving from a closed
+channel first drains what was sent, then returns `CONC_CLOSED`; a NULL
+channel in a select case disables that case; timeouts are milliseconds
+(0 = poll, `CONC_FOREVER` = wait). Tasks are OS threads, so a task that
+blocks holds its worker. A pool task that waits on a wait group keeps
+running queued tasks meanwhile, so nested fork/join cannot deadlock the
+pool. The `conc_pages` example lays out hundreds of pages, first one after
+another and then with a jobs/results pipeline, and checks that both agree.

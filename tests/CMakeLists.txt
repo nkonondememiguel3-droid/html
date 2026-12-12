@@ -89,3 +89,8 @@ ui_add_test(layout_test
   SOURCES layout/layout_test.c
   LIBS ui_layout
   LABELS unit)
+
+ui_add_test(conc_test
+  SOURCES conc/conc_test.c
+  LIBS ui_conc
+  LABELS unit)
