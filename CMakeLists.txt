@@ -9,8 +9,8 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 find_package(Vulkan REQUIRED COMPONENTS glslc)
 
-# HTML/CSS parsing (lexbor wrapped)
-add_subdirectory(parser)
+# Document tree (lexbor wrapped, never exposed)
+add_subdirectory(src/dom)
 # Window, input and the Vulkan surface hook
 add_subdirectory(src/platform)
 # Drawing commands shared by layout and the renderer
@@ -18,11 +18,11 @@ add_subdirectory(src/display_list)
 # Vulkan renderer (no Vulkan types in its public header)
 add_subdirectory(src/render)
 
-# Command-line demo of the parser.
+# Command-line tool: parse an HTML file and print it back.
 add_executable(${PROJECT_NAME} main.c)
 ui_target_defaults(${PROJECT_NAME})
 ui_executable_runtime(${PROJECT_NAME})
-target_link_libraries(${PROJECT_NAME} PRIVATE hcparser)
+target_link_libraries(${PROJECT_NAME} PRIVATE ui_dom)
 
 if(UI_BUILD_EXAMPLES)
   add_subdirectory(examples)

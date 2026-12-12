@@ -13,9 +13,14 @@ function(ui_add_test name)
   set_tests_properties(${name} PROPERTIES TIMEOUT 120 LABELS "${T_LABELS}")
 endfunction()
 
-ui_add_test(html_parser_test
-  SOURCES parsers/html_parser_test.c
-  LIBS hcparser
+ui_add_test(strmap_test
+  SOURCES dom/strmap_test.c
+  LIBS ui_dom ui_dom_internal
+  LABELS unit)
+
+ui_add_test(dom_test
+  SOURCES dom/dom_test.c
+  LIBS ui_dom
   LABELS unit)
 
 if(UI_ENABLE_ASAN)

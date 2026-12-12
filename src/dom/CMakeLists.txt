@@ -14,14 +14,18 @@ FetchContent_Declare(
   SYSTEM)
 FetchContent_MakeAvailable(lexbor)
 
-add_library(hcparser STATIC html_parser.c)
-ui_target_defaults(hcparser)
-target_include_directories(hcparser PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
-# lexbor is private: nothing in include/ exposes it.
-target_link_libraries(hcparser PRIVATE lexbor_static)
-
 # lexbor's sources contain non-ASCII literals (U+FFFD); without /utf-8 MSVC
 # reads them in the ANSI code page and silently turns them into '?'.
 if(MSVC)
   target_compile_options(lexbor_static PRIVATE /utf-8)
 endif()
+
+# The document tree. lexbor is private: nothing in include/ exposes it.
+add_library(ui_dom STATIC dom.c strmap.c)
+ui_target_defaults(ui_dom)
+target_include_directories(ui_dom PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(ui_dom PRIVATE lexbor_static)
+
+# Internal headers (strmap.h) for unit tests.
+add_library(ui_dom_internal INTERFACE)
+target_include_directories(ui_dom_internal INTERFACE ${CMAKE_CURRENT_SOURCE_DIR})

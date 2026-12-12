@@ -53,10 +53,12 @@ static void ut_setup_crt(void) {
   _CrtSetReportFile(_CRT_ERROR, _CRTDBG_FILE_STDERR);
   _CrtSetReportMode(_CRT_ASSERT, _CRTDBG_MODE_FILE);
   _CrtSetReportFile(_CRT_ASSERT, _CRTDBG_FILE_STDERR);
-  /* Track allocations, check heap integrity on every alloc/free, and dump any
-   * leak still present when the process exits. */
-  _CrtSetDbgFlag(_CRTDBG_ALLOC_MEM_DF | _CRTDBG_CHECK_ALWAYS_DF |
-                 _CRTDBG_LEAK_CHECK_DF);
+  /* Track allocations, check heap integrity every 64 allocations and after each test (checking
+   * on every one is quadratic: the DOM suite makes ~10^5 small allocations),
+   * and dump any leak still present when the process exits. The ASan build
+   * catches corruption exactly where it happens. */
+  /* The frequency lives in the flag's high 16 bits. */
+  _CrtSetDbgFlag(_CRTDBG_ALLOC_MEM_DF | _CRTDBG_LEAK_CHECK_DF | (64 << 16));
 #endif
 #ifdef _WIN32
   /* No "abort/retry/ignore" or WER dialogs on crash. */
@@ -83,6 +85,10 @@ int ut_run(const char *suite, const ut_case *cases, size_t count) {
 
     if (ut_current == UT_PASS) {
 #if UT_CRT_LEAK_CHECK
+      if (!_CrtCheckMemory()) {
+        fprintf(stderr, "    heap corruption detected in %s\n", cases[i].name);
+        ut_current = UT_FAILED;
+      }
       _CrtMemCheckpoint(&after);
       if (_CrtMemDifference(&diff, &before, &after) &&
           (diff.lCounts[_NORMAL_BLOCK] > 0 || diff.lCounts[_CLIENT_BLOCK] > 0)) {
