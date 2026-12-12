@@ -23,3 +23,24 @@ if(UI_ENABLE_ASAN)
   ui_add_test(asan_canary SOURCES support/asan_canary.c LABELS sanitizer)
   set_tests_properties(asan_canary PROPERTIES WILL_FAIL TRUE)
 endif()
+
+ui_add_test(plat_util_test
+  SOURCES platform/plat_util_test.c
+  LIBS ui_platform ui_platform_internal
+  LABELS unit)
+
+ui_add_test(plat_window_test
+  SOURCES platform/plat_window_test.c
+  LIBS ui_platform
+  LABELS integration)
+target_compile_definitions(plat_window_test PRIVATE _WIN32_WINNT=0x0A00)
+
+ui_add_test(vk_choose_test
+  SOURCES render/vk_choose_test.c
+  LIBS ui_render ui_render_internal
+  LABELS unit)
+
+ui_add_test(render_vk_test
+  SOURCES render/render_vk_test.c
+  LIBS ui_render ui_platform
+  LABELS integration gpu)
