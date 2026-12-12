@@ -1,0 +1,302 @@
+/*
+ * css_sheet.c - CSS Syntax Level 3 rule and declaration parsing on top of
+ * the tokenizer, with spec-style error recovery.
+ */
+#include "css_sheet.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef struct {
+  const css_token *t, *end;
+  css_log_fn log;
+  void *userdata;
+  size_t *problems;
+  int nomem;
+} parser;
+
+static void report(parser *p, const css_token *at, const char *fmt,
+                   const char *arg, size_t arg_len) {
+  ++*p->problems;
+  if (p->log == NULL)
+    return;
+  char msg[256];
+  if (arg != NULL) {
+    int n = (int)(arg_len > 64 ? 64 : arg_len);
+    snprintf(msg, sizeof msg, fmt, n, arg);
+  } else {
+    snprintf(msg, sizeof msg, "%s", fmt);
+  }
+  p->log(at ? at->line : 0, at ? at->col : 0, msg, p->userdata);
+}
+
+static int is_open(const css_token *t) {
+  return t->type == CSS_TOK_FUNCTION || t->type == CSS_TOK_LPAREN ||
+         t->type == CSS_TOK_LBRACKET || t->type == CSS_TOK_LBRACE;
+}
+
+static css_token_type closer_of(const css_token *t) {
+  return t->type == CSS_TOK_LBRACKET ? CSS_TOK_RBRACKET
+         : t->type == CSS_TOK_LBRACE ? CSS_TOK_RBRACE
+                                     : CSS_TOK_RPAREN;
+}
+
+/* Skips the block opened at t (consume a simple block / function).
+ * Returns the token after the closer, or end. */
+static const css_token *skip_block(const css_token *t, const css_token *end) {
+  /* A stack of expected closers: nesting depth is bounded in practice;
+   * beyond 64 levels we only track the outermost closer. */
+  css_token_type stack[64];
+  int depth = 0;
+  stack[depth++] = closer_of(t);
+  for (++t; t < end; ++t) {
+    if (is_open(t)) {
+      if (depth < 64)
+        stack[depth] = closer_of(t);
+      ++depth;
+    } else if (depth <= 64 && t->type == stack[depth - 1]) {
+      if (--depth == 0)
+        return t + 1;
+    } else if (depth > 64 &&
+               (t->type == CSS_TOK_RPAREN || t->type == CSS_TOK_RBRACKET ||
+                t->type == CSS_TOK_RBRACE)) {
+      --depth;
+    }
+  }
+  return end;
+}
+
+static int add_rule(css_sheet *s, const css_selector *sel, size_t begin,
+                    size_t count, uint32_t order) {
+  if (s->rule_count == s->rule_cap) {
+    size_t cap = s->rule_cap ? s->rule_cap * 2 : 16;
+    css_rule *r = realloc(s->rules, cap * sizeof *r);
+    if (r == NULL)
+      return 0;
+    s->rules = r;
+    s->rule_cap = cap;
+  }
+  css_rule *r = &s->rules[s->rule_count++];
+  r->selector = *sel;
+  r->decl_begin = begin;
+  r->decl_count = count;
+  r->order = order;
+  s->flags |= sel->flags;
+  return 1;
+}
+
+/* One declaration in [b, e) (no ';'). */
+static void parse_one_declaration(parser *p, const css_token *b,
+                                  const css_token *e, css_decl_list *out,
+                                  css_arena **arena) {
+  while (b < e && b->type == CSS_TOK_WHITESPACE)
+    ++b;
+  while (e > b && (e - 1)->type == CSS_TOK_WHITESPACE)
+    --e;
+  if (b == e)
+    return; /* empty: ";;" */
+  if (b->type != CSS_TOK_IDENT) {
+    report(p, b, "expected a property name", NULL, 0);
+    return;
+  }
+  const css_token *name = b++;
+  while (b < e && b->type == CSS_TOK_WHITESPACE)
+    ++b;
+  if (b == e || b->type != CSS_TOK_COLON) {
+    report(p, name, "expected ':' after '%.*s'", name->str, name->len);
+    return;
+  }
+  ++b;
+
+  /* "!important" at the end, with optional whitespace. */
+  int important = 0;
+  const css_token *v_end = e;
+  if (v_end > b && (v_end - 1)->type == CSS_TOK_IDENT &&
+      css_str_ieq((v_end - 1)->str, (v_end - 1)->len, "important")) {
+    const css_token *q = v_end - 2;
+    while (q >= b && q->type == CSS_TOK_WHITESPACE)
+      --q;
+    if (q >= b && q->type == CSS_TOK_DELIM && q->delim == '!') {
+      important = 1;
+      v_end = q;
+    }
+  }
+
+  css_parse_result r = css_parse_declaration(name->str, name->len, b, v_end,
+                                             important, out, arena);
+  switch (r) {
+  case CSS_DECL_OK:
+    break;
+  case CSS_DECL_UNKNOWN_PROPERTY:
+    report(p, name, "unknown property '%.*s'", name->str, name->len);
+    break;
+  case CSS_DECL_UNSUPPORTED:
+    if (css_property_known(name->str, name->len))
+      report(p, name,
+             "'%.*s' uses a value that is not supported yet (var(), calc()); "
+             "ignored",
+             name->str, name->len);
+    else
+      report(p, name, "'%.*s' is not supported yet; ignored", name->str,
+             name->len);
+    break;
+  case CSS_DECL_INVALID_VALUE:
+    report(p, name, "invalid value for '%.*s'", name->str, name->len);
+    break;
+  case CSS_DECL_NOMEM:
+    p->nomem = 1;
+    break;
+  }
+}
+
+/* A declaration list in [b, e): declarations separated by ';'. Nested
+ * rules and at-rules are skipped with a message. */
+static void parse_declarations(parser *p, const css_token *b,
+                               const css_token *e, css_decl_list *out,
+                               css_arena **arena) {
+  while (b < e && !p->nomem) {
+    if (b->type == CSS_TOK_WHITESPACE || b->type == CSS_TOK_SEMICOLON) {
+      ++b;
+      continue;
+    }
+    if (b->type == CSS_TOK_AT_KEYWORD) {
+      report(p, b, "@%.*s inside a rule is not supported; skipped", b->str,
+             b->len);
+      while (b < e && b->type != CSS_TOK_SEMICOLON) {
+        if (b->type == CSS_TOK_LBRACE) {
+          b = skip_block(b, e);
+          break;
+        }
+        b = is_open(b) ? skip_block(b, e) : b + 1;
+      }
+      continue;
+    }
+    /* Find the end of this item: ';' at depth 0, or a nested rule's
+     * '{...}' block. */
+    const css_token *start = b, *q = b;
+    int nested = 0;
+    while (q < e && q->type != CSS_TOK_SEMICOLON) {
+      if (q->type == CSS_TOK_LBRACE) {
+        nested = 1;
+        break;
+      }
+      q = is_open(q) ? skip_block(q, e) : q + 1;
+    }
+    if (nested) {
+      report(p, start, "nested rules are not supported; skipped", NULL, 0);
+      b = skip_block(q, e);
+      continue;
+    }
+    parse_one_declaration(p, start, q, out, arena);
+    b = q;
+  }
+}
+
+static void parse_rule(parser *p, css_sheet *s, const css_token *prelude_b,
+                       const css_token *prelude_e, const css_token *block_b,
+                       const css_token *block_e, uint32_t *order) {
+  css_selector_list list;
+  css_sel_result sr =
+      css_parse_selectors(prelude_b, prelude_e, &s->arena, &list);
+  const css_token *at = prelude_b;
+  while (at < prelude_e && at->type == CSS_TOK_WHITESPACE)
+    ++at;
+  if (sr == CSS_SEL_NOMEM) {
+    p->nomem = 1;
+    return;
+  }
+  if (sr == CSS_SEL_UNSUPPORTED) {
+    report(p, at,
+           "unsupported selector (pseudo-elements and namespaces are not "
+           "supported yet); rule skipped",
+           NULL, 0);
+    return;
+  }
+  if (sr != CSS_SEL_OK) {
+    report(p, at, "invalid selector; rule skipped", NULL, 0);
+    return;
+  }
+  size_t begin = s->decls.count;
+  parse_declarations(p, block_b, block_e, &s->decls, &s->arena);
+  size_t count = s->decls.count - begin;
+  for (size_t i = 0; i < list.count && !p->nomem; ++i)
+    if (!add_rule(s, &list.items[i], begin, count, (*order)++))
+      p->nomem = 1;
+}
+
+int css_sheet_parse(const char *css, size_t len, css_sheet *out,
+                    css_log_fn log, void *userdata) {
+  memset(out, 0, sizeof *out);
+  css_tokens toks;
+  if (!css_tokenize(css, len, &toks))
+    return 0;
+  parser p = {toks.items, toks.items + toks.count - 1, log, userdata,
+              &out->problems, 0};
+  uint32_t order = 0;
+
+  const css_token *t = p.t, *end = p.end;
+  while (t < end && !p.nomem) {
+    if (t->type == CSS_TOK_WHITESPACE || t->type == CSS_TOK_CDO ||
+        t->type == CSS_TOK_CDC) {
+      ++t;
+      continue;
+    }
+    if (t->type == CSS_TOK_AT_KEYWORD) {
+      report(&p, t, "@%.*s is not supported yet; skipped", t->str, t->len);
+      const css_token *q = t + 1;
+      while (q < end && q->type != CSS_TOK_SEMICOLON) {
+        if (q->type == CSS_TOK_LBRACE) {
+          q = skip_block(q, end);
+          --q; /* so the ++ below lands after the block */
+          break;
+        }
+        q = is_open(q) ? skip_block(q, end) : q + 1;
+      }
+      t = q < end ? q + 1 : end;
+      continue;
+    }
+    /* Qualified rule: prelude up to '{'. */
+    const css_token *prelude = t, *q = t;
+    while (q < end && q->type != CSS_TOK_LBRACE)
+      q = (is_open(q) && q->type != CSS_TOK_LBRACE) ? skip_block(q, end)
+                                                     : q + 1;
+    if (q >= end) {
+      report(&p, prelude, "expected '{' after the selector", NULL, 0);
+      break;
+    }
+    const css_token *block_end = skip_block(q, end);
+    const css_token *inner_end =
+        (block_end > q + 1 && (block_end - 1)->type == CSS_TOK_RBRACE)
+            ? block_end - 1
+            : block_end;
+    parse_rule(&p, out, prelude, q, q + 1, inner_end, &order);
+    t = block_end;
+  }
+  css_tokens_free(&toks);
+  if (p.nomem) {
+    css_sheet_free(out);
+    return 0;
+  }
+  return 1;
+}
+
+void css_sheet_free(css_sheet *sheet) {
+  free(sheet->rules);
+  css_decl_list_free(&sheet->decls);
+  css_arena_free(&sheet->arena);
+  memset(sheet, 0, sizeof *sheet);
+}
+
+int css_parse_inline(const char *css, size_t len, css_decl_list *out,
+                     css_arena **arena, css_log_fn log, void *userdata) {
+  css_tokens toks;
+  if (!css_tokenize(css, len, &toks))
+    return 0;
+  size_t problems = 0;
+  parser p = {toks.items, toks.items + toks.count - 1, log, userdata,
+              &problems, 0};
+  parse_declarations(&p, p.t, p.end, out, arena);
+  css_tokens_free(&toks);
+  return !p.nomem;
+}

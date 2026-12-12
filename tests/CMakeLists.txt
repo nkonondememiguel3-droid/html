@@ -23,6 +23,31 @@ ui_add_test(dom_test
   LIBS ui_dom
   LABELS unit)
 
+ui_add_test(css_tokenizer_test
+  SOURCES style/css_tokenizer_test.c
+  LIBS ui_style ui_style_internal
+  LABELS unit)
+
+ui_add_test(css_props_test
+  SOURCES style/css_props_test.c
+  LIBS ui_style ui_style_internal
+  LABELS unit)
+
+ui_add_test(css_selector_test
+  SOURCES style/css_selector_test.c
+  LIBS ui_style ui_style_internal
+  LABELS unit)
+
+ui_add_test(css_sheet_test
+  SOURCES style/css_sheet_test.c
+  LIBS ui_style ui_style_internal
+  LABELS unit)
+
+ui_add_test(style_test
+  SOURCES style/style_test.c
+  LIBS ui_style
+  LABELS unit)
+
 if(UI_ENABLE_ASAN)
   # Must fail: guards against a build where ASan is silently not applied.
   ui_add_test(asan_canary SOURCES support/asan_canary.c LABELS sanitizer)

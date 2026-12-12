@@ -1,0 +1,201 @@
+/*
+ * style.h - CSS for a dom_document: stylesheets, selector matching, the
+ * cascade and computed values.
+ *
+ * A style_engine is bound to one document. It reads the document's
+ * <style> elements and style="" attributes, plus any sheets added with
+ * style_add_sheet, and computes a style_computed for every element.
+ * style_compute is incremental: it uses the DOM's dirty flags and only
+ * redoes subtrees that changed. It does not clear those flags; whoever
+ * runs layout and paint afterwards does (dom_clear_dirty_subtree).
+ *
+ * Computed values follow CSS: lengths in CSS px with em, rem, vw and vh
+ * resolved; percentages that depend on layout stay percentages; colors are
+ * sRGB with straight alpha.
+ *
+ * Not supported yet (declarations are ignored and reported): pseudo-
+ * elements, @media and other at-rules, custom properties / var(), calc(),
+ * transforms, shadows, gradients, background images.
+ */
+#ifndef STYLE_H
+#define STYLE_H
+
+#include "dom.h"
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef enum style_status {
+  STYLE_OK = 0,
+  STYLE_ERR_INVALID_ARG,
+  STYLE_ERR_NOMEM,
+  STYLE_ERR_NOT_FOUND
+} style_status;
+
+/* --- computed values ---------------------------------------------------- */
+
+typedef struct style_color {
+  uint8_t r, g, b, a;
+} style_color;
+
+typedef enum style_unit {
+  STYLE_UNIT_PX = 0,
+  STYLE_UNIT_PERCENT,
+  STYLE_UNIT_AUTO,
+  STYLE_UNIT_NONE,    /* max-width: none */
+  STYLE_UNIT_NORMAL,  /* line-height: normal */
+  STYLE_UNIT_NUMBER,  /* line-height: 1.5 */
+  STYLE_UNIT_CONTENT  /* flex-basis: content */
+} style_unit;
+
+typedef struct style_length {
+  float value;
+  uint8_t unit; /* style_unit */
+} style_length;
+
+enum { STYLE_TOP = 0, STYLE_RIGHT, STYLE_BOTTOM, STYLE_LEFT };
+/* Corner order for border_radius. */
+enum { STYLE_TOP_LEFT = 0, STYLE_TOP_RIGHT, STYLE_BOTTOM_RIGHT,
+       STYLE_BOTTOM_LEFT };
+
+typedef enum { STYLE_DISPLAY_INLINE = 0, STYLE_DISPLAY_BLOCK,
+               STYLE_DISPLAY_INLINE_BLOCK, STYLE_DISPLAY_FLEX,
+               STYLE_DISPLAY_INLINE_FLEX, STYLE_DISPLAY_LIST_ITEM,
+               STYLE_DISPLAY_NONE } style_display;
+typedef enum { STYLE_POSITION_STATIC = 0, STYLE_POSITION_RELATIVE,
+               STYLE_POSITION_ABSOLUTE, STYLE_POSITION_FIXED,
+               STYLE_POSITION_STICKY } style_position;
+typedef enum { STYLE_BOX_CONTENT = 0, STYLE_BOX_BORDER } style_box_sizing;
+typedef enum { STYLE_OVERFLOW_VISIBLE = 0, STYLE_OVERFLOW_HIDDEN,
+               STYLE_OVERFLOW_CLIP, STYLE_OVERFLOW_SCROLL,
+               STYLE_OVERFLOW_AUTO } style_overflow;
+typedef enum { STYLE_VISIBILITY_VISIBLE = 0, STYLE_VISIBILITY_HIDDEN,
+               STYLE_VISIBILITY_COLLAPSE } style_visibility;
+typedef enum { STYLE_WS_NORMAL = 0, STYLE_WS_NOWRAP, STYLE_WS_PRE,
+               STYLE_WS_PRE_WRAP, STYLE_WS_PRE_LINE } style_white_space;
+typedef enum { STYLE_TEXT_ALIGN_START = 0, STYLE_TEXT_ALIGN_END,
+               STYLE_TEXT_ALIGN_LEFT, STYLE_TEXT_ALIGN_RIGHT,
+               STYLE_TEXT_ALIGN_CENTER, STYLE_TEXT_ALIGN_JUSTIFY }
+    style_text_align;
+typedef enum { STYLE_BORDER_NONE = 0, STYLE_BORDER_HIDDEN, STYLE_BORDER_SOLID,
+               STYLE_BORDER_DASHED, STYLE_BORDER_DOTTED, STYLE_BORDER_DOUBLE,
+               STYLE_BORDER_GROOVE, STYLE_BORDER_RIDGE, STYLE_BORDER_INSET,
+               STYLE_BORDER_OUTSET } style_border_style;
+typedef enum { STYLE_FONT_NORMAL = 0, STYLE_FONT_ITALIC,
+               STYLE_FONT_OBLIQUE } style_font_style;
+typedef enum { STYLE_FLEX_ROW = 0, STYLE_FLEX_ROW_REVERSE, STYLE_FLEX_COLUMN,
+               STYLE_FLEX_COLUMN_REVERSE } style_flex_direction;
+typedef enum { STYLE_FLEX_NOWRAP = 0, STYLE_FLEX_WRAP,
+               STYLE_FLEX_WRAP_REVERSE } style_flex_wrap;
+/* Shared by justify-content, align-items, align-self and align-content.
+ * AUTO only appears in align-self; NORMAL is resolved per property. */
+typedef enum { STYLE_ALIGN_AUTO = 0, STYLE_ALIGN_NORMAL, STYLE_ALIGN_STRETCH,
+               STYLE_ALIGN_START, STYLE_ALIGN_END, STYLE_ALIGN_CENTER,
+               STYLE_ALIGN_BASELINE, STYLE_ALIGN_SPACE_BETWEEN,
+               STYLE_ALIGN_SPACE_AROUND, STYLE_ALIGN_SPACE_EVENLY }
+    style_align;
+typedef enum { STYLE_CURSOR_AUTO = 0, STYLE_CURSOR_DEFAULT,
+               STYLE_CURSOR_POINTER, STYLE_CURSOR_TEXT, STYLE_CURSOR_MOVE,
+               STYLE_CURSOR_NOT_ALLOWED, STYLE_CURSOR_WAIT,
+               STYLE_CURSOR_CROSSHAIR, STYLE_CURSOR_GRAB,
+               STYLE_CURSOR_EW_RESIZE, STYLE_CURSOR_NS_RESIZE }
+    style_cursor;
+enum { STYLE_DECORATION_UNDERLINE = 1, STYLE_DECORATION_OVERLINE = 2,
+       STYLE_DECORATION_LINE_THROUGH = 4 };
+
+typedef struct style_computed {
+  /* box */
+  uint8_t display, position, box_sizing, visibility;
+  uint8_t overflow_x, overflow_y;
+  style_length width, height, min_width, min_height, max_width, max_height;
+  style_length margin[4], padding[4], inset[4]; /* STYLE_TOP.. */
+  float border_width[4];                        /* px; 0 if style is none */
+  uint8_t border_style[4];
+  style_color border_color[4];
+  style_length border_radius[4]; /* STYLE_TOP_LEFT.. */
+  int z_index;
+  uint8_t z_index_auto;
+
+  /* flex */
+  uint8_t flex_direction, flex_wrap;
+  uint8_t justify_content, align_items, align_self, align_content;
+  float flex_grow, flex_shrink;
+  style_length flex_basis;
+  style_length row_gap, column_gap;
+  int order;
+
+  /* paint */
+  style_color color, background_color;
+  float opacity;
+  uint8_t cursor;
+
+  /* text */
+  const char *font_family; /* comma-separated, never NULL, engine-owned */
+  float font_size;         /* px */
+  uint16_t font_weight;    /* 1..1000 */
+  uint8_t font_style, text_align, white_space, text_decoration;
+  style_length line_height;   /* NORMAL, NUMBER or PX */
+  float letter_spacing;       /* px */
+} style_computed;
+
+/* --- the engine --------------------------------------------------------- */
+
+typedef struct style_engine style_engine;
+
+/* Interaction states that :hover, :active, :focus and :checked match. */
+enum { STYLE_STATE_HOVER = 1, STYLE_STATE_ACTIVE = 2, STYLE_STATE_FOCUS = 4,
+       STYLE_STATE_CHECKED = 8 };
+
+/* Parse problems, for developers editing CSS. `where` names the sheet
+ * ("<style>", "inline", or the name given to style_add_sheet). */
+typedef void (*style_log_fn)(const char *where, unsigned line, unsigned col,
+                             const char *message, void *userdata);
+
+/* Binds to `doc` (which must outlive the engine) and takes over its
+ * release hook to free per-element data. */
+style_status style_engine_create(dom_document *doc, style_engine **out);
+void style_engine_destroy(style_engine *engine); /* accepts NULL */
+
+void style_set_log(style_engine *engine, style_log_fn fn, void *userdata);
+
+/* Adds an author sheet that applies after the document's own <style>
+ * elements (so it wins ties). `name` is used in log messages. *id_out
+ * identifies it for replace/remove. */
+style_status style_add_sheet(style_engine *engine, const char *name,
+                             const char *css, size_t len, int *id_out);
+style_status style_replace_sheet(style_engine *engine, int id,
+                                 const char *css, size_t len);
+style_status style_remove_sheet(style_engine *engine, int id);
+
+/* Viewport size in CSS px, for vw/vh and the root element. */
+void style_set_viewport(style_engine *engine, float width, float height);
+
+/* Sets the interaction state of an element (STYLE_STATE_* bits). The
+ * events layer is responsible for hover/active propagation to ancestors. */
+void style_set_state(style_engine *engine, dom_node *element, unsigned state);
+unsigned style_state(const style_engine *engine, const dom_node *element);
+
+/* Brings computed styles up to date. *restyled (may be NULL) receives the
+ * number of elements whose style was recomputed. */
+style_status style_compute(style_engine *engine, size_t *restyled);
+
+/* The computed style of an element, or NULL for other nodes and before
+ * the first style_compute. Valid until the next style_compute. */
+const style_computed *style_get(const style_engine *engine,
+                                const dom_node *element);
+
+/* A pointer-sized slot per element for the layout engine. NULL for nodes
+ * that have no computed style yet. */
+void **style_layout_slot(const style_engine *engine, const dom_node *element);
+
+const char *style_status_str(style_status status);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* STYLE_H */

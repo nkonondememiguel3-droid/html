@@ -1,0 +1,1206 @@
+/*
+ * style.c - the style engine: sheet management, the rule index, the
+ * cascade, computed values and incremental restyling.
+ */
+#include "style.h"
+#include "css_sheet.h"
+#include "strmap.h"
+
+#include <math.h>
+#include <stdlib.h>
+#include <string.h>
+
+extern const char style_ua_css[];
+extern const size_t style_ua_css_len;
+
+/* Keyword idents for length-like properties; mirrors css_props.c. */
+enum { KW_AUTO = 1, KW_NONE = 2, KW_NORMAL = 3, KW_CONTENT = 4 };
+
+/* Cascade levels, lowest first. */
+enum { LVL_UA, LVL_AUTHOR, LVL_INLINE, LVL_AUTHOR_IMP, LVL_INLINE_IMP,
+       LVL_UA_IMP, LVL_COUNT };
+
+/* --- per-element records ------------------------------------------------ */
+
+typedef struct style_node {
+  style_computed cs;
+  unsigned state;
+  void *layout;
+  dom_node *node;
+  uint32_t pass;       /* last compute pass that restyled this element */
+  uint32_t child_change_pass; /* pass in which a child changed itself */
+  uint32_t pos_pass;   /* pass in which pos_index/pos_last were filled */
+  int32_t pos_index, pos_last; /* 1-based, among element siblings */
+  uint8_t in_use;
+  uint8_t self_change; /* restyled because of its own change this pass */
+  char *inline_text;   /* style="" source the decls were parsed from */
+  css_decl_list inline_decls;
+  css_arena *inline_arena;
+  struct style_node *next_free;
+} style_node;
+
+#define NODE_BLOCK 128
+typedef struct node_block {
+  struct node_block *next;
+  style_node items[NODE_BLOCK];
+} node_block;
+
+/* --- sheets and the rule index ------------------------------------------ */
+
+typedef struct {
+  const css_selector *sel;
+  const css_decl *decls;
+  size_t ndecl;
+  uint32_t specificity;
+  uint32_t order; /* global: UA, then <style>s, then API sheets */
+  uint8_t ua;
+} rule_ref;
+
+typedef struct {
+  int id;
+  char *name;
+  css_sheet sheet;
+} api_sheet;
+
+typedef struct {
+  const char *where;
+  style_engine *engine;
+} log_ctx;
+
+struct style_engine {
+  dom_document *doc;
+  style_log_fn log;
+  void *log_userdata;
+
+  css_sheet ua;
+  css_sheet *doc_sheets; /* one per <style>, in document order */
+  size_t doc_sheet_count;
+  api_sheet *api;
+  size_t api_count, api_cap;
+  int next_id;
+
+  /* index */
+  rule_ref *refs;
+  size_t ref_count;
+  strmap by_id, by_class, by_type; /* key -> rule_ref* */
+  rule_ref **universal;
+  size_t universal_count;
+  uint8_t flags; /* union of selector flags */
+  int index_dirty, doc_sheets_dirty, restyle_all;
+
+  float vw, vh;
+  dom_node *focused;
+  uint32_t pass;
+
+  node_block *blocks;
+  style_node *free_nodes;
+  strmap interned; /* font-family strings */
+
+  /* scratch, reused across elements */
+  rule_ref **matched;
+  size_t matched_cap;
+};
+
+/* --- small helpers ------------------------------------------------------ */
+
+static int tag_is(const dom_node *n, const char *tag) {
+  size_t len;
+  const char *t = dom_tag(n, &len);
+  return t != NULL && len == strlen(tag) && memcmp(t, tag, len) == 0;
+}
+
+static void log_cb(unsigned line, unsigned col, const char *msg, void *ud) {
+  log_ctx *c = ud;
+  if (c->engine->log != NULL)
+    c->engine->log(c->where, line, col, msg, c->engine->log_userdata);
+}
+
+static style_node *rec(const dom_node *n) { return dom_userdata(n); }
+
+/* --- record pool -------------------------------------------------------- */
+
+static void node_clear_inline(style_node *s) {
+  free(s->inline_text);
+  s->inline_text = NULL;
+  css_decl_list_free(&s->inline_decls);
+  css_arena_free(&s->inline_arena);
+}
+
+static style_node *node_get(style_engine *e, dom_node *n) {
+  style_node *s = rec(n);
+  if (s != NULL)
+    return s;
+  if (e->free_nodes == NULL) {
+    node_block *b = calloc(1, sizeof *b);
+    if (b == NULL)
+      return NULL;
+    b->next = e->blocks;
+    e->blocks = b;
+    for (int i = NODE_BLOCK - 1; i >= 0; --i) {
+      b->items[i].next_free = e->free_nodes;
+      e->free_nodes = &b->items[i];
+    }
+  }
+  s = e->free_nodes;
+  e->free_nodes = s->next_free;
+  memset(s, 0, sizeof *s);
+  s->in_use = 1;
+  s->node = n;
+  dom_set_userdata(n, s);
+  return s;
+}
+
+static void node_release(style_engine *e, style_node *s) {
+  node_clear_inline(s);
+  s->in_use = 0;
+  s->node = NULL;
+  s->next_free = e->free_nodes;
+  e->free_nodes = s;
+}
+
+static void on_release(dom_node *node, void *node_userdata, void *userdata) {
+  style_engine *e = userdata;
+  if (node == e->focused)
+    e->focused = NULL;
+  if (tag_is(node, "style"))
+    e->doc_sheets_dirty = 1;
+  node_release(e, node_userdata);
+}
+
+/* --- interning ---------------------------------------------------------- */
+
+static const char *intern(style_engine *e, const char *s) {
+  size_t len = strlen(s), n;
+  void *const *v = strmap_get(&e->interned, s, len, &n);
+  if (n > 0)
+    return v[0];
+  char *copy = malloc(len + 1);
+  if (copy == NULL)
+    return NULL;
+  memcpy(copy, s, len + 1);
+  if (!strmap_add(&e->interned, s, len, copy)) {
+    free(copy);
+    return NULL;
+  }
+  return copy;
+}
+
+static void free_interned(style_engine *e) {
+  for (size_t i = 0; i < e->interned.capacity; ++i) {
+    strmap_entry *en = &e->interned.slots[i];
+    if (en->key != NULL)
+      for (size_t j = 0; j < en->count; ++j)
+        free(en->values[j]);
+  }
+  strmap_free(&e->interned);
+}
+
+/* --- lifecycle ---------------------------------------------------------- */
+
+style_status style_engine_create(dom_document *doc, style_engine **out) {
+  if (out == NULL)
+    return STYLE_ERR_INVALID_ARG;
+  *out = NULL;
+  if (doc == NULL)
+    return STYLE_ERR_INVALID_ARG;
+  style_engine *e = calloc(1, sizeof *e);
+  if (e == NULL)
+    return STYLE_ERR_NOMEM;
+  e->doc = doc;
+  e->vw = 800;
+  e->vh = 600;
+  e->next_id = 1;
+  e->index_dirty = e->doc_sheets_dirty = e->restyle_all = 1;
+  strmap_init(&e->by_id);
+  strmap_init(&e->by_class);
+  strmap_init(&e->by_type);
+  strmap_init(&e->interned);
+  log_ctx lc = {"user-agent", e};
+  if (!css_sheet_parse(style_ua_css, style_ua_css_len, &e->ua, log_cb, &lc)) {
+    free(e);
+    return STYLE_ERR_NOMEM;
+  }
+  dom_set_release_hook(doc, on_release, e);
+  *out = e;
+  return STYLE_OK;
+}
+
+static void free_doc_sheets(style_engine *e) {
+  for (size_t i = 0; i < e->doc_sheet_count; ++i)
+    css_sheet_free(&e->doc_sheets[i]);
+  free(e->doc_sheets);
+  e->doc_sheets = NULL;
+  e->doc_sheet_count = 0;
+}
+
+static void free_index(style_engine *e) {
+  free(e->refs);
+  e->refs = NULL;
+  e->ref_count = 0;
+  strmap_free(&e->by_id);
+  strmap_free(&e->by_class);
+  strmap_free(&e->by_type);
+  free(e->universal);
+  e->universal = NULL;
+  e->universal_count = 0;
+}
+
+void style_engine_destroy(style_engine *e) {
+  if (e == NULL)
+    return;
+  dom_set_release_hook(e->doc, NULL, NULL);
+  for (node_block *b = e->blocks; b != NULL; b = b->next)
+    for (int i = 0; i < NODE_BLOCK; ++i)
+      if (b->items[i].in_use) {
+        dom_set_userdata(b->items[i].node, NULL);
+        node_clear_inline(&b->items[i]);
+      }
+  while (e->blocks != NULL) {
+    node_block *next = e->blocks->next;
+    free(e->blocks);
+    e->blocks = next;
+  }
+  css_sheet_free(&e->ua);
+  free_doc_sheets(e);
+  for (size_t i = 0; i < e->api_count; ++i) {
+    css_sheet_free(&e->api[i].sheet);
+    free(e->api[i].name);
+  }
+  free(e->api);
+  free_index(e);
+  free_interned(e);
+  free(e->matched);
+  free(e);
+}
+
+void style_set_log(style_engine *e, style_log_fn fn, void *userdata) {
+  if (e == NULL)
+    return;
+  e->log = fn;
+  e->log_userdata = userdata;
+}
+
+/* --- sheets ------------------------------------------------------------- */
+
+style_status style_add_sheet(style_engine *e, const char *name,
+                             const char *css, size_t len, int *id_out) {
+  if (id_out != NULL)
+    *id_out = 0;
+  if (e == NULL || (css == NULL && len > 0))
+    return STYLE_ERR_INVALID_ARG;
+  if (e->api_count == e->api_cap) {
+    size_t cap = e->api_cap ? e->api_cap * 2 : 4;
+    api_sheet *a = realloc(e->api, cap * sizeof *a);
+    if (a == NULL)
+      return STYLE_ERR_NOMEM;
+    e->api = a;
+    e->api_cap = cap;
+  }
+  const char *nm = name ? name : "sheet";
+  api_sheet *s = &e->api[e->api_count];
+  memset(s, 0, sizeof *s);
+  s->name = malloc(strlen(nm) + 1);
+  if (s->name == NULL)
+    return STYLE_ERR_NOMEM;
+  strcpy(s->name, nm);
+  log_ctx lc = {s->name, e};
+  if (!css_sheet_parse(css ? css : "", len, &s->sheet, log_cb, &lc)) {
+    free(s->name);
+    return STYLE_ERR_NOMEM;
+  }
+  s->id = e->next_id++;
+  ++e->api_count;
+  e->index_dirty = 1;
+  if (id_out != NULL)
+    *id_out = s->id;
+  return STYLE_OK;
+}
+
+static api_sheet *find_api(style_engine *e, int id) {
+  for (size_t i = 0; i < e->api_count; ++i)
+    if (e->api[i].id == id)
+      return &e->api[i];
+  return NULL;
+}
+
+style_status style_replace_sheet(style_engine *e, int id, const char *css,
+                                 size_t len) {
+  if (e == NULL || (css == NULL && len > 0))
+    return STYLE_ERR_INVALID_ARG;
+  api_sheet *s = find_api(e, id);
+  if (s == NULL)
+    return STYLE_ERR_NOT_FOUND;
+  css_sheet fresh;
+  log_ctx lc = {s->name, e};
+  if (!css_sheet_parse(css ? css : "", len, &fresh, log_cb, &lc))
+    return STYLE_ERR_NOMEM; /* the old sheet stays in effect */
+  /* The index points into the old sheet: drop it before freeing. */
+  free_index(e);
+  css_sheet_free(&s->sheet);
+  s->sheet = fresh;
+  e->index_dirty = 1;
+  return STYLE_OK;
+}
+
+style_status style_remove_sheet(style_engine *e, int id) {
+  if (e == NULL)
+    return STYLE_ERR_INVALID_ARG;
+  api_sheet *s = find_api(e, id);
+  if (s == NULL)
+    return STYLE_ERR_NOT_FOUND;
+  free_index(e);
+  css_sheet_free(&s->sheet);
+  free(s->name);
+  size_t i = (size_t)(s - e->api);
+  memmove(&e->api[i], &e->api[i + 1], (e->api_count - i - 1) * sizeof *s);
+  --e->api_count;
+  e->index_dirty = 1;
+  return STYLE_OK;
+}
+
+/* Re-reads every <style> element in document order. */
+static int collect_doc_sheets(style_engine *e) {
+  free_index(e);
+  free_doc_sheets(e);
+  size_t cap = 0;
+  dom_node *root = dom_root(e->doc);
+  for (dom_node *n = root; n != NULL; n = dom_next_in_tree(root, n)) {
+    if (!tag_is(n, "style"))
+      continue;
+    char *text = NULL;
+    size_t len = 0;
+    if (dom_text_content(n, &text, &len) != DOM_OK)
+      return 0;
+    if (e->doc_sheet_count == cap) {
+      size_t c = cap ? cap * 2 : 4;
+      css_sheet *s = realloc(e->doc_sheets, c * sizeof *s);
+      if (s == NULL) {
+        dom_free(text);
+        return 0;
+      }
+      e->doc_sheets = s;
+      cap = c;
+    }
+    log_ctx lc = {"<style>", e};
+    int ok = css_sheet_parse(text, len, &e->doc_sheets[e->doc_sheet_count],
+                             log_cb, &lc);
+    dom_free(text);
+    if (!ok)
+      return 0;
+    ++e->doc_sheet_count;
+  }
+  e->doc_sheets_dirty = 0;
+  e->index_dirty = 1;
+  return 1;
+}
+
+static int index_sheet(style_engine *e, const css_sheet *s, int ua,
+                       uint32_t *order) {
+  for (size_t i = 0; i < s->rule_count; ++i) {
+    const css_rule *r = &s->rules[i];
+    rule_ref *ref = &e->refs[e->ref_count++];
+    ref->sel = &r->selector;
+    ref->decls = s->decls.items + r->decl_begin;
+    ref->ndecl = r->decl_count;
+    ref->specificity = r->selector.specificity;
+    ref->order = (*order)++;
+    ref->ua = (uint8_t)ua;
+    e->flags |= r->selector.flags;
+  }
+  return 1;
+}
+
+static int build_index(style_engine *e) {
+  free_index(e);
+  size_t total = e->ua.rule_count;
+  for (size_t i = 0; i < e->doc_sheet_count; ++i)
+    total += e->doc_sheets[i].rule_count;
+  for (size_t i = 0; i < e->api_count; ++i)
+    total += e->api[i].sheet.rule_count;
+  e->refs = malloc((total ? total : 1) * sizeof *e->refs);
+  e->universal = malloc((total ? total : 1) * sizeof *e->universal);
+  if (e->refs == NULL || e->universal == NULL) {
+    free_index(e);
+    return 0;
+  }
+  e->flags = 0;
+  uint32_t order = 0;
+  index_sheet(e, &e->ua, 1, &order);
+  for (size_t i = 0; i < e->doc_sheet_count; ++i)
+    index_sheet(e, &e->doc_sheets[i], 0, &order);
+  for (size_t i = 0; i < e->api_count; ++i)
+    index_sheet(e, &e->api[i].sheet, 0, &order);
+
+  for (size_t i = 0; i < e->ref_count; ++i) {
+    rule_ref *ref = &e->refs[i];
+    const char *key;
+    size_t len;
+    int ok = 1;
+    switch (css_selector_key(ref->sel, &key, &len)) {
+    case CSS_KEY_ID:
+      ok = strmap_add(&e->by_id, key, len, ref);
+      break;
+    case CSS_KEY_CLASS:
+      ok = strmap_add(&e->by_class, key, len, ref);
+      break;
+    case CSS_KEY_TYPE:
+      ok = strmap_add(&e->by_type, key, len, ref);
+      break;
+    case CSS_KEY_UNIVERSAL:
+      e->universal[e->universal_count++] = ref;
+      break;
+    }
+    if (!ok) {
+      free_index(e);
+      return 0;
+    }
+  }
+  if (e->ref_count > e->matched_cap) {
+    rule_ref **m = realloc(e->matched, e->ref_count * sizeof *m);
+    if (m == NULL) {
+      free_index(e);
+      return 0;
+    }
+    e->matched = m;
+    e->matched_cap = e->ref_count;
+  }
+  e->index_dirty = 0;
+  return 1;
+}
+
+/* --- viewport and state ------------------------------------------------- */
+
+void style_set_viewport(style_engine *e, float width, float height) {
+  if (e == NULL || (e->vw == width && e->vh == height))
+    return;
+  e->vw = width > 0 ? width : 0;
+  e->vh = height > 0 ? height : 0;
+  e->restyle_all = 1;
+}
+
+static void mark_focus_chain(style_engine *e, dom_node *n) {
+  if (!(e->flags & CSS_SEL_F_FOCUS_WITHIN) && !e->index_dirty)
+    return;
+  for (; n != NULL && dom_type(n) == DOM_NODE_ELEMENT; n = dom_parent(n))
+    dom_mark_dirty(n, DOM_DIRTY_STYLE);
+}
+
+void style_set_state(style_engine *e, dom_node *el, unsigned state) {
+  if (e == NULL || el == NULL || dom_type(el) != DOM_NODE_ELEMENT)
+    return;
+  style_node *s = node_get(e, el);
+  if (s == NULL || s->state == state)
+    return;
+  unsigned old = s->state;
+  s->state = state;
+  dom_mark_dirty(el, DOM_DIRTY_STYLE);
+  if ((state & STYLE_STATE_FOCUS) && e->focused != el) {
+    if (e->focused != NULL) {
+      style_node *f = rec(e->focused);
+      if (f != NULL)
+        f->state &= ~(unsigned)STYLE_STATE_FOCUS;
+      dom_mark_dirty(e->focused, DOM_DIRTY_STYLE);
+      mark_focus_chain(e, e->focused);
+    }
+    e->focused = el;
+    mark_focus_chain(e, el);
+  } else if (!(state & STYLE_STATE_FOCUS) && (old & STYLE_STATE_FOCUS) &&
+             e->focused == el) {
+    mark_focus_chain(e, el);
+    e->focused = NULL;
+  }
+}
+
+unsigned style_state(const style_engine *e, const dom_node *el) {
+  (void)e;
+  const style_node *s = el ? rec(el) : NULL;
+  return s ? s->state : 0;
+}
+
+static unsigned state_cb(const dom_node *el, void *ud) {
+  (void)ud;
+  const style_node *s = rec(el);
+  return s ? s->state : 0;
+}
+
+/* --- cascade ------------------------------------------------------------ */
+
+static int cmp_rules(const void *a, const void *b) {
+  const rule_ref *x = *(rule_ref *const *)a, *y = *(rule_ref *const *)b;
+  if (x->ua != y->ua)
+    return x->ua ? -1 : 1; /* UA first among normal rules */
+  if (x->specificity != y->specificity)
+    return x->specificity < y->specificity ? -1 : 1;
+  return x->order < y->order ? -1 : x->order > y->order;
+}
+
+/* Fills sibling positions for all element children of el's parent, once
+ * per pass; the tree does not change during a compute. */
+static int position_cb(const dom_node *el, int from_end, void *ud) {
+  style_engine *e = ud;
+  style_node *s = rec(el);
+  if (s == NULL)
+    return 0;
+  if (s->pos_pass != e->pass) {
+    dom_node *parent = dom_parent(el);
+    if (parent == NULL)
+      return 0;
+    int32_t i = 0;
+    dom_node *c;
+    for (c = dom_first_child(parent); c != NULL; c = dom_next_sibling(c)) {
+      if (dom_type(c) != DOM_NODE_ELEMENT)
+        continue;
+      style_node *r = node_get(e, c);
+      if (r == NULL)
+        return 0;
+      r->pos_pass = e->pass;
+      r->pos_index = ++i;
+    }
+    for (c = dom_first_child(parent); c != NULL; c = dom_next_sibling(c))
+      if (dom_type(c) == DOM_NODE_ELEMENT)
+        rec(c)->pos_last = i - rec(c)->pos_index + 1;
+  }
+  return from_end ? s->pos_last : s->pos_index;
+}
+
+static size_t collect_bucket(style_engine *e, const strmap *m, const char *k,
+                             size_t len, const dom_node *el,
+                             const css_match_ctx *ctx, size_t n) {
+  size_t count;
+  void *const *v = strmap_get(m, k, len, &count);
+  for (size_t i = 0; i < count; ++i) {
+    rule_ref *r = v[i];
+    if (css_selector_matches(r->sel, el, ctx))
+      e->matched[n++] = r;
+  }
+  return n;
+}
+
+typedef struct {
+  const char *start;
+  size_t len;
+} span;
+
+/* Splits a class attribute; returns the number of distinct classes. */
+static size_t class_tokens(const char *s, size_t len, span *out, size_t max) {
+  size_t n = 0, i = 0;
+  while (i < len && n < max) {
+    while (i < len && strchr(" \t\n\r\f", s[i]))
+      ++i;
+    size_t b = i;
+    while (i < len && !strchr(" \t\n\r\f", s[i]))
+      ++i;
+    if (i > b) {
+      int dup = 0;
+      for (size_t j = 0; j < n && !dup; ++j)
+        dup = out[j].len == i - b && memcmp(out[j].start, s + b, i - b) == 0;
+      if (!dup) {
+        out[n].start = s + b;
+        out[n].len = i - b;
+        ++n;
+      }
+    }
+  }
+  return n;
+}
+
+static size_t match_rules(style_engine *e, const dom_node *el) {
+  css_match_ctx ctx = {state_cb, e, e->focused, position_cb};
+  size_t n = 0, len;
+  const char *id = dom_attr(el, "id", &len);
+  if (id != NULL && len > 0)
+    n = collect_bucket(e, &e->by_id, id, len, el, &ctx, n);
+  const char *cls = dom_attr(el, "class", &len);
+  if (cls != NULL) {
+    span toks[64];
+    size_t k = class_tokens(cls, len, toks, 64);
+    for (size_t i = 0; i < k; ++i)
+      n = collect_bucket(e, &e->by_class, toks[i].start, toks[i].len, el,
+                         &ctx, n);
+  }
+  const char *tag = dom_tag(el, &len);
+  if (tag != NULL)
+    n = collect_bucket(e, &e->by_type, tag, len, el, &ctx, n);
+  for (size_t i = 0; i < e->universal_count; ++i)
+    if (css_selector_matches(e->universal[i]->sel, el, &ctx))
+      e->matched[n++] = e->universal[i];
+  /* A selector sits in exactly one bucket, but a class listed twice is
+   * already deduplicated above; sorting gives cascade order. */
+  qsort(e->matched, n, sizeof *e->matched, cmp_rules);
+  return n;
+}
+
+static int decl_level(const css_decl *d, int ua, int is_inline) {
+  if (is_inline)
+    return d->important ? LVL_INLINE_IMP : LVL_INLINE;
+  if (ua)
+    return d->important ? LVL_UA_IMP : LVL_UA;
+  return d->important ? LVL_AUTHOR_IMP : LVL_AUTHOR;
+}
+
+/* Fills slot[] with the winning declaration per property. */
+static void cascade(style_engine *e, size_t nmatched, const style_node *s,
+                    const css_decl *slot[CSS_PROP_COUNT]) {
+  memset(slot, 0, CSS_PROP_COUNT * sizeof *slot);
+  for (int level = 0; level < LVL_COUNT; ++level) {
+    if (level == LVL_INLINE || level == LVL_INLINE_IMP) {
+      for (size_t i = 0; i < s->inline_decls.count; ++i) {
+        const css_decl *d = &s->inline_decls.items[i];
+        if (decl_level(d, 0, 1) == level)
+          slot[d->prop] = d;
+      }
+      continue;
+    }
+    for (size_t r = 0; r < nmatched; ++r) {
+      const rule_ref *ref = e->matched[r];
+      for (size_t i = 0; i < ref->ndecl; ++i) {
+        const css_decl *d = &ref->decls[i];
+        if (decl_level(d, ref->ua, 0) == level)
+          slot[d->prop] = d;
+      }
+    }
+  }
+}
+
+/* --- computed values ---------------------------------------------------- */
+
+typedef struct {
+  float font_size, root_font_size, vw, vh;
+} units;
+
+static float to_px(const css_value *v, const units *u) {
+  float n = v->number;
+  switch ((css_unit)v->unit) {
+  case CSS_UNIT_PX:
+    return n;
+  case CSS_UNIT_EM:
+    return n * u->font_size;
+  case CSS_UNIT_REM:
+    return n * u->root_font_size;
+  case CSS_UNIT_EX:
+  case CSS_UNIT_CH:
+    return n * u->font_size * 0.5f;
+  case CSS_UNIT_VW:
+    return n * u->vw / 100.0f;
+  case CSS_UNIT_VH:
+    return n * u->vh / 100.0f;
+  case CSS_UNIT_VMIN:
+    return n * (u->vw < u->vh ? u->vw : u->vh) / 100.0f;
+  case CSS_UNIT_VMAX:
+    return n * (u->vw > u->vh ? u->vw : u->vh) / 100.0f;
+  }
+  return n;
+}
+
+static style_length length_of(const css_value *v, const units *u) {
+  style_length l = {0, STYLE_UNIT_PX};
+  switch ((css_value_kind)v->kind) {
+  case CSS_V_LENGTH:
+    l.value = to_px(v, u);
+    break;
+  case CSS_V_PERCENT:
+    l.value = v->number;
+    l.unit = STYLE_UNIT_PERCENT;
+    break;
+  case CSS_V_NUMBER:
+    l.value = v->number;
+    l.unit = STYLE_UNIT_NUMBER;
+    break;
+  case CSS_V_KEYWORD:
+    l.unit = v->ident == KW_AUTO      ? STYLE_UNIT_AUTO
+             : v->ident == KW_NONE    ? STYLE_UNIT_NONE
+             : v->ident == KW_NORMAL  ? STYLE_UNIT_NORMAL
+             : v->ident == KW_CONTENT ? STYLE_UNIT_CONTENT
+                                      : STYLE_UNIT_PX;
+    break;
+  default:
+    break;
+  }
+  return l;
+}
+
+static style_color color_of(uint32_t rgba) {
+  style_color c = {(uint8_t)(rgba >> 24), (uint8_t)(rgba >> 16),
+                   (uint8_t)(rgba >> 8), (uint8_t)rgba};
+  return c;
+}
+
+static style_color color_value(const css_value *v, style_color current) {
+  return v->kind == CSS_V_CURRENT_COLOR ? current : color_of(v->rgba);
+}
+
+static uint16_t bolder(uint16_t w) {
+  return w < 350 ? 400 : w < 550 ? 700 : w < 900 ? 900 : w;
+}
+
+static uint16_t lighter(uint16_t w) {
+  return w < 100 ? w : w < 550 ? 100 : w < 750 ? 400 : 700;
+}
+
+/* Copies one property's computed value from `from` (inheritance). */
+static void copy_prop(style_computed *to, const style_computed *from,
+                      css_prop p) {
+  switch (p) {
+  case CSS_PROP_DISPLAY: to->display = from->display; break;
+  case CSS_PROP_POSITION: to->position = from->position; break;
+  case CSS_PROP_BOX_SIZING: to->box_sizing = from->box_sizing; break;
+  case CSS_PROP_VISIBILITY: to->visibility = from->visibility; break;
+  case CSS_PROP_OVERFLOW_X: to->overflow_x = from->overflow_x; break;
+  case CSS_PROP_OVERFLOW_Y: to->overflow_y = from->overflow_y; break;
+  case CSS_PROP_WIDTH: to->width = from->width; break;
+  case CSS_PROP_HEIGHT: to->height = from->height; break;
+  case CSS_PROP_MIN_WIDTH: to->min_width = from->min_width; break;
+  case CSS_PROP_MIN_HEIGHT: to->min_height = from->min_height; break;
+  case CSS_PROP_MAX_WIDTH: to->max_width = from->max_width; break;
+  case CSS_PROP_MAX_HEIGHT: to->max_height = from->max_height; break;
+  case CSS_PROP_MARGIN_TOP:
+  case CSS_PROP_MARGIN_RIGHT:
+  case CSS_PROP_MARGIN_BOTTOM:
+  case CSS_PROP_MARGIN_LEFT:
+    to->margin[p - CSS_PROP_MARGIN_TOP] = from->margin[p - CSS_PROP_MARGIN_TOP];
+    break;
+  case CSS_PROP_PADDING_TOP:
+  case CSS_PROP_PADDING_RIGHT:
+  case CSS_PROP_PADDING_BOTTOM:
+  case CSS_PROP_PADDING_LEFT:
+    to->padding[p - CSS_PROP_PADDING_TOP] =
+        from->padding[p - CSS_PROP_PADDING_TOP];
+    break;
+  case CSS_PROP_TOP:
+  case CSS_PROP_RIGHT:
+  case CSS_PROP_BOTTOM:
+  case CSS_PROP_LEFT:
+    to->inset[p - CSS_PROP_TOP] = from->inset[p - CSS_PROP_TOP];
+    break;
+  case CSS_PROP_BORDER_TOP_WIDTH:
+  case CSS_PROP_BORDER_RIGHT_WIDTH:
+  case CSS_PROP_BORDER_BOTTOM_WIDTH:
+  case CSS_PROP_BORDER_LEFT_WIDTH:
+    to->border_width[p - CSS_PROP_BORDER_TOP_WIDTH] =
+        from->border_width[p - CSS_PROP_BORDER_TOP_WIDTH];
+    break;
+  case CSS_PROP_BORDER_TOP_STYLE:
+  case CSS_PROP_BORDER_RIGHT_STYLE:
+  case CSS_PROP_BORDER_BOTTOM_STYLE:
+  case CSS_PROP_BORDER_LEFT_STYLE:
+    to->border_style[p - CSS_PROP_BORDER_TOP_STYLE] =
+        from->border_style[p - CSS_PROP_BORDER_TOP_STYLE];
+    break;
+  case CSS_PROP_BORDER_TOP_COLOR:
+  case CSS_PROP_BORDER_RIGHT_COLOR:
+  case CSS_PROP_BORDER_BOTTOM_COLOR:
+  case CSS_PROP_BORDER_LEFT_COLOR:
+    to->border_color[p - CSS_PROP_BORDER_TOP_COLOR] =
+        from->border_color[p - CSS_PROP_BORDER_TOP_COLOR];
+    break;
+  case CSS_PROP_BORDER_TOP_LEFT_RADIUS:
+  case CSS_PROP_BORDER_TOP_RIGHT_RADIUS:
+  case CSS_PROP_BORDER_BOTTOM_RIGHT_RADIUS:
+  case CSS_PROP_BORDER_BOTTOM_LEFT_RADIUS:
+    to->border_radius[p - CSS_PROP_BORDER_TOP_LEFT_RADIUS] =
+        from->border_radius[p - CSS_PROP_BORDER_TOP_LEFT_RADIUS];
+    break;
+  case CSS_PROP_Z_INDEX:
+    to->z_index = from->z_index;
+    to->z_index_auto = from->z_index_auto;
+    break;
+  case CSS_PROP_FLEX_DIRECTION: to->flex_direction = from->flex_direction; break;
+  case CSS_PROP_FLEX_WRAP: to->flex_wrap = from->flex_wrap; break;
+  case CSS_PROP_JUSTIFY_CONTENT: to->justify_content = from->justify_content; break;
+  case CSS_PROP_ALIGN_ITEMS: to->align_items = from->align_items; break;
+  case CSS_PROP_ALIGN_SELF: to->align_self = from->align_self; break;
+  case CSS_PROP_ALIGN_CONTENT: to->align_content = from->align_content; break;
+  case CSS_PROP_FLEX_GROW: to->flex_grow = from->flex_grow; break;
+  case CSS_PROP_FLEX_SHRINK: to->flex_shrink = from->flex_shrink; break;
+  case CSS_PROP_FLEX_BASIS: to->flex_basis = from->flex_basis; break;
+  case CSS_PROP_ROW_GAP: to->row_gap = from->row_gap; break;
+  case CSS_PROP_COLUMN_GAP: to->column_gap = from->column_gap; break;
+  case CSS_PROP_ORDER: to->order = from->order; break;
+  case CSS_PROP_COLOR: to->color = from->color; break;
+  case CSS_PROP_BACKGROUND_COLOR: to->background_color = from->background_color; break;
+  case CSS_PROP_OPACITY: to->opacity = from->opacity; break;
+  case CSS_PROP_CURSOR: to->cursor = from->cursor; break;
+  case CSS_PROP_FONT_FAMILY: to->font_family = from->font_family; break;
+  case CSS_PROP_FONT_SIZE: to->font_size = from->font_size; break;
+  case CSS_PROP_FONT_WEIGHT: to->font_weight = from->font_weight; break;
+  case CSS_PROP_FONT_STYLE: to->font_style = from->font_style; break;
+  case CSS_PROP_TEXT_ALIGN: to->text_align = from->text_align; break;
+  case CSS_PROP_WHITE_SPACE: to->white_space = from->white_space; break;
+  case CSS_PROP_TEXT_DECORATION_LINE: to->text_decoration = from->text_decoration; break;
+  case CSS_PROP_LINE_HEIGHT: to->line_height = from->line_height; break;
+  case CSS_PROP_LETTER_SPACING: to->letter_spacing = from->letter_spacing; break;
+  case CSS_PROP_COUNT: break;
+  }
+}
+
+/* Sets one property from a specified (non-global) value. */
+static void apply_value(style_engine *e, style_computed *c,
+                        const style_computed *parent, css_prop p,
+                        const css_value *v, const units *u) {
+  switch (p) {
+  case CSS_PROP_DISPLAY: c->display = (uint8_t)v->ident; break;
+  case CSS_PROP_POSITION: c->position = (uint8_t)v->ident; break;
+  case CSS_PROP_BOX_SIZING: c->box_sizing = (uint8_t)v->ident; break;
+  case CSS_PROP_VISIBILITY: c->visibility = (uint8_t)v->ident; break;
+  case CSS_PROP_OVERFLOW_X: c->overflow_x = (uint8_t)v->ident; break;
+  case CSS_PROP_OVERFLOW_Y: c->overflow_y = (uint8_t)v->ident; break;
+  case CSS_PROP_WIDTH: c->width = length_of(v, u); break;
+  case CSS_PROP_HEIGHT: c->height = length_of(v, u); break;
+  case CSS_PROP_MIN_WIDTH:
+  case CSS_PROP_MIN_HEIGHT: {
+    style_length l = length_of(v, u);
+    if (l.unit == STYLE_UNIT_AUTO) /* min-size: auto behaves as 0 here */
+      l.unit = STYLE_UNIT_PX, l.value = 0;
+    if (p == CSS_PROP_MIN_WIDTH)
+      c->min_width = l;
+    else
+      c->min_height = l;
+    break;
+  }
+  case CSS_PROP_MAX_WIDTH: c->max_width = length_of(v, u); break;
+  case CSS_PROP_MAX_HEIGHT: c->max_height = length_of(v, u); break;
+  case CSS_PROP_MARGIN_TOP:
+  case CSS_PROP_MARGIN_RIGHT:
+  case CSS_PROP_MARGIN_BOTTOM:
+  case CSS_PROP_MARGIN_LEFT:
+    c->margin[p - CSS_PROP_MARGIN_TOP] = length_of(v, u);
+    break;
+  case CSS_PROP_PADDING_TOP:
+  case CSS_PROP_PADDING_RIGHT:
+  case CSS_PROP_PADDING_BOTTOM:
+  case CSS_PROP_PADDING_LEFT:
+    c->padding[p - CSS_PROP_PADDING_TOP] = length_of(v, u);
+    break;
+  case CSS_PROP_TOP:
+  case CSS_PROP_RIGHT:
+  case CSS_PROP_BOTTOM:
+  case CSS_PROP_LEFT:
+    c->inset[p - CSS_PROP_TOP] = length_of(v, u);
+    break;
+  case CSS_PROP_BORDER_TOP_WIDTH:
+  case CSS_PROP_BORDER_RIGHT_WIDTH:
+  case CSS_PROP_BORDER_BOTTOM_WIDTH:
+  case CSS_PROP_BORDER_LEFT_WIDTH:
+    c->border_width[p - CSS_PROP_BORDER_TOP_WIDTH] = to_px(v, u);
+    break;
+  case CSS_PROP_BORDER_TOP_STYLE:
+  case CSS_PROP_BORDER_RIGHT_STYLE:
+  case CSS_PROP_BORDER_BOTTOM_STYLE:
+  case CSS_PROP_BORDER_LEFT_STYLE:
+    c->border_style[p - CSS_PROP_BORDER_TOP_STYLE] = (uint8_t)v->ident;
+    break;
+  case CSS_PROP_BORDER_TOP_COLOR:
+  case CSS_PROP_BORDER_RIGHT_COLOR:
+  case CSS_PROP_BORDER_BOTTOM_COLOR:
+  case CSS_PROP_BORDER_LEFT_COLOR:
+    c->border_color[p - CSS_PROP_BORDER_TOP_COLOR] = color_value(v, c->color);
+    break;
+  case CSS_PROP_BORDER_TOP_LEFT_RADIUS:
+  case CSS_PROP_BORDER_TOP_RIGHT_RADIUS:
+  case CSS_PROP_BORDER_BOTTOM_RIGHT_RADIUS:
+  case CSS_PROP_BORDER_BOTTOM_LEFT_RADIUS:
+    c->border_radius[p - CSS_PROP_BORDER_TOP_LEFT_RADIUS] = length_of(v, u);
+    break;
+  case CSS_PROP_Z_INDEX:
+    c->z_index_auto = v->kind == CSS_V_KEYWORD;
+    c->z_index = c->z_index_auto ? 0 : (int)v->number;
+    break;
+  case CSS_PROP_FLEX_DIRECTION: c->flex_direction = (uint8_t)v->ident; break;
+  case CSS_PROP_FLEX_WRAP: c->flex_wrap = (uint8_t)v->ident; break;
+  case CSS_PROP_JUSTIFY_CONTENT: c->justify_content = (uint8_t)v->ident; break;
+  case CSS_PROP_ALIGN_ITEMS: c->align_items = (uint8_t)v->ident; break;
+  case CSS_PROP_ALIGN_SELF: c->align_self = (uint8_t)v->ident; break;
+  case CSS_PROP_ALIGN_CONTENT: c->align_content = (uint8_t)v->ident; break;
+  case CSS_PROP_FLEX_GROW: c->flex_grow = v->number; break;
+  case CSS_PROP_FLEX_SHRINK: c->flex_shrink = v->number; break;
+  case CSS_PROP_FLEX_BASIS: c->flex_basis = length_of(v, u); break;
+  case CSS_PROP_ROW_GAP:
+  case CSS_PROP_COLUMN_GAP: {
+    style_length l = length_of(v, u);
+    if (l.unit == STYLE_UNIT_NORMAL) /* normal = 0 in flex layout */
+      l.unit = STYLE_UNIT_PX, l.value = 0;
+    if (p == CSS_PROP_ROW_GAP)
+      c->row_gap = l;
+    else
+      c->column_gap = l;
+    break;
+  }
+  case CSS_PROP_ORDER: c->order = (int)v->number; break;
+  case CSS_PROP_COLOR:
+    c->color = color_value(v, parent ? parent->color : c->color);
+    break;
+  case CSS_PROP_BACKGROUND_COLOR:
+    c->background_color = color_value(v, c->color);
+    break;
+  case CSS_PROP_OPACITY: c->opacity = v->number; break;
+  case CSS_PROP_CURSOR: c->cursor = (uint8_t)v->ident; break;
+  case CSS_PROP_FONT_FAMILY: {
+    const char *f = intern(e, v->str ? v->str : "sans-serif");
+    c->font_family = f ? f : "sans-serif";
+    break;
+  }
+  case CSS_PROP_FONT_SIZE: {
+    float pfs = parent ? parent->font_size : 16.0f;
+    if (v->kind == CSS_V_LARGER)
+      c->font_size = pfs * 1.2f;
+    else if (v->kind == CSS_V_SMALLER)
+      c->font_size = pfs / 1.2f;
+    else if (v->kind == CSS_V_PERCENT)
+      c->font_size = pfs * v->number / 100.0f;
+    else {
+      /* em and ex in font-size refer to the parent's font size */
+      units pu = *u;
+      pu.font_size = pfs;
+      c->font_size = to_px(v, &pu);
+    }
+    break;
+  }
+  case CSS_PROP_FONT_WEIGHT: {
+    uint16_t pw = parent ? parent->font_weight : 400;
+    if (v->kind == CSS_V_BOLDER)
+      c->font_weight = bolder(pw);
+    else if (v->kind == CSS_V_LIGHTER)
+      c->font_weight = lighter(pw);
+    else
+      c->font_weight = (uint16_t)v->number;
+    break;
+  }
+  case CSS_PROP_FONT_STYLE: c->font_style = (uint8_t)v->ident; break;
+  case CSS_PROP_TEXT_ALIGN: c->text_align = (uint8_t)v->ident; break;
+  case CSS_PROP_WHITE_SPACE: c->white_space = (uint8_t)v->ident; break;
+  case CSS_PROP_TEXT_DECORATION_LINE:
+    c->text_decoration = (uint8_t)v->ident;
+    break;
+  case CSS_PROP_LINE_HEIGHT: {
+    style_length l = length_of(v, u);
+    if (l.unit == STYLE_UNIT_PERCENT) /* percent of the font size */
+      l.unit = STYLE_UNIT_PX, l.value = c->font_size * l.value / 100.0f;
+    c->line_height = l;
+    break;
+  }
+  case CSS_PROP_LETTER_SPACING: c->letter_spacing = to_px(v, u); break;
+  case CSS_PROP_COUNT: break;
+  }
+}
+
+/* Font size first (em depends on it), then color (currentColor), then the
+ * rest in table order. */
+static const css_prop k_order_first[] = {CSS_PROP_FONT_SIZE, CSS_PROP_COLOR};
+
+static void compute_prop(style_engine *e, style_computed *c,
+                         const style_computed *parent,
+                         const css_decl *const slot[CSS_PROP_COUNT],
+                         css_prop p, const units *u) {
+  const css_value *v = slot[p] ? &slot[p]->value : NULL;
+  int inherit = 0;
+  if (v == NULL || v->kind == CSS_V_UNSET)
+    inherit = css_prop_inherited(p);
+  else if (v->kind == CSS_V_INHERIT)
+    inherit = 1;
+  if (inherit && parent != NULL) {
+    copy_prop(c, parent, p);
+    return;
+  }
+  css_value init;
+  if (v == NULL || inherit || v->kind == CSS_V_UNSET ||
+      v->kind == CSS_V_INITIAL) {
+    init = css_prop_initial(p);
+    v = &init;
+  }
+  apply_value(e, c, parent, p, v, u);
+}
+
+static uint8_t blockify(uint8_t d) {
+  switch (d) {
+  case STYLE_DISPLAY_INLINE:
+  case STYLE_DISPLAY_INLINE_BLOCK:
+    return STYLE_DISPLAY_BLOCK;
+  case STYLE_DISPLAY_INLINE_FLEX:
+    return STYLE_DISPLAY_FLEX;
+  default:
+    return d;
+  }
+}
+
+static void update_inline(style_engine *e, style_node *s) {
+  size_t len;
+  const char *text = dom_attr(s->node, "style", &len);
+  if (text == NULL) {
+    node_clear_inline(s);
+    return;
+  }
+  if (s->inline_text != NULL && strlen(s->inline_text) == len &&
+      memcmp(s->inline_text, text, len) == 0)
+    return; /* unchanged: keep the parsed declarations */
+  node_clear_inline(s);
+  s->inline_text = malloc(len + 1);
+  if (s->inline_text == NULL)
+    return;
+  memcpy(s->inline_text, text, len);
+  s->inline_text[len] = '\0';
+  log_ctx lc = {"inline", e};
+  if (!css_parse_inline(text, len, &s->inline_decls, &s->inline_arena, log_cb,
+                        &lc))
+    node_clear_inline(s); /* out of memory: no inline style */
+}
+
+static int restyle(style_engine *e, style_node *s,
+                   const style_computed *parent) {
+  update_inline(e, s);
+  size_t nmatched = match_rules(e, s->node);
+  const css_decl *slot[CSS_PROP_COUNT];
+  cascade(e, nmatched, s, slot);
+
+  style_computed c;
+  memset(&c, 0, sizeof c);
+  c.font_family = "sans-serif";
+  units u;
+  u.vw = e->vw;
+  u.vh = e->vh;
+  u.font_size = parent ? parent->font_size : 16.0f;
+  const style_node *root = rec(dom_html(e->doc));
+  u.root_font_size = (root != NULL && root != s && root->pass != 0)
+                         ? root->cs.font_size
+                         : 16.0f;
+
+  for (size_t i = 0; i < sizeof k_order_first / sizeof k_order_first[0]; ++i)
+    compute_prop(e, &c, parent, slot, k_order_first[i], &u);
+  u.font_size = c.font_size;
+  if (s->node == dom_html(e->doc))
+    u.root_font_size = c.font_size; /* rem on the root = its own size */
+  for (int p = 0; p < CSS_PROP_COUNT; ++p)
+    if (p != CSS_PROP_FONT_SIZE && p != CSS_PROP_COLOR)
+      compute_prop(e, &c, parent, slot, (css_prop)p, &u);
+
+  /* Border widths are 0 when the style is none or hidden. */
+  for (int i = 0; i < 4; ++i)
+    if (c.border_style[i] == STYLE_BORDER_NONE ||
+        c.border_style[i] == STYLE_BORDER_HIDDEN)
+      c.border_width[i] = 0;
+
+  /* Blockification: the root, absolutely positioned boxes, and flex
+   * items. */
+  const dom_node *pn = dom_parent(s->node);
+  int parent_is_flex =
+      parent != NULL && (parent->display == STYLE_DISPLAY_FLEX ||
+                         parent->display == STYLE_DISPLAY_INLINE_FLEX);
+  if (dom_type(pn) == DOM_NODE_DOCUMENT ||
+      c.position == STYLE_POSITION_ABSOLUTE ||
+      c.position == STYLE_POSITION_FIXED || parent_is_flex)
+    c.display = blockify(c.display);
+
+  s->cs = c;
+  s->pass = e->pass;
+  return 1;
+}
+
+/* --- the incremental walk ----------------------------------------------- */
+
+/* Finds changed <style> elements along dirty paths. */
+static void scan_style_changes(style_engine *e) {
+  dom_node *root = dom_root(e->doc);
+  for (dom_node *n = root; n != NULL;) {
+    unsigned d = dom_dirty(n);
+    if (tag_is(n, "style") && (d & (DOM_DIRTY_CHILDREN | DOM_DIRTY_STYLE |
+                                    DOM_DIRTY_DESCENDANT)))
+      e->doc_sheets_dirty = 1;
+    if (d & (DOM_DIRTY_DESCENDANT | DOM_DIRTY_CHILDREN))
+      n = dom_next_in_tree(root, n);
+    else
+      n = dom_next_skip_children(root, n);
+  }
+}
+
+
+style_status style_compute(style_engine *e, size_t *restyled) {
+  if (restyled != NULL)
+    *restyled = 0;
+  if (e == NULL)
+    return STYLE_ERR_INVALID_ARG;
+
+  scan_style_changes(e);
+  if (e->doc_sheets_dirty) {
+    if (!collect_doc_sheets(e))
+      return STYLE_ERR_NOMEM;
+    e->restyle_all = 1;
+  }
+  if (e->index_dirty) {
+    if (!build_index(e))
+      return STYLE_ERR_NOMEM;
+    e->restyle_all = 1;
+  }
+
+  if (++e->pass == 0)
+    e->pass = 1; /* 0 means "never styled" */
+  int all = e->restyle_all;
+  int sibling_comb = (e->flags & CSS_SEL_F_SIBLING) != 0;
+  int structural = (e->flags & (CSS_SEL_F_STRUCTURAL | CSS_SEL_F_SIBLING)) != 0;
+  size_t count = 0;
+
+  dom_node *root = dom_root(e->doc);
+  for (dom_node *n = dom_first_child(root); n != NULL;) {
+    if (dom_type(n) != DOM_NODE_ELEMENT) {
+      n = dom_next_skip_children(root, n);
+      continue;
+    }
+    unsigned d = dom_dirty(n);
+    style_node *s = rec(n);
+    dom_node *pn = dom_parent(n);
+    const style_node *ps = dom_type(pn) == DOM_NODE_ELEMENT ? rec(pn) : NULL;
+    int parent_restyled = ps != NULL && ps->pass == e->pass;
+    int self = (d & DOM_DIRTY_STYLE) != 0;
+    int need = all || self || s == NULL || s->pass == 0 || parent_restyled ||
+               (structural && ps != NULL && (dom_dirty(pn) & DOM_DIRTY_CHILDREN)) ||
+               (structural && (d & DOM_DIRTY_CHILDREN)) ||
+               /* "+"/"~": an earlier sibling changed itself this pass */
+               (sibling_comb && ps != NULL && ps->child_change_pass == e->pass);
+    if (need) {
+      if (s == NULL && (s = node_get(e, n)) == NULL)
+        return STYLE_ERR_NOMEM;
+      s->self_change = (uint8_t)(self || s->pass == 0);
+      restyle(e, s, ps ? &ps->cs : NULL);
+      if (s->self_change && ps != NULL)
+        ((style_node *)ps)->child_change_pass = e->pass;
+      ++count;
+      n = dom_next_in_tree(root, n);
+    } else if (d & (DOM_DIRTY_DESCENDANT | DOM_DIRTY_CHILDREN)) {
+      n = dom_next_in_tree(root, n);
+    } else {
+      n = dom_next_skip_children(root, n);
+    }
+  }
+  e->restyle_all = 0;
+  if (restyled != NULL)
+    *restyled = count;
+  return STYLE_OK;
+}
+
+/* --- queries ------------------------------------------------------------ */
+
+const style_computed *style_get(const style_engine *e, const dom_node *el) {
+  if (e == NULL || el == NULL || dom_type(el) != DOM_NODE_ELEMENT)
+    return NULL;
+  const style_node *s = rec(el);
+  return s != NULL && s->pass != 0 ? &s->cs : NULL;
+}
+
+void **style_layout_slot(const style_engine *e, const dom_node *el) {
+  if (e == NULL || el == NULL || dom_type(el) != DOM_NODE_ELEMENT)
+    return NULL;
+  style_node *s = rec(el);
+  return s != NULL && s->pass != 0 ? &s->layout : NULL;
+}
+
+const char *style_status_str(style_status status) {
+  switch (status) {
+  case STYLE_OK:
+    return "ok";
+  case STYLE_ERR_INVALID_ARG:
+    return "invalid argument";
+  case STYLE_ERR_NOMEM:
+    return "out of memory";
+  case STYLE_ERR_NOT_FOUND:
+    return "not found";
+  }
+  return "unknown error";
+}

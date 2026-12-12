@@ -34,6 +34,8 @@
 typedef struct node_ext {
   void *userdata;
   unsigned dirty;
+  int in_use;
+  lxb_dom_node_t *node;     /* owner, for the release hook */
   struct node_ext *next_free;
 } node_ext;
 
@@ -51,6 +53,8 @@ struct dom_document {
   node_ext *free_ext;
   strmap ids, classes;
   int index_valid;
+  dom_release_fn release_fn;
+  void *release_userdata;
 };
 
 #define LXB(n) ((lxb_dom_node_t *)(n))
@@ -81,7 +85,7 @@ static node_ext *ext_ensure(lxb_dom_node_t *n) {
     return n->user;
   dom_document *doc = doc_of(n);
   if (doc->free_ext == NULL) {
-    ext_block *b = malloc(sizeof *b);
+    ext_block *b = calloc(1, sizeof *b); /* in_use = 0 everywhere */
     if (b == NULL)
       return NULL;
     b->next = doc->blocks;
@@ -95,9 +99,17 @@ static node_ext *ext_ensure(lxb_dom_node_t *n) {
   doc->free_ext = e->next_free;
   e->userdata = NULL;
   e->dirty = DOM_DIRTY_ALL; /* same meaning as having no record */
+  e->in_use = 1;
+  e->node = n;
   e->next_free = NULL;
   n->user = e;
   return e;
+}
+
+static void notify_release(dom_document *doc, node_ext *e) {
+  if (doc->release_fn != NULL && e->userdata != NULL)
+    doc->release_fn(DOMN(e->node), e->userdata, doc->release_userdata);
+  e->userdata = NULL;
 }
 
 static void ext_release_subtree(dom_document *doc, lxb_dom_node_t *root) {
@@ -105,6 +117,9 @@ static void ext_release_subtree(dom_document *doc, lxb_dom_node_t *root) {
        n = (lxb_dom_node_t *)dom_next_in_tree(DOMN(root), DOMN(n))) {
     node_ext *e = n->user;
     if (e != NULL && e != &doc->root_ext) {
+      notify_release(doc, e);
+      e->in_use = 0;
+      e->node = NULL;
       e->next_free = doc->free_ext;
       doc->free_ext = e;
       n->user = NULL;
@@ -163,6 +178,7 @@ static dom_status doc_create(dom_document **out) {
   lxb_dom_document_t *d = lxb_dom_interface_document(doc->html);
   d->user = doc;
   doc->root_ext.dirty = DOM_DIRTY_ALL;
+  doc->root_ext.node = lxb_dom_interface_node(doc->html);
   *out = doc;
   return DOM_OK;
 }
@@ -256,6 +272,12 @@ dom_status dom_load_file(const char *path, dom_document **out) {
 void dom_destroy(dom_document *doc) {
   if (doc == NULL)
     return;
+  /* Every live record, attached or not, is in a block. */
+  for (ext_block *b = doc->blocks; b != NULL; b = b->next)
+    for (int i = 0; i < EXT_BLOCK; ++i)
+      if (b->items[i].in_use)
+        notify_release(doc, &b->items[i]);
+  notify_release(doc, &doc->root_ext);
   lxb_html_document_destroy(doc->html);
   strmap_free(&doc->ids);
   strmap_free(&doc->classes);
@@ -919,6 +941,11 @@ unsigned dom_dirty(const dom_node *node) {
   return e ? e->dirty : DOM_DIRTY_ALL;
 }
 
+void dom_mark_dirty(dom_node *node, unsigned flags) {
+  if (node != NULL)
+    mark(LXB(node), flags & DOM_DIRTY_ALL);
+}
+
 void dom_clear_dirty(dom_node *node, unsigned flags) {
   if (node == NULL)
     return;
@@ -940,6 +967,14 @@ void dom_set_userdata(dom_node *node, void *userdata) {
   node_ext *e = userdata ? ext_ensure(LXB(node)) : ext_get(LXB(node));
   if (e != NULL)
     e->userdata = userdata;
+}
+
+void dom_set_release_hook(dom_document *doc, dom_release_fn fn,
+                          void *userdata) {
+  if (doc == NULL)
+    return;
+  doc->release_fn = fn;
+  doc->release_userdata = userdata;
 }
 
 void *dom_userdata(const dom_node *node) {

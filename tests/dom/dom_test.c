@@ -580,6 +580,69 @@ UT_TEST(large_document_stays_fast_and_correct) {
   dom_destroy(doc);
 }
 
+
+/* --- release hook and explicit dirty marking ---------------------------- */
+
+typedef struct {
+  int calls;
+  int sum; /* sum of the ints the userdata pointers point to */
+  void *last_ud;
+} release_log;
+
+static void on_release(dom_node *node, void *node_userdata, void *userdata) {
+  release_log *log = userdata;
+  UT_ASSERT_NOT_NULL(node);
+  ++log->calls;
+  log->sum += *(int *)node_userdata;
+  log->last_ud = node_userdata;
+}
+
+UT_TEST(release_hook_sees_every_node_with_userdata) {
+  static int a = 1, b = 10, c = 100, d = 1000;
+  release_log log = {0};
+  dom_document *doc = parse("<div id=o><p id=p>x</p></div><i id=i></i>");
+  dom_set_release_hook(doc, on_release, &log);
+  dom_set_userdata(dom_get_by_id(doc, "o"), &a);
+  dom_set_userdata(dom_get_by_id(doc, "p"), &b);
+  dom_set_userdata(dom_get_by_id(doc, "i"), &c);
+  dom_node *loose = NULL; /* created, never attached */
+  UT_ASSERT_EQ_INT(DOM_OK, dom_create_element(doc, "span", &loose));
+  dom_set_userdata(loose, &d);
+
+  UT_ASSERT_EQ_INT(DOM_OK, dom_remove(dom_get_by_id(doc, "o")));
+  UT_ASSERT_EQ_INT(2, log.calls); /* <div> and <p> */
+  UT_ASSERT_EQ_INT(11, log.sum);
+
+  /* Replacing children through dom_set_text releases them too. */
+  dom_node *i = dom_get_by_id(doc, "i");
+  dom_node *t = NULL;
+  UT_ASSERT_EQ_INT(DOM_OK, dom_create_text(doc, "t", 1, &t));
+  UT_ASSERT_EQ_INT(DOM_OK, dom_append(i, t));
+  static int e = 10000;
+  dom_set_userdata(t, &e);
+  UT_ASSERT_EQ_INT(DOM_OK, dom_set_text(i, "u", 1));
+  UT_ASSERT_EQ_INT(3, log.calls);
+  UT_ASSERT(log.last_ud == &e);
+
+  /* A node whose userdata was cleared is not reported. */
+  dom_set_userdata(i, NULL);
+  dom_destroy(doc);
+  UT_ASSERT_EQ_INT(4, log.calls); /* only the loose <span> is left */
+  UT_ASSERT_EQ_INT(11011, log.sum);
+}
+
+UT_TEST(mark_dirty_sets_flags_and_ancestors) {
+  dom_document *doc = parse("<div id=o><p id=p></p></div>");
+  dom_node *o = dom_get_by_id(doc, "o"), *p = dom_get_by_id(doc, "p");
+  dom_clear_dirty_subtree(dom_root(doc));
+  dom_mark_dirty(p, DOM_DIRTY_STYLE);
+  UT_ASSERT_EQ_UINT(DOM_DIRTY_STYLE, dom_dirty(p));
+  UT_ASSERT_EQ_UINT(DOM_DIRTY_DESCENDANT, dom_dirty(o));
+  UT_ASSERT_EQ_UINT(DOM_DIRTY_DESCENDANT, dom_dirty(dom_root(doc)));
+  dom_mark_dirty(NULL, DOM_DIRTY_STYLE); /* ignored */
+  dom_destroy(doc);
+}
+
 int main(void) {
   static const ut_case cases[] = {
       UT_CASE(parse_rejects_bad_arguments),
@@ -610,6 +673,8 @@ int main(void) {
       UT_CASE(serialize_whole_document_and_writer_errors),
       UT_CASE(status_strings_are_distinct),
       UT_CASE(large_document_stays_fast_and_correct),
+      UT_CASE(release_hook_sees_every_node_with_userdata),
+      UT_CASE(mark_dirty_sets_flags_and_ancestors),
   };
   return ut_run("dom", cases, UT_COUNT(cases));
 }

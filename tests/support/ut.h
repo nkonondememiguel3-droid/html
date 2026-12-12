@@ -34,6 +34,12 @@ typedef struct ut_case {
 /* Runs every case; returns 0 when all pass, 1 otherwise (CTest exit code). */
 int ut_run(const char *suite, const ut_case *cases, size_t count);
 
+/* Optional: called after every test, including failed ones (a failed
+ * assertion skips the rest of the test body), before the leak check. Use
+ * it to free shared fixtures so one failure cannot leak into the next
+ * test. Pass NULL to remove. */
+void ut_set_teardown(ut_fn fn);
+
 /* Internal: record a failure and abort the current test. */
 void ut_fail(const char *file, int line, const char *fmt, ...);
 /* Internal: mark the current test as skipped and abort it. */

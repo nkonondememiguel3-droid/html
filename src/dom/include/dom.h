@@ -140,6 +140,9 @@ dom_status dom_remove(dom_node *node);
 /* --- dirty tracking ----------------------------------------------------- */
 
 unsigned dom_dirty(const dom_node *node);
+/* Sets flags on `node` and DOM_DIRTY_DESCENDANT on its ancestors, e.g. when
+ * an interaction state such as :hover changes. */
+void dom_mark_dirty(dom_node *node, unsigned flags);
 void dom_clear_dirty(dom_node *node, unsigned flags);
 /* Clears every flag on every node of the subtree. */
 void dom_clear_dirty_subtree(dom_node *root);
@@ -148,6 +151,15 @@ void dom_clear_dirty_subtree(dom_node *root);
 
 void dom_set_userdata(dom_node *node, void *userdata);
 void *dom_userdata(const dom_node *node);
+
+/* Called once for every node with non-NULL userdata that is freed: by
+ * dom_remove, by dom_set_text replacing children, and by dom_destroy
+ * (including nodes that were created but never attached). The node may
+ * only be used to identify it; do not navigate from it. */
+typedef void (*dom_release_fn)(dom_node *node, void *node_userdata,
+                               void *userdata);
+void dom_set_release_hook(dom_document *doc, dom_release_fn fn,
+                          void *userdata);
 
 /* --- misc --------------------------------------------------------------- */
 

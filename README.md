@@ -19,6 +19,8 @@ and a Vulkan 1.3 renderer draws it in a native window. Windows only for v1.
 ./scripts/run-example.ps1 mock_ui --screenshot ui.ppm   # headless render
 ./scripts/run-example.ps1 dom_tree                       # document tree demo
 ./scripts/run-example.ps1 dom_tree --bench 20000         # parse/lookup timing
+./scripts/run-example.ps1 style_inspector                # cascade demo
+./scripts/run-example.ps1 style_inspector --bench 5000   # restyle timing
 ```
 
 Or with CMake directly: `cmake --preset msvc`, `cmake --build --preset debug`,
@@ -29,6 +31,7 @@ Or with CMake directly: `cmake --preset msvc`, `cmake --build --preset debug`,
 | Path | What |
 | --- | --- |
 | `src/dom/` | document tree over lexbor (`dom.h`, no lexbor types exposed): parsing, navigation, attributes, classes, id/class lookup, edits, dirty flags |
+| `src/style/` | CSS tokenizer, properties and shorthands, selectors, stylesheet parser, and the cascade engine (`style.h`): computed styles with incremental restyling |
 | `src/platform/` | Win32 window, events, Vulkan surface hook (`plat.h`) |
 | `src/display_list/` | drawing commands (`display_list.h`) and their GPU encoding |
 | `src/render/` | Vulkan renderer (`render.h`, no Vulkan types exposed); headless mode for tests and screenshots |
@@ -65,3 +68,34 @@ dom_destroy(doc);
 Strings come back as UTF-8 and stay owned by the document. Lookups by id and
 class use hash indexes rebuilt only after a change that affects them (about
 165 ns per id lookup on a 20,000-element page in Release).
+
+## Styling a document
+
+```c
+style_engine *styles = NULL;
+style_engine_create(doc, &styles);            /* reads <style> and style="" */
+style_set_log(styles, print_problem, NULL);   /* file:line:col messages */
+style_set_viewport(styles, 1024, 768);        /* for vw/vh */
+
+int app_css;
+style_add_sheet(styles, "app.css", css, css_len, &app_css);
+style_compute(styles, NULL);                  /* first full pass */
+
+const style_computed *cs = style_get(styles, dom_get_by_id(doc, "save"));
+/* cs->display, cs->margin[STYLE_TOP], cs->color, cs->font_size, ... */
+
+style_set_state(styles, button, STYLE_STATE_HOVER);   /* from input events */
+size_t restyled;
+style_compute(styles, &restyled);             /* only what changed */
+style_replace_sheet(styles, app_css, new_css, new_len); /* hot reload */
+style_engine_destroy(styles);                 /* before or after dom_destroy */
+```
+
+Supported: type, class, id, attribute and universal selectors, all four
+combinators, `:hover :active :focus :focus-within :checked :disabled
+:enabled :link :visited :root :empty`, the `:nth-*`, `:first-*`, `:last-*` and `:only-*`
+families, `:not() :is() :where()`, and `!important`. The cascade orders
+user-agent, author and inline declarations, applies inheritance and the
+`inherit`/`initial`/`unset` keywords, and resolves `em rem vw vh vmin vmax`
+and `currentColor`. Not yet: `@media` and other at-rules, `var()`, `calc()`,
+pseudo-elements, CSS nesting. They are skipped and reported to the log.

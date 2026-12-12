@@ -69,6 +69,10 @@ static void ut_setup_crt(void) {
   setvbuf(stderr, NULL, _IONBF, 0);
 }
 
+static ut_fn ut_teardown_fn;
+
+void ut_set_teardown(ut_fn fn) { ut_teardown_fn = fn; }
+
 int ut_run(const char *suite, const ut_case *cases, size_t count) {
   size_t passed = 0, failed = 0, skipped = 0;
   ut_setup_crt();
@@ -82,6 +86,14 @@ int ut_run(const char *suite, const ut_case *cases, size_t count) {
     ut_current = UT_PASS;
     if (setjmp(ut_jump) == 0)
       cases[i].fn();
+    if (ut_teardown_fn != NULL) {
+      ut_result saved = ut_current;
+      ut_current = UT_PASS;
+      if (setjmp(ut_jump) == 0)
+        ut_teardown_fn();
+      if (saved != UT_PASS)
+        ut_current = saved;
+    }
 
     if (ut_current == UT_PASS) {
 #if UT_CRT_LEAK_CHECK
