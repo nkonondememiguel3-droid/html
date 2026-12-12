@@ -1,71 +1,31 @@
 /*
- * Vulkan 1.3 implementation of render.h.
+ * Vulkan 1.3 implementation of render.h: instance, device, frame loop.
  *
  * - dynamic rendering (no VkRenderPass / VkFramebuffer objects)
  * - synchronization2 for barriers and submits
- * - two frames in flight; one "image acquired" semaphore and fence per frame,
- *   one "render done" semaphore per swapchain image (a present may still be
- *   waiting on it when the frame slot comes round again)
- * - the swapchain is recreated on resize, OUT_OF_DATE and SUBOPTIMAL, and
- *   frames are skipped while the drawable is 0x0
+ * - window mode: two frames in flight; one "image acquired" semaphore and
+ *   fence per frame, one "render done" semaphore per swapchain image (a
+ *   present may still be waiting on it when the frame slot comes round
+ *   again); the swapchain is recreated on resize, OUT_OF_DATE and
+ *   SUBOPTIMAL, and frames are skipped while the drawable is 0x0
+ * - headless mode: one offscreen image; every frame is copied to a readback
+ *   buffer and completed before render_end_frame returns
+ *
+ * See vk_target.c for targets and buffers, vk_draw.c for the pipeline.
  */
-#include "render.h"
+#include "render_vk_internal.h"
 #include "vk_choose.h"
-
-#include <vulkan/vulkan.h>
 
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-#define FRAMES_IN_FLIGHT 2
 #define VALIDATION_LAYER "VK_LAYER_KHRONOS_validation"
-
-typedef struct frame_slot {
-  VkCommandPool pool;
-  VkCommandBuffer cmd;
-  VkSemaphore image_acquired;
-  VkFence in_flight;
-} frame_slot;
-
-struct render {
-  render_surface_fn create_surface;
-  render_size_fn get_size;
-  void *window_userdata;
-  render_log_fn log;
-  void *log_userdata;
-  int vsync;
-
-  VkInstance instance;
-  VkDebugUtilsMessengerEXT messenger;
-  PFN_vkDestroyDebugUtilsMessengerEXT destroy_messenger;
-  VkSurfaceKHR surface;
-  VkPhysicalDevice gpu;
-  VkDevice device;
-  uint32_t graphics_family, present_family;
-  VkQueue graphics_queue, present_queue;
-
-  VkSwapchainKHR swapchain;
-  VkSurfaceFormatKHR surface_format;
-  VkExtent2D extent;
-  uint32_t image_count;
-  VkImage *images;
-  VkImageView *views;
-  VkSemaphore *render_done; /* one per swapchain image */
-
-  frame_slot frames[FRAMES_IN_FLIGHT];
-  uint32_t frame_index;
-  uint32_t image_index;
-  int in_frame;
-  int needs_recreate;
-
-  render_stats stats;
-};
 
 /* --- logging ------------------------------------------------------------ */
 
-static void logf_(render *r, render_log_level level, const char *fmt, ...) {
+void rvk_log(render *r, render_log_level level, const char *fmt, ...) {
   char buf[512];
   va_list ap;
   va_start(ap, fmt);
@@ -84,25 +44,27 @@ on_validation(VkDebugUtilsMessageSeverityFlagBitsEXT severity,
   (void)types;
   render *r = ud;
   const char *msg = data && data->pMessage ? data->pMessage : "(no message)";
+  render_log_level level;
   if (severity & VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT) {
     ++r->stats.validation_errors;
-    if (r->log)
-      r->log(r->log_userdata, RENDER_LOG_ERROR, msg);
-    else
-      fprintf(stderr, "vulkan error: %s\n", msg);
+    level = RENDER_LOG_ERROR;
   } else if (severity & VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT) {
     ++r->stats.validation_warnings;
-    if (r->log)
-      r->log(r->log_userdata, RENDER_LOG_WARNING, msg);
-    else
-      fprintf(stderr, "vulkan warning: %s\n", msg);
+    level = RENDER_LOG_WARNING;
+  } else {
+    return VK_FALSE;
   }
+  if (r->log)
+    r->log(r->log_userdata, level, msg);
+  else
+    fprintf(stderr, "vulkan %s: %s\n",
+            level == RENDER_LOG_ERROR ? "error" : "warning", msg);
   return VK_FALSE; /* never abort the call */
 }
 
-static render_status vk_fail(render *r, VkResult res, const char *what) {
+render_status rvk_fail(render *r, VkResult res, const char *what) {
   r->stats.last_vk_result = (int)res;
-  logf_(r, RENDER_LOG_ERROR, "%s failed (VkResult %d)", what, (int)res);
+  rvk_log(r, RENDER_LOG_ERROR, "%s failed (VkResult %d)", what, (int)res);
   switch (res) {
   case VK_ERROR_OUT_OF_HOST_MEMORY:
   case VK_ERROR_OUT_OF_DEVICE_MEMORY:
@@ -115,13 +77,6 @@ static render_status vk_fail(render *r, VkResult res, const char *what) {
     return RENDER_ERR_VULKAN;
   }
 }
-
-#define VK_TRY(r, call)                                                        \
-  do {                                                                         \
-    VkResult vk_res_ = (call);                                                 \
-    if (vk_res_ != VK_SUCCESS)                                                 \
-      return vk_fail((r), vk_res_, #call);                                     \
-  } while (0)
 
 /* --- instance ----------------------------------------------------------- */
 
@@ -164,21 +119,21 @@ static render_status create_instance(render *r, const render_desc *d) {
 
   int validation = d->enable_validation && layer_available(VALIDATION_LAYER);
   if (d->enable_validation && !validation)
-    logf_(r, RENDER_LOG_WARNING,
-          "validation requested but " VALIDATION_LAYER " is not installed");
+    rvk_log(r, RENDER_LOG_WARNING,
+            "validation requested but " VALIDATION_LAYER " is not installed");
   int debug_utils =
       validation &&
       instance_ext_available(NULL, VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
   int layer_settings =
-      validation && instance_ext_available(VALIDATION_LAYER,
-                                           VK_EXT_LAYER_SETTINGS_EXTENSION_NAME);
+      validation && instance_ext_available(
+                        VALIDATION_LAYER, VK_EXT_LAYER_SETTINGS_EXTENSION_NAME);
 
-  const char **exts =
-      malloc((d->instance_extension_count + 2) * sizeof *exts);
+  uint32_t want = r->headless ? 0 : d->instance_extension_count;
+  const char **exts = malloc((want + 2) * sizeof *exts);
   if (exts == NULL)
     return RENDER_ERR_NOMEM;
   uint32_t ext_count = 0;
-  for (uint32_t i = 0; i < d->instance_extension_count; ++i)
+  for (uint32_t i = 0; i < want; ++i)
     exts[ext_count++] = d->instance_extensions[i];
   if (debug_utils)
     exts[ext_count++] = VK_EXT_DEBUG_UTILS_EXTENSION_NAME;
@@ -218,7 +173,7 @@ static render_status create_instance(render *r, const render_desc *d) {
   VkInstanceCreateInfo info = {
       .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
       /* Chained so instance creation and destruction are validated too. */
-      .pNext = debug_utils ? (const void *)&messenger_info
+      .pNext = debug_utils      ? (const void *)&messenger_info
                : layer_settings ? (const void *)&settings_info
                                 : NULL,
       .pApplicationInfo = &app,
@@ -229,13 +184,14 @@ static render_status create_instance(render *r, const render_desc *d) {
   };
   VkResult res = vkCreateInstance(&info, NULL, &r->instance);
   free(exts);
-  if (res == VK_ERROR_INCOMPATIBLE_DRIVER || res == VK_ERROR_LAYER_NOT_PRESENT ||
+  if (res == VK_ERROR_INCOMPATIBLE_DRIVER ||
+      res == VK_ERROR_LAYER_NOT_PRESENT ||
       res == VK_ERROR_EXTENSION_NOT_PRESENT) {
     r->stats.last_vk_result = (int)res;
     return RENDER_ERR_NO_VULKAN;
   }
   if (res != VK_SUCCESS)
-    return vk_fail(r, res, "vkCreateInstance");
+    return rvk_fail(r, res, "vkCreateInstance");
   r->stats.validation_enabled = validation;
 
   if (debug_utils) {
@@ -247,7 +203,7 @@ static render_status create_instance(render *r, const render_desc *d) {
             r->instance, "vkDestroyDebugUtilsMessengerEXT");
     if (create != NULL && r->destroy_messenger != NULL) {
       messenger_info.pNext = NULL;
-      VK_TRY(r, create(r->instance, &messenger_info, NULL, &r->messenger));
+      RVK_TRY(r, create(r->instance, &messenger_info, NULL, &r->messenger));
     }
   }
   return RENDER_OK;
@@ -271,8 +227,7 @@ static int device_has_extension(VkPhysicalDevice gpu, const char *name) {
   return found;
 }
 
-/* Finds the graphics/present families for `gpu`. Returns 0 if unusable or
- * on allocation failure. */
+/* Finds the graphics (and, with a surface, present) queue families. */
 static int find_queues(render *r, VkPhysicalDevice gpu, uint32_t *graphics,
                        uint32_t *present) {
   uint32_t n = 0;
@@ -284,10 +239,13 @@ static int find_queues(render *r, VkPhysicalDevice gpu, uint32_t *graphics,
   int ok = 0;
   if (fams != NULL && can_present != NULL) {
     vkGetPhysicalDeviceQueueFamilyProperties(gpu, &n, fams);
-    for (uint32_t i = 0; i < n; ++i)
-      if (vkGetPhysicalDeviceSurfaceSupportKHR(gpu, i, r->surface,
-                                               &can_present[i]) != VK_SUCCESS)
+    for (uint32_t i = 0; i < n; ++i) {
+      if (r->headless)
+        can_present[i] = VK_TRUE; /* nothing to present to */
+      else if (vkGetPhysicalDeviceSurfaceSupportKHR(
+                   gpu, i, r->surface, &can_present[i]) != VK_SUCCESS)
         can_present[i] = VK_FALSE;
+    }
     *graphics = vkc_choose_queue_family(fams, can_present, n, present);
     ok = *graphics != VKC_NO_QUEUE;
   }
@@ -298,7 +256,7 @@ static int find_queues(render *r, VkPhysicalDevice gpu, uint32_t *graphics,
 
 static render_status pick_device(render *r) {
   uint32_t n = 0;
-  VK_TRY(r, vkEnumeratePhysicalDevices(r->instance, &n, NULL));
+  RVK_TRY(r, vkEnumeratePhysicalDevices(r->instance, &n, NULL));
   if (n == 0)
     return RENDER_ERR_NO_DEVICE;
   VkPhysicalDevice *gpus = malloc(n * sizeof *gpus);
@@ -307,7 +265,7 @@ static render_status pick_device(render *r) {
   VkResult res = vkEnumeratePhysicalDevices(r->instance, &n, gpus);
   if (res != VK_SUCCESS && res != VK_INCOMPLETE) {
     free(gpus);
-    return vk_fail(r, res, "vkEnumeratePhysicalDevices");
+    return rvk_fail(r, res, "vkEnumeratePhysicalDevices");
   }
 
   int best_score = 0;
@@ -326,6 +284,7 @@ static render_status pick_device(render *r) {
         .api_version = props.apiVersion,
         .type = props.deviceType,
         .has_swapchain_ext =
+            r->headless ||
             device_has_extension(gpus[i], VK_KHR_SWAPCHAIN_EXTENSION_NAME),
         .dynamic_rendering = f13.dynamicRendering == VK_TRUE,
         .synchronization2 = f13.synchronization2 == VK_TRUE,
@@ -344,7 +303,8 @@ static render_status pick_device(render *r) {
   free(gpus);
   if (best_score == 0)
     return RENDER_ERR_NO_DEVICE;
-  logf_(r, RENDER_LOG_INFO, "using GPU: %s", r->stats.device_name);
+  vkGetPhysicalDeviceMemoryProperties(r->gpu, &r->mem_props);
+  rvk_log(r, RENDER_LOG_INFO, "using GPU: %s", r->stats.device_name);
   return RENDER_OK;
 }
 
@@ -371,10 +331,10 @@ static render_status create_device(render *r) {
       .pNext = &f13,
       .queueCreateInfoCount = r->graphics_family == r->present_family ? 1u : 2u,
       .pQueueCreateInfos = queues,
-      .enabledExtensionCount = 1,
+      .enabledExtensionCount = r->headless ? 0u : 1u,
       .ppEnabledExtensionNames = exts,
   };
-  VK_TRY(r, vkCreateDevice(r->gpu, &info, NULL, &r->device));
+  RVK_TRY(r, vkCreateDevice(r->gpu, &info, NULL, &r->device));
   vkGetDeviceQueue(r->device, r->graphics_family, 0, &r->graphics_queue);
   vkGetDeviceQueue(r->device, r->present_family, 0, &r->present_queue);
   return RENDER_OK;
@@ -388,184 +348,39 @@ static render_status create_frames(render *r) {
         .flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT,
         .queueFamilyIndex = r->graphics_family,
     };
-    VK_TRY(r, vkCreateCommandPool(r->device, &pool, NULL, &f->pool));
+    RVK_TRY(r, vkCreateCommandPool(r->device, &pool, NULL, &f->pool));
     VkCommandBufferAllocateInfo alloc = {
         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
         .commandPool = f->pool,
         .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
         .commandBufferCount = 1,
     };
-    VK_TRY(r, vkAllocateCommandBuffers(r->device, &alloc, &f->cmd));
-    VkSemaphoreCreateInfo sem = {.sType =
-                                     VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
-    VK_TRY(r, vkCreateSemaphore(r->device, &sem, NULL, &f->image_acquired));
+    RVK_TRY(r, vkAllocateCommandBuffers(r->device, &alloc, &f->cmd));
+    if (!r->headless) {
+      VkSemaphoreCreateInfo sem = {
+          .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+      RVK_TRY(r, vkCreateSemaphore(r->device, &sem, NULL, &f->image_acquired));
+    }
     VkFenceCreateInfo fence = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
                                .flags = VK_FENCE_CREATE_SIGNALED_BIT};
-    VK_TRY(r, vkCreateFence(r->device, &fence, NULL, &f->in_flight));
+    RVK_TRY(r, vkCreateFence(r->device, &fence, NULL, &f->in_flight));
   }
   return RENDER_OK;
 }
 
-/* --- swapchain ---------------------------------------------------------- */
-
-static void destroy_swapchain_images(render *r) {
-  for (uint32_t i = 0; i < r->image_count; ++i) {
-    if (r->views)
-      vkDestroyImageView(r->device, r->views[i], NULL);
-    if (r->render_done)
-      vkDestroySemaphore(r->device, r->render_done[i], NULL);
-  }
-  free(r->images);
-  free(r->views);
-  free(r->render_done);
-  r->images = NULL;
-  r->views = NULL;
-  r->render_done = NULL;
-  r->image_count = 0;
-}
-
-static void window_size(const render *r, uint32_t *w, uint32_t *h) {
-  *w = *h = 0;
-  r->get_size(r->window_userdata, w, h);
-}
-
-/* Creates or recreates the swapchain. RENDER_SKIP when the drawable is 0x0
- * (the old swapchain, if any, is kept). */
-static render_status create_swapchain(render *r) {
-  uint32_t win_w, win_h;
-  window_size(r, &win_w, &win_h);
-  if (win_w == 0 || win_h == 0)
-    return RENDER_SKIP;
-
-  VkSurfaceCapabilitiesKHR caps;
-  VK_TRY(r, vkGetPhysicalDeviceSurfaceCapabilitiesKHR(r->gpu, r->surface,
-                                                      &caps));
-  VkExtent2D extent = vkc_choose_extent(&caps, win_w, win_h);
-  if (extent.width == 0 || extent.height == 0)
-    return RENDER_SKIP;
-
-  uint32_t nf = 0, nm = 0;
-  VK_TRY(r, vkGetPhysicalDeviceSurfaceFormatsKHR(r->gpu, r->surface, &nf,
-                                                 NULL));
-  VK_TRY(r, vkGetPhysicalDeviceSurfacePresentModesKHR(r->gpu, r->surface,
-                                                      &nm, NULL));
-  if (nf == 0 || nm == 0)
-    return RENDER_ERR_SURFACE;
-  VkSurfaceFormatKHR *formats = malloc(nf * sizeof *formats);
-  VkPresentModeKHR *modes = malloc(nm * sizeof *modes);
-  if (formats == NULL || modes == NULL) {
-    free(formats);
-    free(modes);
-    return RENDER_ERR_NOMEM;
-  }
-  VkResult res1 = vkGetPhysicalDeviceSurfaceFormatsKHR(r->gpu, r->surface,
-                                                       &nf, formats);
-  VkResult res2 = vkGetPhysicalDeviceSurfacePresentModesKHR(r->gpu, r->surface,
-                                                            &nm, modes);
-  if ((res1 != VK_SUCCESS && res1 != VK_INCOMPLETE) ||
-      (res2 != VK_SUCCESS && res2 != VK_INCOMPLETE)) {
-    free(formats);
-    free(modes);
-    return vk_fail(r, res1 != VK_SUCCESS ? res1 : res2,
-                   "query surface formats");
-  }
-  r->surface_format = vkc_choose_surface_format(formats, nf);
-  VkPresentModeKHR mode = vkc_choose_present_mode(modes, nm, r->vsync);
-  free(formats);
-  free(modes);
-
-  VkCompositeAlphaFlagBitsKHR alpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
-  if (!(caps.supportedCompositeAlpha & alpha)) {
-    for (uint32_t bit = 1; bit <= VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR;
-         bit <<= 1)
-      if (caps.supportedCompositeAlpha & bit) {
-        alpha = (VkCompositeAlphaFlagBitsKHR)bit;
-        break;
-      }
-  }
-  VkImageUsageFlags usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
-  if (caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_DST_BIT)
-    usage |= VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-
-  uint32_t families[2] = {r->graphics_family, r->present_family};
-  int shared = r->graphics_family != r->present_family;
-  VkSwapchainKHR old = r->swapchain;
-  VkSwapchainCreateInfoKHR info = {
-      .sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR,
-      .surface = r->surface,
-      .minImageCount = vkc_choose_image_count(&caps),
-      .imageFormat = r->surface_format.format,
-      .imageColorSpace = r->surface_format.colorSpace,
-      .imageExtent = extent,
-      .imageArrayLayers = 1,
-      .imageUsage = usage,
-      .imageSharingMode =
-          shared ? VK_SHARING_MODE_CONCURRENT : VK_SHARING_MODE_EXCLUSIVE,
-      .queueFamilyIndexCount = shared ? 2u : 0u,
-      .pQueueFamilyIndices = shared ? families : NULL,
-      .preTransform = caps.currentTransform,
-      .compositeAlpha = alpha,
-      .presentMode = mode,
-      .clipped = VK_TRUE,
-      .oldSwapchain = old,
-  };
-
-  /* Nothing may still use the old images, views or semaphores. */
-  if (old != VK_NULL_HANDLE)
-    VK_TRY(r, vkDeviceWaitIdle(r->device));
-
-  VkSwapchainKHR created = VK_NULL_HANDLE;
-  VkResult res = vkCreateSwapchainKHR(r->device, &info, NULL, &created);
-  /* The old swapchain is retired either way. */
-  destroy_swapchain_images(r);
-  vkDestroySwapchainKHR(r->device, old, NULL);
-  r->swapchain = VK_NULL_HANDLE;
-  if (res != VK_SUCCESS)
-    return vk_fail(r, res, "vkCreateSwapchainKHR");
-  r->swapchain = created;
-  r->extent = extent;
-
-  uint32_t count = 0;
-  VK_TRY(r, vkGetSwapchainImagesKHR(r->device, r->swapchain, &count, NULL));
-  r->images = calloc(count, sizeof *r->images);
-  r->views = calloc(count, sizeof *r->views);
-  r->render_done = calloc(count, sizeof *r->render_done);
-  if (r->images == NULL || r->views == NULL || r->render_done == NULL)
-    return RENDER_ERR_NOMEM; /* arrays are freed with the swapchain */
-  r->image_count = count;
-  VK_TRY(r, vkGetSwapchainImagesKHR(r->device, r->swapchain, &count,
-                                    r->images));
-
-  for (uint32_t i = 0; i < count; ++i) {
-    VkImageViewCreateInfo view = {
-        .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
-        .image = r->images[i],
-        .viewType = VK_IMAGE_VIEW_TYPE_2D,
-        .format = r->surface_format.format,
-        .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
-    };
-    VK_TRY(r, vkCreateImageView(r->device, &view, NULL, &r->views[i]));
-    VkSemaphoreCreateInfo sem = {.sType =
-                                     VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
-    VK_TRY(r, vkCreateSemaphore(r->device, &sem, NULL, &r->render_done[i]));
-  }
-
-  r->stats.width = extent.width;
-  r->stats.height = extent.height;
-  if (old != VK_NULL_HANDLE)
-    ++r->stats.swapchain_recreations;
-  r->needs_recreate = 0;
-  return RENDER_OK;
-}
-
-/* --- public API --------------------------------------------------------- */
+/* --- lifecycle ---------------------------------------------------------- */
 
 render_status render_create(const render_desc *desc, render **out) {
   if (out == NULL)
     return RENDER_ERR_INVALID_ARG;
   *out = NULL;
-  if (desc == NULL || desc->create_surface == NULL || desc->get_size == NULL ||
-      (desc->instance_extension_count > 0 && desc->instance_extensions == NULL))
+  if (desc == NULL)
+    return RENDER_ERR_INVALID_ARG;
+  int headless = desc->create_surface == NULL;
+  if (headless ? (desc->headless_width == 0 || desc->headless_height == 0)
+               : (desc->get_size == NULL ||
+                  (desc->instance_extension_count > 0 &&
+                   desc->instance_extensions == NULL)))
     return RENDER_ERR_INVALID_ARG;
 
   render *r = calloc(1, sizeof *r);
@@ -577,9 +392,10 @@ render_status render_create(const render_desc *desc, render **out) {
   r->log = desc->log;
   r->log_userdata = desc->log_userdata;
   r->vsync = desc->vsync;
+  r->headless = headless;
 
   render_status st = create_instance(r, desc);
-  if (st == RENDER_OK) {
+  if (st == RENDER_OK && !headless) {
     int res = r->create_surface(r->window_userdata, r->instance, &r->surface);
     if (res != 0) {
       r->stats.last_vk_result = res;
@@ -593,12 +409,21 @@ render_status render_create(const render_desc *desc, render **out) {
   if (st == RENDER_OK)
     st = create_frames(r);
   if (st == RENDER_OK) {
-    st = create_swapchain(r);
-    if (st == RENDER_SKIP) { /* created minimized: build it on first frame */
-      r->needs_recreate = 1;
-      st = RENDER_OK;
+    if (headless) {
+      st = rvk_offscreen_create(r, desc->headless_width,
+                                desc->headless_height);
+    } else {
+      st = rvk_swapchain_create(r);
+      if (st == RENDER_SKIP) { /* created minimized: build on first frame */
+        r->needs_recreate = 1;
+        st = RENDER_OK;
+      }
     }
   }
+  /* The pipeline depends on the target format, which a minimized window
+   * does not know yet; it is then created on the first frame. */
+  if (st == RENDER_OK && r->format != VK_FORMAT_UNDEFINED)
+    st = rvk_pipeline_ensure(r);
   if (st != RENDER_OK) {
     render_destroy(r);
     return st;
@@ -612,10 +437,11 @@ void render_destroy(render *r) {
     return;
   if (r->device != VK_NULL_HANDLE) {
     vkDeviceWaitIdle(r->device);
-    destroy_swapchain_images(r);
-    vkDestroySwapchainKHR(r->device, r->swapchain, NULL);
+    rvk_pipeline_destroy(r);
+    rvk_target_destroy(r);
     for (int i = 0; i < FRAMES_IN_FLIGHT; ++i) {
       frame_slot *f = &r->frames[i];
+      rvk_buffer_destroy(r, &f->instances);
       vkDestroyFence(r->device, f->in_flight, NULL);
       vkDestroySemaphore(r->device, f->image_acquired, NULL);
       vkDestroyCommandPool(r->device, f->pool, NULL); /* frees f->cmd */
@@ -623,18 +449,23 @@ void render_destroy(render *r) {
     vkDestroyDevice(r->device, NULL);
   }
   if (r->instance != VK_NULL_HANDLE) {
-    vkDestroySurfaceKHR(r->instance, r->surface, NULL);
+    /* Not called headless: VK_KHR_surface is not enabled then. */
+    if (r->surface != VK_NULL_HANDLE)
+      vkDestroySurfaceKHR(r->instance, r->surface, NULL);
     if (r->messenger != VK_NULL_HANDLE)
       r->destroy_messenger(r->instance, r->messenger, NULL);
     vkDestroyInstance(r->instance, NULL);
   }
+  dl_instances_free(&r->pending);
   free(r);
 }
 
 void render_notify_resize(render *r) {
-  if (r != NULL)
+  if (r != NULL && !r->headless)
     r->needs_recreate = 1;
 }
+
+/* --- frame loop --------------------------------------------------------- */
 
 static void image_barrier(VkCommandBuffer cmd, VkImage image,
                           VkPipelineStageFlags2 src_stage,
@@ -663,38 +494,25 @@ static void image_barrier(VkCommandBuffer cmd, VkImage image,
   vkCmdPipelineBarrier2(cmd, &dep);
 }
 
-render_status render_begin_frame(render *r, render_color clear) {
-  if (r == NULL)
-    return RENDER_ERR_INVALID_ARG;
-  if (r->in_frame)
-    return RENDER_ERR_STATE;
-
-  uint32_t win_w, win_h;
-  window_size(r, &win_w, &win_h);
-  if (win_w == 0 || win_h == 0) {
-    ++r->stats.frames_skipped;
+/* Window mode: makes sure the swapchain matches the window and acquires an
+ * image. RENDER_SKIP when there is nothing to draw into. */
+static render_status acquire(render *r, frame_slot *f) {
+  uint32_t win_w = 0, win_h = 0;
+  r->get_size(r->window_userdata, &win_w, &win_h);
+  if (win_w == 0 || win_h == 0)
     return RENDER_SKIP;
-  }
   if (r->swapchain == VK_NULL_HANDLE || r->needs_recreate ||
       win_w != r->extent.width || win_h != r->extent.height) {
-    render_status st = create_swapchain(r);
-    if (st == RENDER_SKIP)
-      ++r->stats.frames_skipped;
+    render_status st = rvk_swapchain_create(r);
     if (st != RENDER_OK)
       return st;
   }
-
-  frame_slot *f = &r->frames[r->frame_index];
-  VK_TRY(r, vkWaitForFences(r->device, 1, &f->in_flight, VK_TRUE, UINT64_MAX));
-
   VkResult res = vkAcquireNextImageKHR(r->device, r->swapchain, UINT64_MAX,
                                        f->image_acquired, VK_NULL_HANDLE,
                                        &r->image_index);
   if (res == VK_ERROR_OUT_OF_DATE_KHR) {
     /* The semaphore was not signalled; rebuild and try once more. */
-    render_status st = create_swapchain(r);
-    if (st == RENDER_SKIP)
-      ++r->stats.frames_skipped;
+    render_status st = rvk_swapchain_create(r);
     if (st != RENDER_OK)
       return st;
     res = vkAcquireNextImageKHR(r->device, r->swapchain, UINT64_MAX,
@@ -704,19 +522,46 @@ render_status render_begin_frame(render *r, render_color clear) {
   if (res == VK_SUBOPTIMAL_KHR)
     r->needs_recreate = 1; /* still presentable; rebuild next frame */
   else if (res != VK_SUCCESS)
-    return vk_fail(r, res, "vkAcquireNextImageKHR");
+    return rvk_fail(r, res, "vkAcquireNextImageKHR");
+  return RENDER_OK;
+}
+
+render_status render_begin_frame(render *r, render_color clear) {
+  if (r == NULL)
+    return RENDER_ERR_INVALID_ARG;
+  if (r->in_frame)
+    return RENDER_ERR_STATE;
+
+  frame_slot *f = &r->frames[r->frame_index];
+  /* Wait first: a swapchain rebuild and the instance buffer reuse below
+   * both need this slot's previous frame to be finished. */
+  RVK_TRY(r, vkWaitForFences(r->device, 1, &f->in_flight, VK_TRUE,
+                             UINT64_MAX));
+  if (r->headless) {
+    r->image_index = 0;
+  } else {
+    render_status st = acquire(r, f);
+    if (st == RENDER_SKIP)
+      ++r->stats.frames_skipped;
+    if (st != RENDER_OK)
+      return st;
+  }
+  render_status st = rvk_pipeline_ensure(r);
+  if (st != RENDER_OK)
+    return st;
 
   /* Only reset the fence once we know work will be submitted with it. */
-  VK_TRY(r, vkResetFences(r->device, 1, &f->in_flight));
-  VK_TRY(r, vkResetCommandPool(r->device, f->pool, 0));
+  RVK_TRY(r, vkResetFences(r->device, 1, &f->in_flight));
+  RVK_TRY(r, vkResetCommandPool(r->device, f->pool, 0));
   VkCommandBufferBeginInfo begin = {
       .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
       .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
   };
-  VK_TRY(r, vkBeginCommandBuffer(f->cmd, &begin));
+  RVK_TRY(r, vkBeginCommandBuffer(f->cmd, &begin));
 
-  /* The previous contents are irrelevant (we clear), so UNDEFINED. The
-   * stage matches the acquire semaphore's wait stage. */
+  /* Previous contents are irrelevant (we clear), so UNDEFINED. The stage
+   * matches the acquire semaphore's wait stage in window mode; in headless
+   * mode it also orders us after the previous frame's attachment writes. */
   image_barrier(f->cmd, r->images[r->image_index],
                 VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
                 VK_ACCESS_2_NONE,
@@ -741,8 +586,58 @@ render_status render_begin_frame(render *r, render_color clear) {
       .pColorAttachments = &color,
   };
   vkCmdBeginRendering(f->cmd, &rendering);
+  dl_instances_clear(&r->pending);
   r->in_frame = 1;
   return RENDER_OK;
+}
+
+render_status render_submit(render *r, const dl_list *list) {
+  if (r == NULL)
+    return RENDER_ERR_INVALID_ARG;
+  if (!r->in_frame)
+    return RENDER_ERR_STATE;
+  if (list == NULL)
+    return RENDER_ERR_INVALID_ARG;
+  dl_status st = dl_encode(list, (float)r->extent.width,
+                           (float)r->extent.height, &r->pending);
+  if (st == DL_OK)
+    return RENDER_OK;
+  return st == DL_ERR_NOMEM ? RENDER_ERR_NOMEM : RENDER_ERR_INVALID_ARG;
+}
+
+/* Headless: copies the image into the readback buffer, visible to the host
+ * once the frame's fence has signalled. */
+static void record_readback(render *r, VkCommandBuffer cmd) {
+  image_barrier(cmd, r->images[0],
+                VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+                VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT,
+                VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+  VkBufferImageCopy region = {
+      .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+      .imageExtent = {r->extent.width, r->extent.height, 1},
+  };
+  vkCmdCopyImageToBuffer(cmd, r->images[0],
+                         VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                         r->readback.buffer, 1, &region);
+  VkBufferMemoryBarrier2 to_host = {
+      .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT,
+      .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT,
+      .dstAccessMask = VK_ACCESS_2_HOST_READ_BIT,
+      .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+      .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+      .buffer = r->readback.buffer,
+      .size = VK_WHOLE_SIZE,
+  };
+  VkDependencyInfo dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .bufferMemoryBarrierCount = 1,
+      .pBufferMemoryBarriers = &to_host,
+  };
+  vkCmdPipelineBarrier2(cmd, &dep);
 }
 
 render_status render_end_frame(render *r) {
@@ -753,16 +648,21 @@ render_status render_end_frame(render *r) {
   r->in_frame = 0;
 
   frame_slot *f = &r->frames[r->frame_index];
+  render_status st = rvk_draw_pending(r, f);
   vkCmdEndRendering(f->cmd);
-  image_barrier(f->cmd, r->images[r->image_index],
-                VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-                VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
-                VK_PIPELINE_STAGE_2_NONE, VK_ACCESS_2_NONE,
-                VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
-  VK_TRY(r, vkEndCommandBuffer(f->cmd));
+  if (r->headless)
+    record_readback(r, f->cmd);
+  else
+    image_barrier(f->cmd, r->images[r->image_index],
+                  VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                  VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+                  VK_PIPELINE_STAGE_2_NONE, VK_ACCESS_2_NONE,
+                  VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                  VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+  /* Submit even if the draw failed: the fence must be signalled again or
+   * the next wait on this slot would never return. */
+  RVK_TRY(r, vkEndCommandBuffer(f->cmd));
 
-  VkSemaphore done = r->render_done[r->image_index];
   VkSemaphoreSubmitInfo wait = {
       .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
       .semaphore = f->image_acquired,
@@ -770,7 +670,8 @@ render_status render_end_frame(render *r) {
   };
   VkSemaphoreSubmitInfo signal = {
       .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
-      .semaphore = done,
+      .semaphore = r->headless ? VK_NULL_HANDLE
+                               : r->render_done[r->image_index],
       .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
   };
   VkCommandBufferSubmitInfo cmd = {
@@ -779,36 +680,59 @@ render_status render_end_frame(render *r) {
   };
   VkSubmitInfo2 submit = {
       .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
-      .waitSemaphoreInfoCount = 1,
+      .waitSemaphoreInfoCount = r->headless ? 0u : 1u,
       .pWaitSemaphoreInfos = &wait,
       .commandBufferInfoCount = 1,
       .pCommandBufferInfos = &cmd,
-      .signalSemaphoreInfoCount = 1,
+      .signalSemaphoreInfoCount = r->headless ? 0u : 1u,
       .pSignalSemaphoreInfos = &signal,
   };
-  VK_TRY(r, vkQueueSubmit2(r->graphics_queue, 1, &submit, f->in_flight));
+  RVK_TRY(r, vkQueueSubmit2(r->graphics_queue, 1, &submit, f->in_flight));
+  uint32_t slot = r->frame_index;
+  r->frame_index = (r->frame_index + 1) % FRAMES_IN_FLIGHT;
+
+  if (r->headless) {
+    /* Finish now so the pixels can be read back. */
+    r->readback_valid = 0;
+    RVK_TRY(r, vkWaitForFences(r->device, 1, &r->frames[slot].in_flight,
+                               VK_TRUE, UINT64_MAX));
+    r->readback_valid = st == RENDER_OK;
+    if (st == RENDER_OK)
+      ++r->stats.frames_presented;
+    return st;
+  }
 
   VkPresentInfoKHR present = {
       .sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
       .waitSemaphoreCount = 1,
-      .pWaitSemaphores = &done,
+      .pWaitSemaphores = &r->render_done[r->image_index],
       .swapchainCount = 1,
       .pSwapchains = &r->swapchain,
       .pImageIndices = &r->image_index,
   };
   VkResult res = vkQueuePresentKHR(r->present_queue, &present);
-  r->frame_index = (r->frame_index + 1) % FRAMES_IN_FLIGHT;
   if (res == VK_SUCCESS || res == VK_SUBOPTIMAL_KHR) {
     ++r->stats.frames_presented;
     if (res == VK_SUBOPTIMAL_KHR)
       r->needs_recreate = 1;
-    return RENDER_OK;
-  }
-  if (res == VK_ERROR_OUT_OF_DATE_KHR) {
+  } else if (res == VK_ERROR_OUT_OF_DATE_KHR) {
     r->needs_recreate = 1;
-    return RENDER_OK;
+  } else {
+    return rvk_fail(r, res, "vkQueuePresentKHR");
   }
-  return vk_fail(r, res, "vkQueuePresentKHR");
+  return st;
+}
+
+render_status render_read_pixels(render *r, uint8_t *rgba, size_t size) {
+  if (r == NULL || rgba == NULL)
+    return RENDER_ERR_INVALID_ARG;
+  if (!r->headless || !r->readback_valid || r->in_frame)
+    return RENDER_ERR_STATE;
+  size_t needed = (size_t)r->extent.width * r->extent.height * 4;
+  if (size < needed)
+    return RENDER_ERR_INVALID_ARG;
+  memcpy(rgba, r->readback.mapped, needed);
+  return RENDER_OK;
 }
 
 void render_get_stats(const render *r, render_stats *out) {

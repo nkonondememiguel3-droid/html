@@ -1,0 +1,316 @@
+#include "display_list.h"
+#include "dl_encode.h"
+#include "ut.h"
+
+#include <math.h>
+#include <string.h>
+
+static const dl_color red = {255, 0, 0, 255};
+static const dl_radii square = {0, 0, 0, 0};
+
+static dl_list *new_list(void) {
+  dl_list *l = NULL;
+  UT_ASSERT_EQ_INT(DL_OK, dl_create(&l));
+  return l;
+}
+
+#define ASSERT_NEAR(e, a)                                                      \
+  UT_ASSERT_MSG(fabsf((float)(e) - (float)(a)) < 1e-4f,                        \
+                "%s ~= %s: expected %g, got %g", #e, #a, (double)(e),          \
+                (double)(a))
+
+/* --- list building ------------------------------------------------------ */
+
+UT_TEST(create_rejects_null) {
+  UT_ASSERT_EQ_INT(DL_ERR_INVALID_ARG, dl_create(NULL));
+  dl_destroy(NULL);
+  UT_ASSERT_EQ_INT(DL_ERR_INVALID_ARG,
+                   dl_fill_rect(NULL, dl_make_rect(0, 0, 1, 1), red));
+}
+
+UT_TEST(records_commands_in_order) {
+  dl_list *l = new_list();
+  UT_ASSERT_EQ_INT(DL_OK, dl_fill_rect(l, dl_make_rect(1, 2, 3, 4), red));
+  UT_ASSERT_EQ_INT(DL_OK, dl_push_clip(l, dl_make_rect(0, 0, 50, 50),
+                                       dl_uniform_radii(5)));
+  UT_ASSERT_EQ_INT(DL_OK, dl_border(l, dl_make_rect(5, 5, 10, 10),
+                                    dl_uniform_edges(2), square, red));
+  UT_ASSERT_EQ_INT(DL_OK, dl_pop_clip(l));
+  UT_ASSERT_EQ_UINT(4, dl_count(l));
+  const dl_cmd *c = dl_commands(l);
+  UT_ASSERT_EQ_INT(DL_CMD_FILL, c[0].type);
+  ASSERT_NEAR(3, c[0].rect.w);
+  UT_ASSERT_EQ_INT(DL_CMD_PUSH_CLIP, c[1].type);
+  ASSERT_NEAR(5, c[1].radii.br);
+  UT_ASSERT_EQ_INT(DL_CMD_BORDER, c[2].type);
+  ASSERT_NEAR(2, c[2].widths.left);
+  UT_ASSERT_EQ_INT(DL_CMD_POP_CLIP, c[3].type);
+  UT_ASSERT_EQ_INT(DL_OK, dl_error(l));
+  dl_destroy(l);
+}
+
+UT_TEST(grows_past_initial_capacity) {
+  dl_list *l = new_list();
+  for (int i = 0; i < 10000; ++i)
+    UT_ASSERT_EQ_INT(DL_OK,
+                     dl_fill_rect(l, dl_make_rect((float)i, 0, 1, 1), red));
+  UT_ASSERT_EQ_UINT(10000, dl_count(l));
+  ASSERT_NEAR(9999, dl_commands(l)[9999].rect.x);
+  dl_destroy(l);
+}
+
+UT_TEST(reset_empties_and_clears_error) {
+  dl_list *l = new_list();
+  dl_fill_rect(l, dl_make_rect(0, 0, 1, 1), red);
+  UT_ASSERT_EQ_INT(DL_ERR_CLIP_UNDERFLOW, dl_pop_clip(l));
+  dl_reset(l);
+  UT_ASSERT_EQ_UINT(0, dl_count(l));
+  UT_ASSERT_EQ_INT(DL_OK, dl_error(l));
+  dl_destroy(l);
+}
+
+UT_TEST(rejects_non_finite_and_negative_values) {
+  dl_list *l = new_list();
+  float nan = nanf("");
+  UT_ASSERT_EQ_INT(DL_ERR_INVALID_ARG,
+                   dl_fill_rect(l, dl_make_rect(nan, 0, 1, 1), red));
+  dl_reset(l);
+  UT_ASSERT_EQ_INT(DL_ERR_INVALID_ARG,
+                   dl_fill_rect(l, dl_make_rect(0, 0, -1, 1), red));
+  dl_reset(l);
+  UT_ASSERT_EQ_INT(DL_ERR_INVALID_ARG,
+                   dl_fill_rounded_rect(l, dl_make_rect(0, 0, 1, 1),
+                                        dl_uniform_radii(-2), red));
+  dl_reset(l);
+  UT_ASSERT_EQ_INT(DL_ERR_INVALID_ARG,
+                   dl_border(l, dl_make_rect(0, 0, 9, 9),
+                             dl_uniform_edges(INFINITY), square, red));
+  UT_ASSERT_EQ_UINT(0, dl_count(l));
+  dl_destroy(l);
+}
+
+UT_TEST(errors_are_sticky) {
+  dl_list *l = new_list();
+  UT_ASSERT_EQ_INT(DL_ERR_CLIP_UNDERFLOW, dl_pop_clip(l));
+  /* Later calls report the first error and record nothing. */
+  UT_ASSERT_EQ_INT(DL_ERR_CLIP_UNDERFLOW,
+                   dl_fill_rect(l, dl_make_rect(0, 0, 1, 1), red));
+  UT_ASSERT_EQ_UINT(0, dl_count(l));
+  UT_ASSERT_EQ_INT(DL_ERR_CLIP_UNDERFLOW, dl_error(l));
+  dl_destroy(l);
+}
+
+UT_TEST(unbalanced_clips_are_reported) {
+  dl_list *l = new_list();
+  dl_push_clip(l, dl_make_rect(0, 0, 10, 10), square);
+  UT_ASSERT_EQ_INT(DL_ERR_CLIP_UNBALANCED, dl_error(l));
+  dl_pop_clip(l);
+  UT_ASSERT_EQ_INT(DL_OK, dl_error(l));
+  dl_destroy(l);
+}
+
+UT_TEST(clip_depth_is_limited) {
+  dl_list *l = new_list();
+  for (int i = 0; i < DL_MAX_CLIP_DEPTH; ++i)
+    UT_ASSERT_EQ_INT(DL_OK,
+                     dl_push_clip(l, dl_make_rect(0, 0, 10, 10), square));
+  UT_ASSERT_EQ_INT(DL_ERR_CLIP_DEPTH,
+                   dl_push_clip(l, dl_make_rect(0, 0, 10, 10), square));
+  dl_destroy(l);
+}
+
+UT_TEST(status_strings_are_defined) {
+  for (int s = DL_OK; s <= DL_ERR_CLIP_UNBALANCED; ++s)
+    UT_ASSERT(dl_status_str((dl_status)s)[0] != '\0');
+}
+
+/* --- radius normalization ---------------------------------------------- */
+
+UT_TEST(radii_unchanged_when_they_fit) {
+  dl_radii r = dl_normalize_radii(dl_uniform_radii(10), 100, 50);
+  ASSERT_NEAR(10, r.tl);
+  ASSERT_NEAR(10, r.bl);
+}
+
+UT_TEST(radii_scale_down_uniformly_when_overlapping) {
+  /* 100x40 box, all radii 50: the tightest side is the 40px height
+   * (50 + 50 > 40), so f = 40 / 100 = 0.4 and every radius becomes 20. */
+  dl_radii r = dl_normalize_radii(dl_uniform_radii(50), 100, 40);
+  ASSERT_NEAR(20, r.tl);
+  ASSERT_NEAR(20, r.tr);
+  ASSERT_NEAR(20, r.br);
+  ASSERT_NEAR(20, r.bl);
+}
+
+UT_TEST(radii_on_empty_box_are_zero) {
+  dl_radii r = dl_normalize_radii(dl_uniform_radii(8), 0, 10);
+  ASSERT_NEAR(0, r.tl);
+}
+
+/* --- encoding ----------------------------------------------------------- */
+
+static dl_instances encode(dl_list *l, float vw, float vh) {
+  dl_instances v = {0};
+  UT_ASSERT_EQ_INT(DL_OK, dl_encode(l, vw, vh, &v));
+  return v;
+}
+
+UT_TEST(encode_fill_packs_color_and_full_clip) {
+  dl_list *l = new_list();
+  dl_fill_rect(l, dl_make_rect(10, 20, 30, 40), dl_rgba(1, 2, 3, 4));
+  dl_instances v = encode(l, 800, 600);
+  UT_ASSERT_EQ_UINT(1, v.count);
+  const dl_instance *i = &v.data[0];
+  ASSERT_NEAR(10, i->rect[0]);
+  ASSERT_NEAR(40, i->rect[3]);
+  UT_ASSERT_EQ_UINT(0x04030201u, i->color);
+  /* No clip pushed: the viewport is the clip. */
+  ASSERT_NEAR(0, i->clip[0]);
+  ASSERT_NEAR(800, i->clip[2]);
+  ASSERT_NEAR(600, i->clip[3]);
+  ASSERT_NEAR(0, i->widths[0]);
+  dl_instances_free(&v);
+  dl_destroy(l);
+}
+
+UT_TEST(encode_drops_invisible_instances) {
+  dl_list *l = new_list();
+  dl_fill_rect(l, dl_make_rect(0, 0, 0, 10), red);            /* empty */
+  dl_fill_rect(l, dl_make_rect(0, 0, 10, 10), dl_rgba(9, 9, 9, 0)); /* clear */
+  dl_fill_rect(l, dl_make_rect(900, 0, 10, 10), red);         /* off-screen */
+  dl_push_clip(l, dl_make_rect(0, 0, 50, 50), square);
+  dl_fill_rect(l, dl_make_rect(60, 60, 10, 10), red);         /* clipped */
+  dl_pop_clip(l);
+  dl_border(l, dl_make_rect(0, 0, 10, 10), dl_uniform_edges(0), square, red);
+  dl_fill_rect(l, dl_make_rect(1, 1, 2, 2), red);             /* visible */
+  dl_instances v = encode(l, 800, 600);
+  UT_ASSERT_EQ_UINT(1, v.count);
+  ASSERT_NEAR(1, v.data[0].rect[0]);
+  dl_instances_free(&v);
+  dl_destroy(l);
+}
+
+UT_TEST(encode_intersects_nested_clips) {
+  dl_list *l = new_list();
+  dl_push_clip(l, dl_make_rect(0, 0, 100, 100), square);
+  dl_push_clip(l, dl_make_rect(50, 20, 100, 30), square);
+  dl_fill_rect(l, dl_make_rect(0, 0, 500, 500), red);
+  dl_pop_clip(l);
+  dl_fill_rect(l, dl_make_rect(0, 0, 500, 500), red);
+  dl_pop_clip(l);
+  dl_instances v = encode(l, 800, 600);
+  UT_ASSERT_EQ_UINT(2, v.count);
+  const float *c = v.data[0].clip;
+  ASSERT_NEAR(50, c[0]);
+  ASSERT_NEAR(20, c[1]);
+  ASSERT_NEAR(50, c[2]);
+  ASSERT_NEAR(30, c[3]);
+  c = v.data[1].clip; /* back to the outer clip after the pop */
+  ASSERT_NEAR(0, c[0]);
+  ASSERT_NEAR(100, c[2]);
+  dl_instances_free(&v);
+  dl_destroy(l);
+}
+
+UT_TEST(encode_keeps_rounded_clip_corners_that_survive) {
+  dl_list *l = new_list();
+  /* Rounded 100x100 clip, then a square clip cutting off its right half:
+   * the left corners stay rounded, the right ones are new and square. */
+  dl_push_clip(l, dl_make_rect(0, 0, 100, 100), dl_uniform_radii(10));
+  dl_push_clip(l, dl_make_rect(0, 0, 50, 100), square);
+  dl_fill_rect(l, dl_make_rect(0, 0, 100, 100), red);
+  dl_pop_clip(l);
+  dl_pop_clip(l);
+  dl_instances v = encode(l, 800, 600);
+  UT_ASSERT_EQ_UINT(1, v.count);
+  const float *r = v.data[0].clip_radii;
+  ASSERT_NEAR(10, r[0]); /* tl */
+  ASSERT_NEAR(0, r[1]);  /* tr */
+  ASSERT_NEAR(0, r[2]);  /* br */
+  ASSERT_NEAR(10, r[3]); /* bl */
+  dl_instances_free(&v);
+  dl_destroy(l);
+}
+
+UT_TEST(encode_normalizes_radii) {
+  dl_list *l = new_list();
+  dl_fill_rounded_rect(l, dl_make_rect(0, 0, 100, 40), dl_uniform_radii(50),
+                       red);
+  dl_instances v = encode(l, 800, 600);
+  ASSERT_NEAR(20, v.data[0].radii[0]);
+  dl_instances_free(&v);
+  dl_destroy(l);
+}
+
+UT_TEST(encode_turns_thick_border_into_fill) {
+  dl_list *l = new_list();
+  dl_border(l, dl_make_rect(0, 0, 10, 10), dl_edges_init(6, 6, 6, 6), square,
+            red);
+  dl_border(l, dl_make_rect(0, 0, 10, 10), dl_edges_init(1, 2, 3, 4), square,
+            red);
+  dl_instances v = encode(l, 800, 600);
+  UT_ASSERT_EQ_UINT(2, v.count);
+  ASSERT_NEAR(0, v.data[0].widths[0]); /* became a fill */
+  ASSERT_NEAR(1, v.data[1].widths[0]);
+  ASSERT_NEAR(4, v.data[1].widths[3]);
+  dl_instances_free(&v);
+  dl_destroy(l);
+}
+
+UT_TEST(encode_rejects_invalid_list_and_keeps_output) {
+  dl_list *l = new_list();
+  dl_instances v = {0};
+  dl_fill_rect(l, dl_make_rect(0, 0, 1, 1), red);
+  UT_ASSERT_EQ_INT(DL_OK, dl_encode(l, 10, 10, &v));
+  dl_push_clip(l, dl_make_rect(0, 0, 1, 1), square); /* unbalanced */
+  UT_ASSERT_EQ_INT(DL_ERR_CLIP_UNBALANCED, dl_encode(l, 10, 10, &v));
+  UT_ASSERT_EQ_UINT(1, v.count);
+  UT_ASSERT_EQ_INT(DL_ERR_INVALID_ARG, dl_encode(NULL, 10, 10, &v));
+  UT_ASSERT_EQ_INT(DL_ERR_INVALID_ARG, dl_encode(l, 10, 10, NULL));
+  dl_instances_free(&v);
+  dl_destroy(l);
+}
+
+UT_TEST(encode_appends_and_clear_keeps_capacity) {
+  dl_list *l = new_list();
+  dl_instances v = {0};
+  for (int i = 0; i < 100; ++i)
+    dl_fill_rect(l, dl_make_rect((float)i, 0, 1, 1), red);
+  UT_ASSERT_EQ_INT(DL_OK, dl_encode(l, 800, 600, &v));
+  UT_ASSERT_EQ_INT(DL_OK, dl_encode(l, 800, 600, &v));
+  UT_ASSERT_EQ_UINT(200, v.count);
+  size_t cap = v.capacity;
+  dl_instances_clear(&v);
+  UT_ASSERT_EQ_UINT(0, v.count);
+  UT_ASSERT_EQ_UINT(cap, v.capacity);
+  dl_instances_free(&v);
+  UT_ASSERT_NULL(v.data);
+  dl_instances_free(&v); /* idempotent */
+  dl_destroy(l);
+}
+
+int main(void) {
+  static const ut_case cases[] = {
+      UT_CASE(create_rejects_null),
+      UT_CASE(records_commands_in_order),
+      UT_CASE(grows_past_initial_capacity),
+      UT_CASE(reset_empties_and_clears_error),
+      UT_CASE(rejects_non_finite_and_negative_values),
+      UT_CASE(errors_are_sticky),
+      UT_CASE(unbalanced_clips_are_reported),
+      UT_CASE(clip_depth_is_limited),
+      UT_CASE(status_strings_are_defined),
+      UT_CASE(radii_unchanged_when_they_fit),
+      UT_CASE(radii_scale_down_uniformly_when_overlapping),
+      UT_CASE(radii_on_empty_box_are_zero),
+      UT_CASE(encode_fill_packs_color_and_full_clip),
+      UT_CASE(encode_drops_invisible_instances),
+      UT_CASE(encode_intersects_nested_clips),
+      UT_CASE(encode_keeps_rounded_clip_corners_that_survive),
+      UT_CASE(encode_normalizes_radii),
+      UT_CASE(encode_turns_thick_border_into_fill),
+      UT_CASE(encode_rejects_invalid_list_and_keeps_output),
+      UT_CASE(encode_appends_and_clear_keeps_capacity),
+  };
+  return ut_run("display_list", cases, UT_COUNT(cases));
+}

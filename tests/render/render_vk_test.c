@@ -233,6 +233,34 @@ UT_TEST(two_renderers_coexist) {
   teardown(&b);
 }
 
+UT_TEST(window_frames_draw_display_lists) {
+  fixture f;
+  dl_list *list = NULL;
+  uint8_t px[16];
+  setup(&f, 320, 240, 1);
+  UT_ASSERT_EQ_INT(DL_OK, dl_create(&list));
+  dl_push_clip(list, dl_make_rect(10, 10, 200, 100), dl_uniform_radii(8));
+  dl_fill_rounded_rect(list, dl_make_rect(0, 0, 300, 50), dl_uniform_radii(6),
+                       dl_rgba(30, 30, 30, 255));
+  dl_border(list, dl_make_rect(20, 20, 80, 40), dl_uniform_edges(2),
+            dl_uniform_radii(4), dl_rgba(200, 50, 50, 255));
+  dl_pop_clip(list);
+  for (int i = 0; i < 10; ++i) {
+    pump(f.window);
+    UT_ASSERT_EQ_INT(RENDER_OK, render_begin_frame(f.r, teal));
+    UT_ASSERT_EQ_INT(RENDER_OK, render_submit(f.r, list));
+    UT_ASSERT_EQ_INT(RENDER_OK, render_end_frame(f.r));
+  }
+  render_stats s;
+  render_get_stats(f.r, &s);
+  UT_ASSERT_EQ_UINT(2, s.instances_drawn);
+  /* Readback is a headless feature. */
+  UT_ASSERT_EQ_INT(RENDER_ERR_STATE, render_read_pixels(f.r, px, sizeof px));
+  dl_destroy(list);
+  assert_validation_clean(&f);
+  teardown(&f);
+}
+
 UT_TEST(status_strings_are_defined) {
   for (int st = RENDER_OK; st <= RENDER_ERR_VULKAN; ++st)
     UT_ASSERT(render_status_str((render_status)st)[0] != '\0');
@@ -248,6 +276,7 @@ int main(void) {
       UT_CASE(resize_without_notification_is_detected),
       UT_CASE(minimized_window_skips_frames),
       UT_CASE(two_renderers_coexist),
+      UT_CASE(window_frames_draw_display_lists),
       UT_CASE(status_strings_are_defined),
   };
   plat_enable_dpi_awareness();

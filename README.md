@@ -16,6 +16,7 @@ and a Vulkan 1.3 renderer draws it in a native window. Windows only for v1.
 ./scripts/test.ps1 -Asan                 # Debug + AddressSanitizer
 ./scripts/run-example.ps1 -List          # list examples
 ./scripts/run-example.ps1 clear_window   # build and launch one
+./scripts/run-example.ps1 mock_ui --screenshot ui.ppm   # headless render
 ```
 
 Or with CMake directly: `cmake --preset msvc`, `cmake --build --preset debug`,
@@ -27,7 +28,8 @@ Or with CMake directly: `cmake --preset msvc`, `cmake --build --preset debug`,
 | --- | --- |
 | `parser/` | HTML parsing (lexbor, hidden behind `html_parser.h`) |
 | `src/platform/` | Win32 window, events, Vulkan surface hook (`plat.h`) |
-| `src/render/` | Vulkan renderer (`render.h`, no Vulkan types exposed) |
+| `src/display_list/` | drawing commands (`display_list.h`) and their GPU encoding |
+| `src/render/` | Vulkan renderer (`render.h`, no Vulkan types exposed); headless mode for tests and screenshots |
 | `tests/` | CTest suites; `tests/support/ut.h` is the test framework |
 | `examples/<name>/` | one folder per example, built as `example_<name>` |
 | `scripts/` | PowerShell helpers |

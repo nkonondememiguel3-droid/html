@@ -7,12 +7,14 @@ include(UiOptions)
 
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
-find_package(Vulkan REQUIRED)
+find_package(Vulkan REQUIRED COMPONENTS glslc)
 
 # HTML/CSS parsing (lexbor wrapped)
 add_subdirectory(parser)
 # Window, input and the Vulkan surface hook
 add_subdirectory(src/platform)
+# Drawing commands shared by layout and the renderer
+add_subdirectory(src/display_list)
 # Vulkan renderer (no Vulkan types in its public header)
 add_subdirectory(src/render)
 

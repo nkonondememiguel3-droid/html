@@ -8,9 +8,14 @@
  *
  * Frame loop:
  *   if (render_begin_frame(r, clear) == RENDER_OK) {
- *     ... (module 2: render_submit(r, display_list)) ...
+ *     render_submit(r, display_list);   (any number of times)
  *     render_end_frame(r);
  *   }
+ *
+ * Headless mode (create_surface == NULL) renders into an offscreen
+ * headless_width x headless_height image instead of a window; each
+ * render_end_frame finishes the frame on the GPU and render_read_pixels
+ * returns the result. It is used by tests and for screenshots.
  * render_begin_frame returns RENDER_SKIP while the window is minimized
  * (0x0), and recreates the swapchain by itself when the size changes or the
  * surface reports it out of date.
@@ -19,6 +24,8 @@
  */
 #ifndef RENDER_H
 #define RENDER_H
+
+#include "display_list.h"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -64,9 +71,12 @@ typedef struct render_desc {
   const char *const *instance_extensions;
   uint32_t instance_extension_count;
 
+  /* Window mode: both callbacks set. Headless mode: create_surface NULL
+   * and a non-zero headless size; get_size is then ignored. */
   render_surface_fn create_surface;
   render_size_fn get_size;
   void *window_userdata; /* passed to create_surface and get_size */
+  uint32_t headless_width, headless_height;
 
   int enable_validation; /* use VK_LAYER_KHRONOS_validation if installed */
   int vsync;             /* 1 = FIFO; 0 = MAILBOX/IMMEDIATE when available */
@@ -83,6 +93,7 @@ typedef struct render_stats {
   uint64_t frames_presented;
   uint64_t frames_skipped;
   uint64_t swapchain_recreations;
+  uint64_t instances_drawn; /* boxes drawn in the last frame */
   uint32_t validation_errors;   /* 0 when validation is off */
   uint32_t validation_warnings;
   uint32_t width, height;       /* current swapchain extent */
@@ -98,7 +109,14 @@ render_status render_create(const render_desc *desc, render **out);
 void render_destroy(render *r);
 
 render_status render_begin_frame(render *r, render_color clear);
+/* Draws `list` into the current frame, after anything submitted before.
+ * The list must be valid (dl_error(list) == DL_OK); it is not retained. */
+render_status render_submit(render *r, const dl_list *list);
 render_status render_end_frame(render *r);
+
+/* Headless mode only: copies the last finished frame as tightly packed
+ * RGBA8 rows (width * height * 4 bytes) into `rgba`. */
+render_status render_read_pixels(render *r, uint8_t *rgba, size_t size);
 
 /* Hint that the window changed size; the next frame recreates the swapchain
  * even if the driver has not reported it out of date yet. */

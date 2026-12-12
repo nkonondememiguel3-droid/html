@@ -44,3 +44,13 @@ ui_add_test(render_vk_test
   SOURCES render/render_vk_test.c
   LIBS ui_render ui_platform
   LABELS integration gpu)
+
+ui_add_test(display_list_test
+  SOURCES display_list/display_list_test.c
+  LIBS ui_display_list
+  LABELS unit)
+
+ui_add_test(render_draw_test
+  SOURCES render/render_draw_test.c
+  LIBS ui_render
+  LABELS integration gpu)

@@ -1,0 +1,59 @@
+/*
+ * dl_encode.h - turns a display list into flat, GPU-ready instances.
+ *
+ * Each instance is one quad that a single shader draws as a rounded box
+ * (filled or bordered), clipped by a rounded clip rect. Clips are resolved
+ * here, per instance, so the whole list draws with one instanced draw call
+ * and no scissor or pipeline changes.
+ *
+ * What the encoder does:
+ * - intersects nested clips; a clip corner stays rounded when it is also a
+ *   corner of the clip that rounded it, otherwise it becomes square
+ * - scales radii down when adjacent radii overlap (CSS Backgrounds 3 5.5)
+ * - drops instances that are invisible: empty, transparent, fully clipped or
+ *   outside the viewport
+ * - turns a border wider than half its box into a filled box
+ */
+#ifndef DL_ENCODE_H
+#define DL_ENCODE_H
+
+#include "display_list.h"
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* Vertex-input layout used by the renderer (84 bytes, tightly packed). */
+typedef struct dl_instance {
+  float rect[4];       /* x, y, w, h */
+  float radii[4];      /* tl, tr, br, bl (normalized) */
+  float widths[4];     /* top, right, bottom, left; all 0 = filled */
+  float clip[4];       /* x, y, w, h */
+  float clip_radii[4]; /* tl, tr, br, bl */
+  uint32_t color;      /* R | G << 8 | B << 16 | A << 24 (sRGB, straight) */
+} dl_instance;
+
+typedef struct dl_instances {
+  dl_instance *data;
+  size_t count, capacity;
+} dl_instances;
+
+/* Appends the instances for `list` (viewport w x h) to `out`. On error `out`
+ * keeps what it had before the call. */
+dl_status dl_encode(const dl_list *list, float viewport_w, float viewport_h,
+                    dl_instances *out);
+
+void dl_instances_clear(dl_instances *v); /* keeps capacity */
+void dl_instances_free(dl_instances *v);
+
+/* Exposed for tests: CSS radius normalization for a w x h box. */
+dl_radii dl_normalize_radii(dl_radii r, float w, float h);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* DL_ENCODE_H */

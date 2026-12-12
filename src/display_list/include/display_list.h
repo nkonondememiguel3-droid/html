@@ -1,0 +1,122 @@
+/*
+ * display_list.h - a flat list of drawing commands.
+ *
+ * Layout produces a display list; the renderer draws it. Neither side knows
+ * about the other, and the list has no GPU or OS dependency, so it can be
+ * built and inspected in tests.
+ *
+ * Coordinates are physical pixels, origin top-left, y down. Colours are
+ * 8-bit sRGB with straight (non-premultiplied) alpha, like CSS.
+ *
+ * Errors are sticky: after a failed call, dl_error() reports the first
+ * failure and later commands are ignored until dl_reset(). Callers can
+ * record a whole frame and check once.
+ */
+#ifndef DISPLAY_LIST_H
+#define DISPLAY_LIST_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define DL_MAX_CLIP_DEPTH 64
+
+typedef enum dl_status {
+  DL_OK = 0,
+  DL_ERR_INVALID_ARG, /* NULL list, NaN/infinite or negative value */
+  DL_ERR_NOMEM,
+  DL_ERR_CLIP_UNDERFLOW, /* pop without a matching push */
+  DL_ERR_CLIP_DEPTH,     /* more than DL_MAX_CLIP_DEPTH nested clips */
+  DL_ERR_CLIP_UNBALANCED /* list ended with clips still pushed */
+} dl_status;
+
+typedef struct dl_rect {
+  float x, y, w, h;
+} dl_rect;
+
+typedef struct dl_color {
+  uint8_t r, g, b, a;
+} dl_color;
+
+/* Corner radii: top-left, top-right, bottom-right, bottom-left. */
+typedef struct dl_radii {
+  float tl, tr, br, bl;
+} dl_radii;
+
+/* Per-side widths, CSS order. */
+typedef struct dl_edges {
+  float top, right, bottom, left;
+} dl_edges;
+
+typedef enum dl_cmd_type {
+  DL_CMD_FILL,      /* rect, radii, color */
+  DL_CMD_BORDER,    /* rect (outer edge), widths, radii, color */
+  DL_CMD_PUSH_CLIP, /* rect, radii */
+  DL_CMD_POP_CLIP
+} dl_cmd_type;
+
+typedef struct dl_cmd {
+  dl_cmd_type type;
+  dl_rect rect;
+  dl_radii radii;
+  dl_edges widths;
+  dl_color color;
+} dl_cmd;
+
+typedef struct dl_list dl_list;
+
+dl_status dl_create(dl_list **out);
+void dl_destroy(dl_list *list); /* accepts NULL */
+/* Empties the list and clears the error; keeps the allocated capacity. */
+void dl_reset(dl_list *list);
+
+dl_status dl_fill_rect(dl_list *list, dl_rect rect, dl_color color);
+dl_status dl_fill_rounded_rect(dl_list *list, dl_rect rect, dl_radii radii,
+                               dl_color color);
+/* A border drawn inside `rect`. Radii are the outer corner radii. */
+dl_status dl_border(dl_list *list, dl_rect rect, dl_edges widths,
+                    dl_radii radii, dl_color color);
+/* Everything until the matching pop is clipped to `rect` (rounded by
+ * `radii`), intersected with any enclosing clip. */
+dl_status dl_push_clip(dl_list *list, dl_rect rect, dl_radii radii);
+dl_status dl_pop_clip(dl_list *list);
+
+/* First error since create/reset, or DL_ERR_CLIP_UNBALANCED if clips are
+ * still open; DL_OK if the list is complete and valid. */
+dl_status dl_error(const dl_list *list);
+
+size_t dl_count(const dl_list *list);
+const dl_cmd *dl_commands(const dl_list *list);
+
+const char *dl_status_str(dl_status status);
+
+static inline dl_rect dl_make_rect(float x, float y, float w, float h) {
+  dl_rect r = {x, y, w, h};
+  return r;
+}
+static inline dl_color dl_rgba(uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
+  dl_color c = {r, g, b, a};
+  return c;
+}
+static inline dl_radii dl_uniform_radii(float r) {
+  dl_radii v = {r, r, r, r};
+  return v;
+}
+static inline dl_edges dl_edges_init(float top, float right, float bottom,
+                                     float left) {
+  dl_edges e = {top, right, bottom, left};
+  return e;
+}
+static inline dl_edges dl_uniform_edges(float w) {
+  dl_edges e = {w, w, w, w};
+  return e;
+}
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* DISPLAY_LIST_H */
