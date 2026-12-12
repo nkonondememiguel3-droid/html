@@ -1,0 +1,128 @@
+/*
+ * layout.h - box layout: turns a styled document into positioned boxes,
+ * text runs and a display list.
+ *
+ * Supported: block flow with margin collapsing, inline formatting with
+ * line breaking and white-space modes, inline-block, flexbox (direction,
+ * wrap, grow/shrink, basis, alignment, gaps, order, auto margins),
+ * relative/absolute/fixed positioning, overflow clipping, list markers.
+ * Coordinates are CSS pixels from the top-left of the document.
+ *
+ * Text is measured through a callback so the text module (or a test) can
+ * supply real font metrics; without one, a fixed-advance approximation
+ * is used (advance 0.5em per character, ascent 0.8em, descent 0.2em).
+ */
+#ifndef UI_LAYOUT_H
+#define UI_LAYOUT_H
+
+#include "display_list.h"
+#include "dom.h"
+#include "style.h"
+
+#include <stddef.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef enum layout_status {
+  LAYOUT_OK = 0,
+  LAYOUT_ERR_INVALID_ARG,
+  LAYOUT_ERR_NOMEM
+} layout_status;
+
+typedef struct layout_rect {
+  float x, y, w, h;
+} layout_rect;
+
+typedef struct layout_font_metrics {
+  float ascent;   /* above the baseline, px, positive */
+  float descent;  /* below the baseline, px, positive */
+  float line_gap; /* extra space for line-height: normal */
+} layout_font_metrics;
+
+typedef struct layout_text_measurer {
+  /* Width in px of a UTF-8 run set in `style`, including letter-spacing. */
+  float (*advance)(const char *utf8, size_t len, const style_computed *style,
+                   void *userdata);
+  layout_font_metrics (*metrics)(const style_computed *style, void *userdata);
+  void *userdata;
+} layout_text_measurer;
+
+typedef struct layout_box_info {
+  layout_rect border_box, padding_box, content_box;
+  float margin[4], border[4], padding[4]; /* STYLE_TOP.. */
+} layout_box_info;
+
+/* A line's piece of one text node (or a list marker), ready to draw. */
+typedef struct layout_text_run {
+  const dom_node *node;        /* the text node; NULL for list markers */
+  const style_computed *style; /* of the parent element */
+  const char *text;            /* UTF-8, whitespace already processed */
+  size_t len;
+  float x, baseline, width;
+  float ascent, descent;
+  float opacity; /* product of ancestors' opacity */
+} layout_text_run;
+
+typedef struct layout_engine layout_engine;
+
+/* `doc` and `styles` must outlive the engine. Uses the style engine's
+ * layout slot of each element. */
+layout_status layout_create(dom_document *doc, style_engine *styles,
+                            layout_engine **out);
+void layout_destroy(layout_engine *engine); /* accepts NULL */
+
+/* NULL restores the built-in approximation. The struct is copied. */
+void layout_set_measurer(layout_engine *engine,
+                         const layout_text_measurer *measurer);
+
+/* Lays the document out in a viewport of the given size. Call after
+ * style_compute and before clearing the DOM dirty flags: when nothing is
+ * dirty and the viewport is unchanged, no work is done and *changed is
+ * 0. Pass force to relayout regardless (for example after changing the
+ * measurer). */
+layout_status layout_run(layout_engine *engine, float viewport_w,
+                         float viewport_h, int force, int *changed);
+
+/* Geometry of an element's box; 0 if it has none (display: none,
+ * detached, or not laid out yet). For an inline element spanning several
+ * lines this is the union of its fragments. */
+int layout_box(const layout_engine *engine, const dom_node *element,
+               layout_box_info *out);
+
+/* The document's scrollable size: the union of the root's box and all
+ * boxes that are not clipped. */
+float layout_document_width(const layout_engine *engine);
+float layout_document_height(const layout_engine *engine);
+
+/* The element drawn at (x, y), honoring paint order and clipping;
+ * NULL if none (the root element covers the whole viewport). */
+dom_node *layout_hit_test(const layout_engine *engine, float x, float y);
+
+/* Text runs in paint order. Valid until the next layout_run. */
+size_t layout_text_runs(const layout_engine *engine,
+                        const layout_text_run **out);
+
+/* Draws a text run; supplied by the text module. */
+typedef void (*layout_text_paint_fn)(dl_list *list,
+                                     const layout_text_run *run,
+                                     dl_color color, void *userdata);
+
+/* Appends the document's drawing commands to `list` in paint order:
+ * backgrounds, borders, clips, and text through `paint_text` (may be
+ * NULL to skip text). Coordinates are (css_px - scroll) * scale, so
+ * `scale` converts CSS pixels to the window's physical pixels; fixed
+ * elements ignore `scroll_y`. Runs passed to `paint_text` are already
+ * converted. Borders are drawn solid whatever their style. */
+layout_status layout_paint(const layout_engine *engine, dl_list *list,
+                           float scroll_y, float scale,
+                           layout_text_paint_fn paint_text, void *userdata);
+
+const char *layout_status_str(layout_status status);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* UI_LAYOUT_H */

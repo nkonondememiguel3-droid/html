@@ -676,6 +676,22 @@ static const kwmap k_text_align[] = {{"start", STYLE_TEXT_ALIGN_START},
                                      {"center", STYLE_TEXT_ALIGN_CENTER},
                                      {"justify", STYLE_TEXT_ALIGN_JUSTIFY},
                                      {NULL, 0}};
+static const kwmap k_list_type[] = {
+    {"disc", STYLE_LIST_DISC},
+    {"circle", STYLE_LIST_CIRCLE},
+    {"square", STYLE_LIST_SQUARE},
+    {"decimal", STYLE_LIST_DECIMAL},
+    {"lower-alpha", STYLE_LIST_LOWER_ALPHA},
+    {"lower-latin", STYLE_LIST_LOWER_ALPHA},
+    {"upper-alpha", STYLE_LIST_UPPER_ALPHA},
+    {"upper-latin", STYLE_LIST_UPPER_ALPHA},
+    {"lower-roman", STYLE_LIST_LOWER_ROMAN},
+    {"upper-roman", STYLE_LIST_UPPER_ROMAN},
+    {"none", STYLE_LIST_NONE},
+    {NULL, 0}};
+static const kwmap k_list_position[] = {{"outside", STYLE_LIST_OUTSIDE},
+                                        {"inside", STYLE_LIST_INSIDE},
+                                        {NULL, 0}};
 static const kwmap k_white_space[] = {{"normal", STYLE_WS_NORMAL},
                                       {"nowrap", STYLE_WS_NOWRAP},
                                       {"pre", STYLE_WS_PRE},
@@ -801,6 +817,10 @@ static const prop_info k_props[CSS_PROP_COUNT] = {
     [CSS_PROP_LINE_HEIGHT] = {"line-height", K_LINE_HEIGHT, 1, NULL},
     [CSS_PROP_LETTER_SPACING] = {"letter-spacing", K_LETTER_SPACING, 1,
                                  NULL},
+    [CSS_PROP_LIST_STYLE_TYPE] = {"list-style-type", K_KEYWORD, 1,
+                                  k_list_type},
+    [CSS_PROP_LIST_STYLE_POSITION] = {"list-style-position", K_KEYWORD, 1,
+                                      k_list_position},
 };
 
 int css_prop_inherited(css_prop prop) {
@@ -1204,7 +1224,8 @@ enum {
   SH_OVERFLOW,
   SH_BACKGROUND,
   SH_FONT,
-  SH_TEXT_DECORATION
+  SH_TEXT_DECORATION,
+  SH_LIST_STYLE
 };
 
 #define BOX(p) CSS_PROP_##p##_TOP, CSS_PROP_##p##_RIGHT, \
@@ -1269,6 +1290,8 @@ static const shorthand k_shorthands[] = {
      5, SH_FONT},
     {"text-decoration", {CSS_PROP_TEXT_DECORATION_LINE}, 1,
      SH_TEXT_DECORATION},
+    {"list-style", {CSS_PROP_LIST_STYLE_TYPE, CSS_PROP_LIST_STYLE_POSITION},
+     2, SH_LIST_STYLE},
 };
 
 static pv expand_box4(const shorthand *sh, const comp *c, size_t n,
@@ -1487,6 +1510,28 @@ static pv expand(const shorthand *sh, const comp *c, size_t n, emitter *em,
       return PV_INVALID;
     emit(em, sh->longhands[0], v[0]);
     return PV_OK;
+  case SH_LIST_STYLE: {
+    /* [type || position]; images are not supported. Omitted parts reset
+     * to their initial values. */
+    uint16_t type = STYLE_LIST_DISC, pos = STYLE_LIST_OUTSIDE, k;
+    int have_type = 0, have_pos = 0;
+    if (n < 1 || n > 2)
+      return PV_INVALID;
+    for (size_t i = 0; i < n; ++i) {
+      if (!have_type && lookup_kw(&c[i], k_list_type, &k)) {
+        type = k;
+        have_type = 1;
+      } else if (!have_pos && lookup_kw(&c[i], k_list_position, &k)) {
+        pos = k;
+        have_pos = 1;
+      } else {
+        return PV_INVALID;
+      }
+    }
+    emit(em, sh->longhands[0], kw(type));
+    emit(em, sh->longhands[1], kw(pos));
+    return PV_OK;
+  }
   default:
     return PV_INVALID;
   }
@@ -1528,7 +1573,7 @@ static int is_known_unsupported(const char *name, size_t len) {
       "outline",         "filter",           "grid-template-columns",
       "grid-template-rows", "grid-area",     "user-select",
       "pointer-events",  "text-overflow",    "word-break",
-      "overflow-wrap",   "list-style",       "list-style-type",
+      "overflow-wrap",   "list-style-image",
       "content",         "vertical-align",   "text-transform",
       "font-variant",    "will-change",      "appearance",
       "outline-offset",  "resize",           "object-fit",

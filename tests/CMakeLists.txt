@@ -84,3 +84,8 @@ ui_add_test(render_draw_test
   SOURCES render/render_draw_test.c
   LIBS ui_render
   LABELS integration gpu)
+
+ui_add_test(layout_test
+  SOURCES layout/layout_test.c
+  LIBS ui_layout
+  LABELS unit)

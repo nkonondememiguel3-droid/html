@@ -75,6 +75,12 @@ typedef enum { STYLE_OVERFLOW_VISIBLE = 0, STYLE_OVERFLOW_HIDDEN,
                STYLE_OVERFLOW_AUTO } style_overflow;
 typedef enum { STYLE_VISIBILITY_VISIBLE = 0, STYLE_VISIBILITY_HIDDEN,
                STYLE_VISIBILITY_COLLAPSE } style_visibility;
+typedef enum { STYLE_LIST_DISC = 0, STYLE_LIST_CIRCLE, STYLE_LIST_SQUARE,
+               STYLE_LIST_DECIMAL, STYLE_LIST_LOWER_ALPHA,
+               STYLE_LIST_UPPER_ALPHA, STYLE_LIST_LOWER_ROMAN,
+               STYLE_LIST_UPPER_ROMAN, STYLE_LIST_NONE } style_list_type;
+typedef enum { STYLE_LIST_OUTSIDE = 0, STYLE_LIST_INSIDE } style_list_position;
+
 typedef enum { STYLE_WS_NORMAL = 0, STYLE_WS_NOWRAP, STYLE_WS_PRE,
                STYLE_WS_PRE_WRAP, STYLE_WS_PRE_LINE } style_white_space;
 typedef enum { STYLE_TEXT_ALIGN_START = 0, STYLE_TEXT_ALIGN_END,
@@ -111,6 +117,8 @@ typedef struct style_computed {
   /* box */
   uint8_t display, position, box_sizing, visibility;
   uint8_t overflow_x, overflow_y;
+  /* min_width/min_height may be AUTO: 0, except for flex items, whose
+   * automatic minimum is their content size. */
   style_length width, height, min_width, min_height, max_width, max_height;
   style_length margin[4], padding[4], inset[4]; /* STYLE_TOP.. */
   float border_width[4];                        /* px; 0 if style is none */
@@ -140,6 +148,9 @@ typedef struct style_computed {
   uint8_t font_style, text_align, white_space, text_decoration;
   style_length line_height;   /* NORMAL, NUMBER or PX */
   float letter_spacing;       /* px */
+
+  /* lists */
+  uint8_t list_style_type, list_style_position;
 } style_computed;
 
 /* --- the engine --------------------------------------------------------- */
@@ -191,6 +202,11 @@ const style_computed *style_get(const style_engine *engine,
 /* A pointer-sized slot per element for the layout engine. NULL for nodes
  * that have no computed style yet. */
 void **style_layout_slot(const style_engine *engine, const dom_node *element);
+
+/* Increases every time style_compute changes at least one element, so
+ * later stages (layout) can tell whether styles moved since they last
+ * looked, including after sheet or viewport changes. */
+uint32_t style_generation(const style_engine *engine);
 
 const char *style_status_str(style_status status);
 

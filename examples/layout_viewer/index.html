@@ -1,0 +1,70 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Projects</title>
+</head>
+<body>
+  <header id="toolbar">
+    <span id="logo"></span>
+    <h1 id="title">Projects</h1>
+    <nav id="tabs">
+      <a href="#" class="tab active">Overview</a>
+      <a href="#" class="tab">Activity</a>
+      <a href="#" class="tab">Settings</a>
+    </nav>
+    <button id="new" class="btn primary">New project</button>
+  </header>
+
+  <div id="shell">
+    <aside id="sidebar">
+      <ul id="nav">
+        <li class="selected">Dashboard</li>
+        <li>Inbox <span class="count">12</span></li>
+        <li>Reports</li>
+        <li>Team</li>
+      </ul>
+      <h3>Recent</h3>
+      <ol id="recent">
+        <li>Quarterly review</li>
+        <li>Launch checklist</li>
+        <li>Hiring plan</li>
+      </ol>
+    </aside>
+
+    <main id="main">
+      <section id="cards">
+        <div class="card">
+          <h2>Revenue</h2>
+          <p>Up 12% from last month across all regions.</p>
+          <div class="bar"><div class="fill" style="width: 72%"></div></div>
+        </div>
+        <div class="card">
+          <h2>Active users</h2>
+          <p>4,210 people used the app this week.</p>
+          <div class="bar"><div class="fill" style="width: 45%"></div></div>
+          <span class="badge">new</span>
+        </div>
+        <div class="card">
+          <h2>Tickets</h2>
+          <p>18 open, 3 of them marked urgent by support.</p>
+          <div class="bar"><div class="fill warn" style="width: 30%"></div></div>
+        </div>
+        <div class="card">
+          <h2>Uptime</h2>
+          <p>99.98% over the last 30 days.</p>
+          <div class="bar"><div class="fill" style="width: 99%"></div></div>
+        </div>
+      </section>
+
+      <section id="table">
+        <div class="row head"><span>Name</span><span>Owner</span><span>Status</span></div>
+        <div class="row"><span>Website redesign</span><span>Ada</span><span class="pill ok">On track</span></div>
+        <div class="row"><span>Mobile app</span><span>Grace</span><span class="pill late">Late</span></div>
+        <div class="row"><span>Data platform</span><span>Linus</span><span class="pill ok">On track</span></div>
+        <div class="row"><span>Billing migration</span><span>Barbara</span><span class="pill">Planned</span></div>
+      </section>
+    </main>
+  </div>
+</body>
+</html>

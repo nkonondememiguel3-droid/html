@@ -1,0 +1,2564 @@
+/*
+ * layout.c - box tree construction, block/inline/flex layout,
+ * positioning, paint order, hit testing.
+ *
+ * Each layout_run rebuilds the box tree in an arena from the DOM and the
+ * computed styles, lays it out top-down, then resolves absolute
+ * positions and builds a flat paint list that both layout_paint and
+ * layout_hit_test walk. Positions are stored relative to a reference box
+ * (`posref`) during layout so parents can move children freely (margin
+ * collapsing, flex placement), and made absolute in one final pass.
+ */
+#include "layout.h"
+
+#include <math.h>
+#include <stdio.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define INF 1e30f
+#define EPS 0.01f
+
+enum { T = STYLE_TOP, R = STYLE_RIGHT, B = STYLE_BOTTOM, L = STYLE_LEFT };
+
+/* --- arena -------------------------------------------------------------- */
+
+typedef struct arena_block {
+  struct arena_block *next;
+  size_t cap, used;
+} arena_block;
+
+#define ARENA_HDR ((sizeof(arena_block) + 15) & ~(size_t)15)
+#define ARENA_MIN (64 * 1024)
+
+/* --- boxes -------------------------------------------------------------- */
+
+enum { K_BLOCK, K_FLEX, K_INLINE, K_TEXT };
+
+typedef struct mc {
+  float pos, neg; /* collapsed margin: largest positive + most negative */
+} mc;
+
+struct box;
+
+enum { IT_TEXT, IT_OPEN, IT_CLOSE, IT_ATOMIC, IT_BREAK, IT_ABS };
+
+typedef struct item {
+  uint8_t type;
+  uint8_t space; /* text: whitespace segment */
+  uint8_t wrap;  /* a soft wrap opportunity follows */
+  uint8_t hang;  /* trailing at a line end: invisible and not measured */
+  struct box *b;
+  uint32_t start, len;
+  float w;
+} item;
+
+typedef struct frag {
+  struct box *b;
+  float x, y, w, h;
+  uint8_t first, last;
+} frag;
+
+typedef struct run_rec {
+  struct box *b; /* text box */
+  uint32_t start, len;
+  float x, baseline, w, ascent, descent;
+} run_rec;
+
+enum { SEQ_FRAG, SEQ_RUN, SEQ_ATOMIC };
+typedef struct seq {
+  uint8_t type;
+  uint32_t idx;
+  struct box *b;
+} seq;
+
+typedef struct ifc {
+  item *items;
+  size_t n;
+  run_rec *runs;
+  size_t nruns, cap_runs;
+  frag *frags;
+  size_t nfrags, cap_frags;
+  seq *seq;
+  size_t nseq, cap_seq;
+} ifc;
+
+typedef struct box {
+  dom_node *node; /* NULL: anonymous block or list marker text */
+  const style_computed *cs;
+  struct box *parent, *first, *last, *next;
+  struct box *posref; /* x, y relative to its border box; NULL = document */
+  struct box *cb;     /* abspos: containing block; NULL = viewport */
+  struct box *abs_list, *abs_next; /* abspos boxes whose cb is this box */
+  struct box *sref;   /* abspos: static position reference */
+  float sx, sy;       /* static position (margin edge) relative to sref */
+  float ins[4];       /* abspos: resolved insets */
+  uint8_t ins_def[4];
+  float cbw, cbh; /* abspos: containing block padding box size */
+
+  uint8_t kind, atomic, inline_kids, is_abs, flex_item, through, clips;
+  uint8_t has_fb, has_lb, intr_ready, has_geom, in_fixed, has_clip;
+  uint8_t mauto[4];
+  float x, y, w, h;
+  float m[4], bd[4], pd[4];
+  mc mt, mb;
+  float fb, lb; /* first/last baseline below the border-box top */
+  float mn, mx; /* intrinsic border-box widths */
+  ifc *ifc;
+  const char *text; /* K_TEXT: raw, then processed */
+  size_t text_len;
+  const char *marker; /* outside list marker text */
+  float ax, ay, opacity;
+  layout_rect clip, cclip; /* clip from ancestors / for contents */
+  uint8_t has_cclip;
+  /* flex scratch */
+  float f_base, f_hypo, f_target, f_min, f_max, f_main, f_cross;
+  uint8_t f_frozen;
+  float f_viol;
+  uint32_t index;
+} box;
+
+/* --- paint list --------------------------------------------------------- */
+
+enum { P_BOX, P_FRAG, P_TEXT, P_PUSH, P_POP };
+
+typedef struct pitem {
+  uint8_t type, fixed, first, last, has_clip;
+  const box *b;
+  layout_rect r;
+  layout_rect clip;
+  dl_radii radii;
+  uint32_t run;
+} pitem;
+
+struct layout_engine {
+  const struct box *ignore_height; /* measuring content height */
+  dom_document *doc;
+  style_engine *styles;
+  layout_text_measurer meas;
+
+  arena_block *arena;
+  int nomem;
+
+  box **index;
+  size_t nbox, cap_index;
+  box *root;
+  box *icb_abs;
+
+  float vw, vh;
+  int laid_out;
+  uint32_t style_gen;
+
+  layout_text_run *runs;
+  size_t nruns, cap_runs;
+  pitem *items;
+  size_t nitems, cap_items;
+  float doc_w, doc_h;
+};
+
+/* --- small helpers ------------------------------------------------------ */
+
+static float maxf(float a, float b) { return a > b ? a : b; }
+static float minf(float a, float b) { return a < b ? a : b; }
+
+static void *arena_alloc(layout_engine *e, size_t n) {
+  n = (n + 15) & ~(size_t)15;
+  arena_block *b = e->arena;
+  if (b == NULL || b->used + n > b->cap) {
+    size_t cap = n > ARENA_MIN ? n : ARENA_MIN;
+    /* Reuse a later block that is big enough (kept from earlier runs). */
+    arena_block *nb = malloc(ARENA_HDR + cap);
+    if (nb == NULL) {
+      e->nomem = 1;
+      return NULL;
+    }
+    nb->cap = cap;
+    nb->used = 0;
+    nb->next = e->arena;
+    e->arena = nb;
+    b = nb;
+  }
+  void *p = (unsigned char *)b + ARENA_HDR + b->used;
+  b->used += n;
+  memset(p, 0, n);
+  return p;
+}
+
+static void arena_reset(layout_engine *e) {
+  /* Keep the newest block, free the rest. */
+  arena_block *b = e->arena;
+  if (b == NULL)
+    return;
+  arena_block *rest = b->next;
+  while (rest != NULL) {
+    arena_block *n = rest->next;
+    free(rest);
+    rest = n;
+  }
+  b->next = NULL;
+  b->used = 0;
+}
+
+static int grow(void **items, size_t *cap, size_t need, size_t size) {
+  if (need <= *cap)
+    return 1;
+  size_t c = *cap ? *cap * 2 : 64;
+  while (c < need)
+    c *= 2;
+  void *p = realloc(*items, c * size);
+  if (p == NULL)
+    return 0;
+  *items = p;
+  *cap = c;
+  return 1;
+}
+
+static void mc_add(mc *m, float v) {
+  if (v > m->pos)
+    m->pos = v;
+  if (v < m->neg)
+    m->neg = v;
+}
+static void mc_merge(mc *a, mc b) {
+  mc_add(a, b.pos);
+  mc_add(a, b.neg);
+}
+static float mc_val(mc m) { return m.pos + m.neg; }
+static mc mc_of(float v) {
+  mc m = {0, 0};
+  mc_add(&m, v);
+  return m;
+}
+
+/* A definite size: px, or a percentage of a known base. */
+static int spec(style_length l, float base, float *out) {
+  if (l.unit == STYLE_UNIT_PX) {
+    *out = l.value;
+    return 1;
+  }
+  if (l.unit == STYLE_UNIT_PERCENT && base >= 0) {
+    *out = l.value * base / 100.0f;
+    return 1;
+  }
+  return 0;
+}
+
+static float resolve(style_length l, float base) {
+  float v = 0;
+  return spec(l, base < 0 ? 0 : base, &v) ? v : 0;
+}
+
+static float pb_h(const box *b) {
+  return b->pd[L] + b->pd[R] + b->bd[L] + b->bd[R];
+}
+static float pb_v(const box *b) {
+  return b->pd[T] + b->pd[B] + b->bd[T] + b->bd[B];
+}
+
+/* Specified width/height (content or border per box-sizing) to border. */
+static float to_border_w(const box *b, float v) {
+  return b->cs->box_sizing == STYLE_BOX_BORDER ? maxf(v, pb_h(b))
+                                               : v + pb_h(b);
+}
+static float to_border_h(const box *b, float v) {
+  return b->cs->box_sizing == STYLE_BOX_BORDER ? maxf(v, pb_v(b))
+                                               : v + pb_v(b);
+}
+
+static float clamp_w(const box *b, float w, float cbw) {
+  float v = 0;
+  if (spec(b->cs->max_width, cbw, &v))
+    w = minf(w, to_border_w(b, v));
+  if (spec(b->cs->min_width, cbw, &v))
+    w = maxf(w, to_border_w(b, v));
+  return maxf(w, pb_h(b));
+}
+
+static float clamp_h(const box *b, float h, float cbh) {
+  float v = 0;
+  if (spec(b->cs->max_height, cbh, &v))
+    h = minf(h, to_border_h(b, v));
+  if (spec(b->cs->min_height, cbh, &v))
+    h = maxf(h, to_border_h(b, v));
+  return maxf(h, pb_v(b));
+}
+
+static void resolve_edges(box *b, float cbw) {
+  const style_computed *cs = b->cs;
+  for (int i = 0; i < 4; ++i) {
+    b->mauto[i] = cs->margin[i].unit == STYLE_UNIT_AUTO;
+    b->m[i] = resolve(cs->margin[i], cbw);
+    b->pd[i] = maxf(0, resolve(cs->padding[i], cbw));
+    b->bd[i] = cs->border_width[i];
+  }
+}
+
+static int positioned(const box *b) {
+  return b->cs->position != STYLE_POSITION_STATIC && b->kind != K_TEXT &&
+         b->kind != K_INLINE;
+}
+
+static int bfc_root(const layout_engine *e, const box *b) {
+  return b->kind == K_FLEX || b->atomic || b->is_abs || b->flex_item ||
+         b->cs->overflow_x != STYLE_OVERFLOW_VISIBLE ||
+         b->cs->overflow_y != STYLE_OVERFLOW_VISIBLE || b == e->root;
+}
+
+/* --- text measuring ----------------------------------------------------- */
+
+static float default_advance(const char *s, size_t len,
+                             const style_computed *cs, void *ud) {
+  (void)ud;
+  size_t n = 0;
+  for (size_t i = 0; i < len; ++i)
+    n += ((unsigned char)s[i] & 0xC0) != 0x80;
+  return (float)n * (0.5f * cs->font_size + cs->letter_spacing);
+}
+
+static layout_font_metrics default_metrics(const style_computed *cs,
+                                           void *ud) {
+  (void)ud;
+  layout_font_metrics m = {0.8f * cs->font_size, 0.2f * cs->font_size,
+                           0.2f * cs->font_size};
+  return m;
+}
+
+static float advance(const layout_engine *e, const char *s, size_t len,
+                     const style_computed *cs) {
+  return len ? e->meas.advance(s, len, cs, e->meas.userdata) : 0;
+}
+
+typedef struct vmetrics {
+  float above, below; /* half-leading included */
+  float ascent, descent;
+} vmetrics;
+
+static vmetrics line_metrics(const layout_engine *e,
+                             const style_computed *cs) {
+  layout_font_metrics m = e->meas.metrics(cs, e->meas.userdata);
+  float lh;
+  switch (cs->line_height.unit) {
+  case STYLE_UNIT_PX:
+    lh = cs->line_height.value;
+    break;
+  case STYLE_UNIT_NUMBER:
+    lh = cs->line_height.value * cs->font_size;
+    break;
+  default:
+    lh = m.ascent + m.descent + m.line_gap;
+    break;
+  }
+  float half = (lh - (m.ascent + m.descent)) / 2;
+  vmetrics v = {m.ascent + half, m.descent + half, m.ascent, m.descent};
+  return v;
+}
+
+/* --- box tree ----------------------------------------------------------- */
+
+static box *new_box(layout_engine *e, dom_node *node,
+                    const style_computed *cs, int kind) {
+  box *b = arena_alloc(e, sizeof *b);
+  if (b == NULL)
+    return NULL;
+  if (!grow((void **)&e->index, &e->cap_index, e->nbox + 1,
+            sizeof *e->index)) {
+    e->nomem = 1;
+    return NULL;
+  }
+  b->node = node;
+  b->cs = cs;
+  b->kind = (uint8_t)kind;
+  b->opacity = 1;
+  b->index = (uint32_t)e->nbox;
+  e->index[e->nbox++] = b;
+  return b;
+}
+
+static void append(box *p, box *c) {
+  c->parent = p;
+  c->next = NULL;
+  if (p->last)
+    p->last->next = c;
+  else
+    p->first = c;
+  p->last = c;
+}
+
+/* Anonymous boxes inherit inherited properties and reset the rest. */
+static const style_computed *anon_style(layout_engine *e,
+                                        const style_computed *parent) {
+  style_computed *s = arena_alloc(e, sizeof *s);
+  if (s == NULL)
+    return parent;
+  *s = *parent;
+  s->display = STYLE_DISPLAY_BLOCK;
+  s->position = STYLE_POSITION_STATIC;
+  s->box_sizing = STYLE_BOX_CONTENT;
+  s->overflow_x = s->overflow_y = STYLE_OVERFLOW_VISIBLE;
+  style_length autol = {0, STYLE_UNIT_AUTO}, zero = {0, STYLE_UNIT_PX},
+               none = {0, STYLE_UNIT_NONE};
+  s->width = s->height = s->min_width = s->min_height = autol;
+  s->max_width = s->max_height = none;
+  for (int i = 0; i < 4; ++i) {
+    s->margin[i] = s->padding[i] = zero;
+    s->inset[i] = autol;
+    s->border_width[i] = 0;
+    s->border_style[i] = STYLE_BORDER_NONE;
+    s->border_radius[i] = zero;
+  }
+  s->z_index_auto = 1;
+  s->z_index = 0;
+  s->flex_grow = 0;
+  s->flex_shrink = 1;
+  s->flex_basis = autol;
+  s->order = 0;
+  s->align_self = STYLE_ALIGN_AUTO;
+  style_color clear = {0, 0, 0, 0};
+  s->background_color = clear;
+  s->opacity = 1;
+  return s;
+}
+
+static int is_ws(char c) {
+  return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f';
+}
+
+/* Whitespace-only text that would collapse away. */
+static int collapsible_blank(const box *b) {
+  if (b->kind != K_TEXT)
+    return 0;
+  uint8_t ws = b->cs->white_space;
+  if (ws != STYLE_WS_NORMAL && ws != STYLE_WS_NOWRAP)
+    return 0;
+  for (size_t i = 0; i < b->text_len; ++i)
+    if (!is_ws(b->text[i]))
+      return 0;
+  return 1;
+}
+
+static int block_level(const box *b) {
+  return !b->is_abs && (b->kind == K_BLOCK || b->kind == K_FLEX) &&
+         !b->atomic;
+}
+
+static void to_roman(unsigned n, int upper, char *out) {
+  static const struct {
+    unsigned v;
+    const char *s;
+  } t[] = {{1000, "m"}, {900, "cm"}, {500, "d"}, {400, "cd"}, {100, "c"},
+           {90, "xc"},  {50, "l"},   {40, "xl"},  {10, "x"},  {9, "ix"},
+           {5, "v"},    {4, "iv"},   {1, "i"}};
+  size_t o = 0;
+  for (size_t i = 0; i < sizeof t / sizeof t[0] && o < 24; ++i)
+    while (n >= t[i].v && o < 24) {
+      for (const char *p = t[i].s; *p && o < 24; ++p)
+        out[o++] = upper ? (char)(*p - 'a' + 'A') : *p;
+      n -= t[i].v;
+    }
+  out[o] = '\0';
+}
+
+static const char *marker_text(layout_engine *e, const box *li, dom_node *el,
+                               int inside) {
+  char buf[48];
+  unsigned ord = 1;
+  /* ordinal: preceding list items, plus <ol start> */
+  dom_node *parent = dom_parent(el);
+  if (parent != NULL) {
+    size_t len;
+    const char *start = dom_attr(parent, "start", &len);
+    if (start != NULL && len > 0 && len < 10)
+      ord = (unsigned)atoi(start);
+  }
+  for (dom_node *s = dom_first_child(parent); s && s != el;
+       s = dom_next_sibling(s)) {
+    const style_computed *c =
+        dom_type(s) == DOM_NODE_ELEMENT ? style_get(e->styles, s) : NULL;
+    if (c != NULL && c->display == STYLE_DISPLAY_LIST_ITEM)
+      ++ord;
+  }
+  switch (li->cs->list_style_type) {
+  case STYLE_LIST_CIRCLE:
+    strcpy(buf, "\xE2\x97\xA6");
+    break;
+  case STYLE_LIST_SQUARE:
+    strcpy(buf, "\xE2\x96\xAA");
+    break;
+  case STYLE_LIST_DECIMAL:
+    snprintf(buf, sizeof buf, "%u.", ord);
+    break;
+  case STYLE_LIST_LOWER_ALPHA:
+  case STYLE_LIST_UPPER_ALPHA: {
+    char a = li->cs->list_style_type == STYLE_LIST_LOWER_ALPHA ? 'a' : 'A';
+    snprintf(buf, sizeof buf, "%c.", ord >= 1 && ord <= 26
+                                         ? (char)(a + (char)(ord - 1))
+                                         : a);
+    break;
+  }
+  case STYLE_LIST_LOWER_ROMAN:
+  case STYLE_LIST_UPPER_ROMAN:
+    to_roman(ord, li->cs->list_style_type == STYLE_LIST_UPPER_ROMAN, buf);
+    strcat(buf, ".");
+    break;
+  default:
+    strcpy(buf, "\xE2\x80\xA2");
+    break;
+  }
+  if (inside)
+    strcat(buf, " ");
+  size_t n = strlen(buf);
+  char *s = arena_alloc(e, n + 1);
+  if (s != NULL)
+    memcpy(s, buf, n + 1);
+  return s;
+}
+
+static void fixup(layout_engine *e, box *p);
+
+static box *build_element(layout_engine *e, dom_node *el, box *pos_anc);
+
+static void build_children(layout_engine *e, box *p, dom_node *el,
+                           box *pos_anc) {
+  box *anc = positioned(p) ? p : pos_anc;
+  for (dom_node *c = dom_first_child(el); c != NULL && !e->nomem;
+       c = dom_next_sibling(c)) {
+    dom_node_type t = dom_type(c);
+    if (t == DOM_NODE_ELEMENT) {
+      box *b = build_element(e, c, anc);
+      if (b != NULL)
+        append(p, b);
+    } else if (t == DOM_NODE_TEXT) {
+      size_t len;
+      const char *data = dom_data(c, &len);
+      if (data == NULL || len == 0)
+        continue;
+      box *b = new_box(e, c, p->cs, K_TEXT);
+      if (b == NULL)
+        return;
+      b->text = data;
+      b->text_len = len;
+      append(p, b);
+    }
+  }
+  fixup(e, p);
+}
+
+static box *build_element(layout_engine *e, dom_node *el, box *pos_anc) {
+  const style_computed *cs = style_get(e->styles, el);
+  if (cs == NULL || cs->display == STYLE_DISPLAY_NONE)
+    return NULL;
+  int kind = K_BLOCK, atomic = 0;
+  switch (cs->display) {
+  case STYLE_DISPLAY_INLINE:
+    kind = K_INLINE;
+    break;
+  case STYLE_DISPLAY_INLINE_BLOCK:
+    atomic = 1;
+    break;
+  case STYLE_DISPLAY_FLEX:
+    kind = K_FLEX;
+    break;
+  case STYLE_DISPLAY_INLINE_FLEX:
+    kind = K_FLEX;
+    atomic = 1;
+    break;
+  default:
+    break;
+  }
+  box *b = new_box(e, el, cs, kind);
+  if (b == NULL)
+    return NULL;
+  b->atomic = (uint8_t)atomic;
+  if (cs->position == STYLE_POSITION_ABSOLUTE ||
+      cs->position == STYLE_POSITION_FIXED) {
+    b->is_abs = 1;
+    b->atomic = 0;
+    if (b->kind == K_INLINE)
+      b->kind = K_BLOCK;
+    b->cb = cs->position == STYLE_POSITION_FIXED ? NULL : pos_anc;
+    box **list = b->cb ? &b->cb->abs_list : &e->icb_abs;
+    b->abs_next = *list;
+    *list = b;
+  }
+  if (cs->display == STYLE_DISPLAY_LIST_ITEM &&
+      cs->list_style_type != STYLE_LIST_NONE) {
+    int inside = cs->list_style_position == STYLE_LIST_INSIDE;
+    const char *m = marker_text(e, b, el, inside);
+    if (inside && m != NULL) {
+      box *t = new_box(e, NULL, cs, K_TEXT);
+      if (t != NULL) {
+        t->text = m;
+        t->text_len = strlen(m);
+        append(b, t);
+      }
+    } else {
+      b->marker = m;
+    }
+  }
+  build_children(e, b, el, pos_anc);
+  return b;
+}
+
+static box *wrap_anon(layout_engine *e, box *p, box **kids, size_t n) {
+  box *a = new_box(e, NULL, anon_style(e, p->cs), K_BLOCK);
+  if (a == NULL)
+    return NULL;
+  a->inline_kids = 1;
+  for (size_t i = 0; i < n; ++i)
+    append(a, kids[i]);
+  return a;
+}
+
+static void fixup(layout_engine *e, box *p) {
+  if (p->kind == K_TEXT || e->nomem)
+    return;
+  int has_block = 0;
+  size_t n = 0;
+  for (box *c = p->first; c; c = c->next) {
+    has_block |= block_level(c);
+    ++n;
+  }
+  if (p->kind == K_INLINE) {
+    if (!has_block)
+      return;
+    p->kind = K_BLOCK; /* block inside inline: treat the inline as a block */
+  }
+  if (n == 0)
+    return;
+  box **kids = arena_alloc(e, n * sizeof *kids);
+  if (kids == NULL)
+    return;
+  size_t k = 0;
+  for (box *c = p->first; c; c = c->next)
+    kids[k++] = c;
+
+  if (p->kind == K_BLOCK && !has_block) {
+    p->inline_kids = 1;
+    return;
+  }
+  /* Rebuild the child list: block-level children stay, runs of inline
+   * content are wrapped in anonymous blocks (or dropped when blank). In
+   * a flex container every in-flow child becomes a flex item. */
+  int flex = p->kind == K_FLEX;
+  p->first = p->last = NULL;
+  size_t i = 0;
+  while (i < n) {
+    box *c = kids[i];
+    int inline_level = flex ? c->kind == K_TEXT : !block_level(c) &&
+                                                      !c->is_abs;
+    if (!inline_level && !(c->is_abs && !flex)) {
+      append(p, c);
+      ++i;
+      continue;
+    }
+    size_t j = i;
+    int content = 0;
+    while (j < n) {
+      box *d = kids[j];
+      int il = flex ? d->kind == K_TEXT
+                    : (!block_level(d) && !d->is_abs) || d->is_abs;
+      if (!il)
+        break;
+      if (!d->is_abs && !collapsible_blank(d))
+        content = 1;
+      ++j;
+    }
+    if (content) {
+      box *a = wrap_anon(e, p, kids + i, j - i);
+      if (a == NULL)
+        return;
+      append(p, a);
+      a->flex_item = (uint8_t)flex;
+    } else {
+      for (size_t q = i; q < j; ++q)
+        if (kids[q]->is_abs)
+          append(p, kids[q]);
+    }
+    i = j;
+  }
+  if (flex)
+    for (box *c = p->first; c; c = c->next)
+      if (!c->is_abs)
+        c->flex_item = 1;
+}
+
+/* --- inline content: segmentation --------------------------------------- */
+
+typedef struct ivec {
+  item *v;
+  size_t n, cap;
+} ivec;
+
+static item *ipush(layout_engine *e, ivec *iv) {
+  if (!grow((void **)&iv->v, &iv->cap, iv->n + 1, sizeof *iv->v)) {
+    e->nomem = 1;
+    return NULL;
+  }
+  item *it = &iv->v[iv->n++];
+  memset(it, 0, sizeof *it);
+  return it;
+}
+
+static void segment_text(layout_engine *e, box *t, ivec *iv, int *prev_space) {
+  uint8_t ws = t->cs->white_space;
+  int collapse = ws == STYLE_WS_NORMAL || ws == STYLE_WS_NOWRAP ||
+                 ws == STYLE_WS_PRE_LINE;
+  int keep_nl = ws == STYLE_WS_PRE || ws == STYLE_WS_PRE_WRAP ||
+                ws == STYLE_WS_PRE_LINE;
+  int wrap = ws == STYLE_WS_NORMAL || ws == STYLE_WS_PRE_WRAP ||
+             ws == STYLE_WS_PRE_LINE;
+  int hang = ws != STYLE_WS_PRE;
+  char *out = arena_alloc(e, t->text_len + 1);
+  if (out == NULL)
+    return;
+  size_t o = 0, seg = 0;
+  int seg_space = -1; /* kind of the open segment, -1 = none */
+
+#define CLOSE_SEG()                                                            \
+  do {                                                                         \
+    if (seg_space >= 0 && o > seg) {                                           \
+      item *it = ipush(e, iv);                                                 \
+      if (it == NULL)                                                          \
+        return;                                                                \
+      it->type = IT_TEXT;                                                      \
+      it->b = t;                                                               \
+      it->start = (uint32_t)seg;                                               \
+      it->len = (uint32_t)(o - seg);                                           \
+      it->space = (uint8_t)seg_space;                                          \
+      it->wrap = (uint8_t)(seg_space && wrap);                                 \
+      it->hang = (uint8_t)(seg_space && hang);                                 \
+      it->w = advance(e, out + seg, o - seg, t->cs);                           \
+    }                                                                          \
+    seg = o;                                                                   \
+    seg_space = -1;                                                            \
+  } while (0)
+
+  for (size_t i = 0; i < t->text_len; ++i) {
+    char ch = t->text[i];
+    if (ch == '\r')
+      continue;
+    if (ch == '\n' && keep_nl) {
+      CLOSE_SEG();
+      item *it = ipush(e, iv);
+      if (it == NULL)
+        return;
+      it->type = IT_BREAK;
+      it->b = t;
+      *prev_space = ws == STYLE_WS_PRE_LINE;
+      continue;
+    }
+    if (is_ws(ch)) {
+      if (collapse) {
+        if (*prev_space)
+          continue;
+        *prev_space = 1;
+      }
+      if (seg_space != 1) {
+        CLOSE_SEG();
+        seg_space = 1;
+      }
+      out[o++] = ' ';
+      continue;
+    }
+    if (seg_space != 0) {
+      CLOSE_SEG();
+      seg_space = 0;
+    }
+    out[o++] = ch;
+    *prev_space = 0;
+  }
+  CLOSE_SEG();
+#undef CLOSE_SEG
+  out[o] = '\0';
+  t->text = out;
+  t->text_len = o;
+}
+
+static void segment(layout_engine *e, box *p, ivec *iv, int *prev_space) {
+  for (box *c = p->first; c && !e->nomem; c = c->next) {
+    item *it;
+    if (c->is_abs) {
+      if ((it = ipush(e, iv)) != NULL) {
+        it->type = IT_ABS;
+        it->b = c;
+      }
+    } else if (c->kind == K_TEXT) {
+      segment_text(e, c, iv, prev_space);
+    } else if (c->kind == K_INLINE) {
+      if ((it = ipush(e, iv)) != NULL) {
+        it->type = IT_OPEN;
+        it->b = c;
+      }
+      segment(e, c, iv, prev_space);
+      if ((it = ipush(e, iv)) != NULL) {
+        it->type = IT_CLOSE;
+        it->b = c;
+      }
+    } else {
+      if ((it = ipush(e, iv)) != NULL) {
+        it->type = IT_ATOMIC;
+        it->b = c;
+      }
+      *prev_space = 0;
+    }
+  }
+}
+
+static ifc *ifc_get(layout_engine *e, box *b) {
+  if (b->ifc != NULL)
+    return b->ifc;
+  ifc *f = arena_alloc(e, sizeof *f);
+  if (f == NULL)
+    return NULL;
+  ivec iv = {0};
+  int prev_space = 1;
+  segment(e, b, &iv, &prev_space);
+  if (iv.n > 0) {
+    f->items = arena_alloc(e, iv.n * sizeof *f->items);
+    if (f->items != NULL) {
+      memcpy(f->items, iv.v, iv.n * sizeof *f->items);
+      f->n = iv.n;
+    }
+  }
+  free(iv.v);
+  b->ifc = f;
+  return f;
+}
+
+/* --- intrinsic sizes ---------------------------------------------------- */
+
+static void intrinsic(layout_engine *e, box *b, float *mn, float *mx);
+
+static float px_only(style_length l) {
+  return l.unit == STYLE_UNIT_PX ? l.value : 0;
+}
+
+static float edge_px(const box *b, int side) {
+  return px_only(b->cs->margin[side]);
+}
+
+static float open_w(const box *b, int side) {
+  /* An inline box's start/end: margin + border + padding. */
+  return px_only(b->cs->margin[side]) + b->cs->border_width[side] +
+         maxf(0, px_only(b->cs->padding[side]));
+}
+
+static void ifc_intrinsic(layout_engine *e, box *b, float *mn, float *mx) {
+  ifc *f = ifc_get(e, b);
+  float best_min = 0, best_max = 0, chunk = 0, chunk_trail = 0, line = 0,
+        line_trail = 0;
+  if (f == NULL)
+    return;
+  for (size_t i = 0; i < f->n; ++i) {
+    item *it = &f->items[i];
+    float wmin = 0, wmax = 0;
+    switch (it->type) {
+    case IT_TEXT:
+      wmin = wmax = it->w;
+      break;
+    case IT_OPEN:
+      wmin = wmax = open_w(it->b, L);
+      break;
+    case IT_CLOSE:
+      wmin = wmax = open_w(it->b, R);
+      break;
+    case IT_ATOMIC: {
+      float a, z;
+      intrinsic(e, it->b, &a, &z);
+      float m = edge_px(it->b, L) + edge_px(it->b, R);
+      /* break opportunities around atomic inlines */
+      best_min = maxf(best_min, chunk - chunk_trail);
+      chunk = chunk_trail = 0;
+      best_min = maxf(best_min, a + m);
+      line += z + m;
+      line_trail = 0;
+      continue;
+    }
+    case IT_BREAK:
+      best_min = maxf(best_min, chunk - chunk_trail);
+      best_max = maxf(best_max, line - line_trail);
+      chunk = chunk_trail = line = line_trail = 0;
+      continue;
+    default:
+      continue;
+    }
+    chunk += wmin;
+    line += wmax;
+    if (it->type == IT_TEXT && it->space && it->hang) {
+      chunk_trail += wmin;
+      line_trail += wmax;
+    } else if (wmin > 0) {
+      chunk_trail = line_trail = 0;
+    }
+    if (it->wrap) {
+      best_min = maxf(best_min, chunk - chunk_trail);
+      chunk = chunk_trail = 0;
+    }
+  }
+  best_min = maxf(best_min, chunk - chunk_trail);
+  best_max = maxf(best_max, line - line_trail);
+  *mn = best_min;
+  *mx = maxf(best_max, best_min);
+}
+
+/* use_width = 0 ignores the box's own width (a flex item's content-based
+ * minimum); that variant is not cached. */
+static void intrinsic_impl(layout_engine *e, box *b, int use_width,
+                           float *mn, float *mx) {
+  if (use_width && b->intr_ready) {
+    *mn = b->mn;
+    *mx = b->mx;
+    return;
+  }
+  /* Percentages against an unknown width count as zero here. */
+  const style_computed *cs = b->cs;
+  float pbh = cs->border_width[L] + cs->border_width[R] +
+              maxf(0, px_only(cs->padding[L])) +
+              maxf(0, px_only(cs->padding[R]));
+  int border_sizing = cs->box_sizing == STYLE_BOX_BORDER;
+#define TO_BORDER(v) (border_sizing ? maxf((v), pbh) : (v) + pbh)
+  float lo = 0, hi = 0;
+  if (use_width && cs->width.unit == STYLE_UNIT_PX) {
+    lo = hi = TO_BORDER(cs->width.value);
+  } else {
+    if (b->kind == K_FLEX) {
+      int row = b->cs->flex_direction == STYLE_FLEX_ROW ||
+                b->cs->flex_direction == STYLE_FLEX_ROW_REVERSE;
+      int wrap = b->cs->flex_wrap != STYLE_FLEX_NOWRAP;
+      float gap = px_only(b->cs->column_gap);
+      int count = 0;
+      for (box *c = b->first; c; c = c->next) {
+        if (c->is_abs)
+          continue;
+        float a, z;
+        intrinsic(e, c, &a, &z);
+        float m = edge_px(c, L) + edge_px(c, R);
+        if (row) {
+          hi += z + m + (count ? gap : 0);
+          lo = wrap ? maxf(lo, a + m) : lo + a + m + (count ? gap : 0);
+        } else {
+          hi = maxf(hi, z + m);
+          lo = maxf(lo, a + m);
+        }
+        ++count;
+      }
+    } else if (b->inline_kids) {
+      ifc_intrinsic(e, b, &lo, &hi);
+    } else {
+      for (box *c = b->first; c; c = c->next) {
+        if (c->is_abs)
+          continue;
+        float a, z;
+        intrinsic(e, c, &a, &z);
+        float m = edge_px(c, L) + edge_px(c, R);
+        lo = maxf(lo, a + m);
+        hi = maxf(hi, z + m);
+      }
+    }
+    lo += pbh;
+    hi += pbh;
+  }
+  float v = 0;
+  if (cs->max_width.unit == STYLE_UNIT_PX) {
+    v = TO_BORDER(cs->max_width.value);
+    lo = minf(lo, v);
+    hi = minf(hi, v);
+  }
+  if (cs->min_width.unit == STYLE_UNIT_PX) {
+    v = TO_BORDER(cs->min_width.value);
+    lo = maxf(lo, v);
+    hi = maxf(hi, v);
+  }
+#undef TO_BORDER
+  hi = maxf(hi, lo);
+  if (use_width) {
+    b->mn = lo;
+    b->mx = hi;
+    b->intr_ready = 1;
+  }
+  *mn = lo;
+  *mx = hi;
+}
+
+static void intrinsic(layout_engine *e, box *b, float *mn, float *mx) {
+  intrinsic_impl(e, b, 1, mn, mx);
+}
+
+static float shrink_to_fit(layout_engine *e, box *b, float avail) {
+  float mn, mx;
+  intrinsic(e, b, &mn, &mx);
+  return minf(maxf(mn, avail), mx);
+}
+
+/* --- layout ------------------------------------------------------------- */
+
+static void lay_box(layout_engine *e, box *b, float cbw, float cbh,
+                       float fw, float fh);
+
+static void layout_abs(layout_engine *e, box *a);
+
+/* Width of an atomic inline, abspos or column flex item that is not
+ * stretched: specified, else shrink-to-fit. Border box. */
+static float fit_width(layout_engine *e, box *b, float cbw, float avail) {
+  float v = 0;
+  if (spec(b->cs->width, cbw, &v))
+    return clamp_w(b, to_border_w(b, v), cbw);
+  return clamp_w(b, shrink_to_fit(e, b, maxf(0, avail)), cbw);
+}
+
+static float flow_layout(layout_engine *e, box *b, float cw, float ch,
+                         int auto_h) {
+  float cx = b->bd[L] + b->pd[L], cy = b->bd[T] + b->pd[T];
+  mc acc = {0, 0};
+  float y = 0;
+  int first = 1, any = 0;
+  int absorb_top = !bfc_root(e, b) && b->bd[T] == 0 && b->pd[T] == 0;
+  b->mt = mc_of(b->m[T]);
+  for (box *c = b->first; c; c = c->next) {
+    c->posref = b;
+    if (c->is_abs) {
+      c->sref = b;
+      c->sx = cx;
+      c->sy = cy + y + mc_val(acc);
+      continue;
+    }
+    lay_box(e, c, cw, ch, -1, -1);
+    c->x = cx + c->m[L];
+    if (c->through) {
+      mc_merge(&acc, c->mt);
+      c->y = cy + y + mc_val(acc);
+      continue;
+    }
+    mc top = acc;
+    mc_merge(&top, c->mt);
+    if (first && absorb_top) {
+      mc_merge(&b->mt, top);
+      c->y = cy;
+    } else {
+      c->y = cy + y + mc_val(top);
+    }
+    y = c->y - cy + c->h;
+    acc = c->mb;
+    first = 0;
+    any = 1;
+    if (!b->has_fb && c->has_fb) {
+      b->fb = c->y + c->fb;
+      b->has_fb = 1;
+    }
+    if (c->has_lb) {
+      b->lb = c->y + c->lb;
+      b->has_lb = 1;
+    }
+  }
+  b->mb = mc_of(b->m[B]);
+  int bottom = !bfc_root(e, b) && b->bd[B] == 0 && b->pd[B] == 0 && auto_h;
+  if (!any && bottom && absorb_top && b->cs->min_height.unit != STYLE_UNIT_PX) {
+    /* Nothing in flow: the box's margins collapse through it. */
+    mc all = b->mt;
+    mc_merge(&all, acc);
+    mc_merge(&all, b->mb);
+    b->mt = b->mb = all;
+    b->through = 1;
+    return 0;
+  }
+  if (bottom && any) {
+    mc_merge(&b->mb, acc);
+    return y;
+  }
+  return y + mc_val(acc);
+}
+
+/* --- inline layout ------------------------------------------------------ */
+
+static frag *add_frag(layout_engine *e, ifc *f, box *b) {
+  if (!grow((void **)&f->frags, &f->cap_frags, f->nfrags + 1,
+            sizeof *f->frags) ||
+      !grow((void **)&f->seq, &f->cap_seq, f->nseq + 1, sizeof *f->seq)) {
+    e->nomem = 1;
+    return NULL;
+  }
+  frag *fr = &f->frags[f->nfrags];
+  memset(fr, 0, sizeof *fr);
+  fr->b = b;
+  seq *s = &f->seq[f->nseq++];
+  s->type = SEQ_FRAG;
+  s->idx = (uint32_t)f->nfrags++;
+  s->b = b;
+  return fr;
+}
+
+static run_rec *add_run(layout_engine *e, ifc *f) {
+  if (!grow((void **)&f->runs, &f->cap_runs, f->nruns + 1, sizeof *f->runs) ||
+      !grow((void **)&f->seq, &f->cap_seq, f->nseq + 1, sizeof *f->seq)) {
+    e->nomem = 1;
+    return NULL;
+  }
+  run_rec *r = &f->runs[f->nruns];
+  memset(r, 0, sizeof *r);
+  seq *s = &f->seq[f->nseq++];
+  s->type = SEQ_RUN;
+  s->idx = (uint32_t)f->nruns++;
+  s->b = NULL;
+  return r;
+}
+
+static void add_atomic_seq(layout_engine *e, ifc *f, box *a) {
+  if (!grow((void **)&f->seq, &f->cap_seq, f->nseq + 1, sizeof *f->seq)) {
+    e->nomem = 1;
+    return;
+  }
+  seq *s = &f->seq[f->nseq++];
+  s->type = SEQ_ATOMIC;
+  s->idx = 0;
+  s->b = a;
+}
+
+/* Margin-box extent of an atomic inline above and below its baseline. */
+static void atomic_vm(const box *a, float *above, float *below) {
+  float total = a->m[T] + a->h + a->m[B];
+  float base = (a->has_lb && a->cs->overflow_y == STYLE_OVERFLOW_VISIBLE)
+                   ? a->m[T] + a->lb
+                   : total;
+  *above = base;
+  *below = total - base;
+}
+
+/* Finds the end of the chunk starting at k: items up to and including
+ * the next soft wrap opportunity (plus closing tags), a forced break, or
+ * an atomic inline (its own chunk). */
+static size_t chunk_end(const ifc *f, size_t k, float *w, float *trim,
+                        int *forced) {
+  size_t e = k;
+  float total = 0, trail = 0;
+  *forced = 0;
+  if (f->items[k].type == IT_ATOMIC) {
+    total = f->items[k].w;
+    e = k + 1;
+  } else {
+    while (e < f->n) {
+      const item *it = &f->items[e];
+      if (it->type == IT_ATOMIC)
+        break;
+      ++e;
+      total += it->w;
+      if (it->type == IT_TEXT && it->space && it->hang)
+        trail += it->w;
+      else if (it->w > 0)
+        trail = 0;
+      if (it->type == IT_BREAK) {
+        *forced = 1;
+        break;
+      }
+      if (it->wrap)
+        break;
+    }
+  }
+  while (e < f->n &&
+         (f->items[e].type == IT_CLOSE || f->items[e].type == IT_ABS)) {
+    total += f->items[e].w;
+    if (f->items[e].w > 0)
+      trail = 0;
+    ++e;
+  }
+  *w = total;
+  *trim = total - trail;
+  return e;
+}
+
+static float ifc_layout(layout_engine *e, box *b, float cw) {
+  ifc *f = ifc_get(e, b);
+  if (f == NULL)
+    return 0;
+  f->nruns = f->nfrags = f->nseq = 0;
+  float cx = b->bd[L] + b->pd[L], cy = b->bd[T] + b->pd[T];
+
+  /* Size atomic inlines and inline box edges first. */
+  for (size_t i = 0; i < f->n; ++i) {
+    item *it = &f->items[i];
+    box *c = it->b;
+    if (it->type == IT_OPEN)
+      c->has_geom = 0;
+    if (it->type == IT_ATOMIC) {
+      resolve_edges(c, cw);
+      float fw = fit_width(e, c, cw, cw - c->m[L] - c->m[R]);
+      lay_box(e, c, cw, -1, fw, -1);
+      c->posref = b;
+      it->w = c->m[L] + c->w + c->m[R];
+    } else if (it->type == IT_OPEN) {
+      resolve_edges(c, cw);
+      it->w = c->m[L] + c->bd[L] + c->pd[L];
+    } else if (it->type == IT_CLOSE) {
+      it->w = c->m[R] + c->bd[R] + c->pd[R];
+    }
+  }
+
+  vmetrics strut = line_metrics(e, b->cs);
+  box *stack[64];
+  size_t frag_of[64];
+  int depth = 0;
+  float y = 0;
+  size_t i = 0;
+  int lines = 0;
+  uint8_t align = b->cs->text_align;
+
+  while (i < f->n && !e->nomem) {
+    /* 1. pick the items of this line */
+    size_t j = i;
+    float x = 0;
+    int placed = 0;
+    while (j < f->n) {
+      float w, trim;
+      int forced;
+      size_t end = chunk_end(f, j, &w, &trim, &forced);
+      if (placed && x + trim > cw + EPS)
+        break;
+      for (size_t q = j; q < end; ++q) {
+        const item *it = &f->items[q];
+        if (it->type == IT_ATOMIC ||
+            (it->type == IT_TEXT && (!it->space || !it->hang)))
+          placed = 1;
+      }
+      x += w;
+      j = end;
+      if (forced)
+        break;
+    }
+    if (j == i)
+      j = i + 1; /* safety: always make progress */
+
+    /* 2. trailing hanging spaces are invisible */
+    size_t vis_end = j;
+    for (size_t q = j; q > i; --q) {
+      const item *it = &f->items[q - 1];
+      if (it->type == IT_CLOSE || it->type == IT_ABS ||
+          (it->type == IT_BREAK))
+        continue;
+      if (it->type == IT_TEXT && it->space && it->hang) {
+        vis_end = q - 1;
+        continue;
+      }
+      break;
+    }
+    /* Re-scan: items after vis_end that are spaces are hidden; others
+     * (closing tags) still count. */
+    float lw = 0;
+    int content = 0;
+    for (size_t q = i; q < j; ++q) {
+      const item *it = &f->items[q];
+      int hidden = q >= vis_end && it->type == IT_TEXT;
+      if (hidden)
+        continue;
+      lw += it->w;
+      if (it->type == IT_ATOMIC || it->type == IT_BREAK ||
+          (it->type == IT_TEXT && (!it->space || !it->hang)) ||
+          ((it->type == IT_OPEN || it->type == IT_CLOSE) && it->w > 0))
+        content = 1;
+    }
+
+    /* 3. vertical metrics */
+    float above = 0, below = 0;
+    if (content) {
+      above = strut.above;
+      below = strut.below;
+      for (int s = 0; s < depth; ++s) {
+        vmetrics v = line_metrics(e, stack[s]->cs);
+        above = maxf(above, v.above);
+        below = maxf(below, v.below);
+      }
+      for (size_t q = i; q < j; ++q) {
+        const item *it = &f->items[q];
+        if (it->type == IT_TEXT || it->type == IT_OPEN) {
+          vmetrics v = line_metrics(e, it->b->cs);
+          above = maxf(above, v.above);
+          below = maxf(below, v.below);
+        } else if (it->type == IT_ATOMIC) {
+          float a, z;
+          atomic_vm(it->b, &a, &z);
+          above = maxf(above, a);
+          below = maxf(below, z);
+        }
+      }
+    }
+    float baseline = y + above;
+
+    /* 4. horizontal placement */
+    float off = 0;
+    if (lw < cw) {
+      if (align == STYLE_TEXT_ALIGN_CENTER)
+        off = (cw - lw) / 2;
+      else if (align == STYLE_TEXT_ALIGN_RIGHT ||
+               align == STYLE_TEXT_ALIGN_END)
+        off = cw - lw;
+    }
+    size_t line_frags = f->nfrags;
+    /* boxes continuing from the previous line */
+    for (int s = 0; s < depth; ++s) {
+      frag *fr = content ? add_frag(e, f, stack[s]) : NULL;
+      if (fr != NULL) {
+        fr->x = cx + off;
+        frag_of[s] = (size_t)(fr - f->frags);
+      } else {
+        frag_of[s] = SIZE_MAX;
+      }
+    }
+    float px = off;
+    run_rec *run = NULL;
+    for (size_t q = i; q < j && !e->nomem; ++q) {
+      item *it = &f->items[q];
+      box *c = it->b;
+      switch (it->type) {
+      case IT_OPEN: {
+        if (depth < 64) {
+          frag *fr = add_frag(e, f, c);
+          if (fr != NULL) {
+            fr->x = cx + px + c->m[L];
+            fr->first = 1;
+          }
+          stack[depth] = c;
+          frag_of[depth] = fr ? (size_t)(fr - f->frags) : SIZE_MAX;
+          ++depth;
+        }
+        px += it->w;
+        run = NULL;
+        break;
+      }
+      case IT_CLOSE: {
+        px += it->w;
+        if (depth > 0 && stack[depth - 1] == c) {
+          --depth;
+          if (frag_of[depth] != SIZE_MAX) {
+            frag *fr = &f->frags[frag_of[depth]];
+            fr->w = cx + px - c->m[R] - fr->x;
+            fr->last = 1;
+          }
+        }
+        run = NULL;
+        break;
+      }
+      case IT_TEXT: {
+        if (q >= vis_end) {
+          run = NULL;
+          break;
+        }
+        if (run != NULL && run->b == c &&
+            run->start + run->len == it->start) {
+          run->len += it->len;
+          run->w += it->w;
+        } else {
+          run = add_run(e, f);
+          if (run == NULL)
+            break;
+          vmetrics v = line_metrics(e, c->cs);
+          run->b = c;
+          run->start = it->start;
+          run->len = it->len;
+          run->x = cx + px;
+          run->baseline = cy + baseline;
+          run->w = it->w;
+          run->ascent = v.ascent;
+          run->descent = v.descent;
+        }
+        px += it->w;
+        break;
+      }
+      case IT_ATOMIC: {
+        float a, z;
+        atomic_vm(c, &a, &z);
+        c->x = cx + px + c->m[L];
+        c->y = cy + baseline - a + c->m[T];
+        add_atomic_seq(e, f, c);
+        px += it->w;
+        run = NULL;
+        break;
+      }
+      case IT_ABS:
+        c->sref = b;
+        c->sx = cx + px;
+        c->sy = cy + y;
+        break;
+      default:
+        break;
+      }
+    }
+    /* boxes still open at the end of the line */
+    for (int s = 0; s < depth; ++s)
+      if (frag_of[s] != SIZE_MAX) {
+        frag *fr = &f->frags[frag_of[s]];
+        fr->w = maxf(0, cx + off + lw - fr->x);
+      }
+    /* vertical extent of this line's fragments */
+    for (size_t q = line_frags; q < f->nfrags; ++q) {
+      frag *fr = &f->frags[q];
+      box *c = fr->b;
+      vmetrics v = line_metrics(e, c->cs);
+      fr->y = cy + baseline - v.ascent - c->pd[T] - c->bd[T];
+      fr->h = v.ascent + v.descent + pb_v(c);
+    }
+    if (content) {
+      if (lines == 0) {
+        b->fb = cy + baseline;
+        b->has_fb = 1;
+      }
+      b->lb = cy + baseline;
+      b->has_lb = 1;
+      ++lines;
+    }
+    y += above + below;
+    i = j;
+  }
+
+  /* Inline boxes: geometry is the union of their fragments. */
+  for (size_t q = 0; q < f->nfrags; ++q) {
+    frag *fr = &f->frags[q];
+    box *c = fr->b;
+    if (!c->has_geom || c->posref != b) {
+      c->has_geom = 1;
+      c->posref = b;
+      c->x = fr->x;
+      c->y = fr->y;
+      c->w = fr->w;
+      c->h = fr->h;
+    } else {
+      float x0 = minf(c->x, fr->x), y0 = minf(c->y, fr->y);
+      float x1 = maxf(c->x + c->w, fr->x + fr->w);
+      float y1 = maxf(c->y + c->h, fr->y + fr->h);
+      c->x = x0;
+      c->y = y0;
+      c->w = x1 - x0;
+      c->h = y1 - y0;
+    }
+  }
+  return y;
+}
+
+/* --- flex layout -------------------------------------------------------- */
+
+typedef struct fline {
+  size_t begin, end; /* into the sorted item array */
+  float cross, pos;
+} fline;
+
+static int is_row(const box *b) {
+  return b->cs->flex_direction == STYLE_FLEX_ROW ||
+         b->cs->flex_direction == STYLE_FLEX_ROW_REVERSE;
+}
+
+/* main/cross helpers for an item */
+static float m_start(const box *c, int row) { return c->m[row ? L : T]; }
+static float m_end(const box *c, int row) { return c->m[row ? R : B]; }
+static float m_main(const box *c, int row) {
+  return m_start(c, row) + m_end(c, row);
+}
+static float m_cross(const box *c, int row) {
+  return row ? c->m[T] + c->m[B] : c->m[L] + c->m[R];
+}
+
+static uint8_t self_align(const box *container, const box *c) {
+  uint8_t a = c->cs->align_self;
+  if (a == STYLE_ALIGN_AUTO)
+    a = container->cs->align_items;
+  if (a == STYLE_ALIGN_NORMAL)
+    a = STYLE_ALIGN_STRETCH;
+  return a;
+}
+
+static int cross_auto_margin(const box *c, int row) {
+  return row ? (c->mauto[T] || c->mauto[B]) : (c->mauto[L] || c->mauto[R]);
+}
+
+/* Measures the item's content height at a given border-box width. */
+static float measure_height(layout_engine *e, box *c, float cw, float width) {
+  lay_box(e, c, cw, -1, width, -1);
+  return c->h;
+}
+
+static float column_cross_width(layout_engine *e, box *b, box *c, float cw) {
+  float v = 0;
+  if (spec(c->cs->width, cw, &v))
+    return clamp_w(c, to_border_w(c, v), cw);
+  if (self_align(b, c) == STYLE_ALIGN_STRETCH && !cross_auto_margin(c, 0))
+    return clamp_w(c, cw - c->m[L] - c->m[R], cw);
+  return fit_width(e, c, cw, cw - c->m[L] - c->m[R]);
+}
+
+static float flex_layout(layout_engine *e, box *b, float cw, float ch) {
+  int row = is_row(b);
+  int reverse = b->cs->flex_direction == STYLE_FLEX_ROW_REVERSE ||
+                b->cs->flex_direction == STYLE_FLEX_COLUMN_REVERSE;
+  int wrap = b->cs->flex_wrap != STYLE_FLEX_NOWRAP;
+  float cx = b->bd[L] + b->pd[L], cy = b->bd[T] + b->pd[T];
+  float main = row ? cw : ch;    /* -1 when indefinite */
+  float cross = row ? ch : cw;   /* -1 when indefinite */
+  int main_def = main >= 0;
+  float gap_main =
+      maxf(0, resolve(row ? b->cs->column_gap : b->cs->row_gap, cw));
+  float gap_cross =
+      maxf(0, resolve(row ? b->cs->row_gap : b->cs->column_gap, cw));
+
+  /* items, sorted by `order` (stable) */
+  size_t n = 0;
+  for (box *c = b->first; c; c = c->next) {
+    c->posref = b;
+    if (c->is_abs) {
+      c->sref = b;
+      c->sx = cx;
+      c->sy = cy;
+    } else {
+      ++n;
+    }
+  }
+  if (n == 0)
+    return 0;
+  box **items = arena_alloc(e, n * sizeof *items);
+  fline *lines = arena_alloc(e, n * sizeof *lines);
+  if (items == NULL || lines == NULL)
+    return 0;
+  size_t k = 0;
+  for (box *c = b->first; c; c = c->next)
+    if (!c->is_abs) {
+      size_t q = k++;
+      while (q > 0 && items[q - 1]->cs->order > c->cs->order) {
+        items[q] = items[q - 1];
+        --q;
+      }
+      items[q] = c;
+    }
+
+  /* 1. base and hypothetical main sizes */
+  for (k = 0; k < n; ++k) {
+    box *c = items[k];
+    resolve_edges(c, cw);
+    float v = 0, base;
+    style_length basis = c->cs->flex_basis;
+    style_length main_prop = row ? c->cs->width : c->cs->height;
+    float cross_w = row ? 0 : column_cross_width(e, b, c, cw);
+    float content = -1;
+    if (basis.unit == STYLE_UNIT_PX)
+      base = row ? to_border_w(c, basis.value) : to_border_h(c, basis.value);
+    else if (basis.unit == STYLE_UNIT_PERCENT && main_def)
+      base = row ? to_border_w(c, basis.value * main / 100)
+                 : to_border_h(c, basis.value * main / 100);
+    else if (basis.unit != STYLE_UNIT_CONTENT &&
+             spec(main_prop, main_def ? main : -1, &v))
+      base = row ? to_border_w(c, v) : to_border_h(c, v);
+    else {
+      float mn, mx;
+      if (row) {
+        intrinsic(e, c, &mn, &mx);
+        content = mx;
+      } else {
+        content = measure_height(e, c, cw, cross_w);
+      }
+      base = content;
+    }
+    /* min/max main */
+    style_length minp = row ? c->cs->min_width : c->cs->min_height;
+    style_length maxp = row ? c->cs->max_width : c->cs->max_height;
+    float mn_main = row ? pb_h(c) : pb_v(c), mx_main = INF;
+    if (spec(minp, main_def ? main : -1, &v))
+      mn_main = maxf(mn_main, row ? to_border_w(c, v) : to_border_h(c, v));
+    else if (minp.unit == STYLE_UNIT_AUTO &&
+             c->cs->overflow_x == STYLE_OVERFLOW_VISIBLE &&
+             c->cs->overflow_y == STYLE_OVERFLOW_VISIBLE) {
+      /* automatic minimum: the content size, capped by a specified size */
+      float cm;
+      if (row) {
+        float mn, mx;
+        intrinsic_impl(e, c, 0, &mn, &mx);
+        cm = mn;
+      } else {
+        e->ignore_height = c;
+        cm = measure_height(e, c, cw, cross_w);
+        e->ignore_height = NULL;
+      }
+      if (spec(main_prop, main_def ? main : -1, &v))
+        cm = minf(cm, row ? to_border_w(c, v) : to_border_h(c, v));
+      mn_main = maxf(mn_main, cm);
+    }
+    if (spec(maxp, main_def ? main : -1, &v))
+      mx_main = row ? to_border_w(c, v) : to_border_h(c, v);
+    c->f_min = mn_main;
+    c->f_max = maxf(mx_main, mn_main);
+    c->f_base = base;
+    c->f_hypo = minf(maxf(base, c->f_min), c->f_max);
+    c->f_cross = cross_w;
+  }
+
+  /* 2. lines */
+  size_t nl = 0;
+  {
+    size_t begin = 0;
+    float used = 0;
+    for (k = 0; k < n; ++k) {
+      float outer = items[k]->f_hypo + m_main(items[k], row);
+      if (wrap && main_def && k > begin &&
+          used + gap_main + outer > main + EPS) {
+        lines[nl].begin = begin;
+        lines[nl].end = k;
+        ++nl;
+        begin = k;
+        used = 0;
+      }
+      used += (k > begin ? gap_main : 0) + outer;
+    }
+    lines[nl].begin = begin;
+    lines[nl].end = n;
+    ++nl;
+  }
+
+  /* 3. flexible lengths per line */
+  float used_max = 0;
+  for (size_t l = 0; l < nl; ++l) {
+    fline *ln = &lines[l];
+    size_t cnt = ln->end - ln->begin;
+    box **it = items + ln->begin;
+    float gaps = gap_main * (float)(cnt - 1);
+    float hypo_outer = gaps;
+    for (k = 0; k < cnt; ++k)
+      hypo_outer += it[k]->f_hypo + m_main(it[k], row);
+    float avail = main_def ? main : hypo_outer;
+    int growing = hypo_outer < avail;
+    for (k = 0; k < cnt; ++k) {
+      box *c = it[k];
+      float factor = growing ? c->cs->flex_grow : c->cs->flex_shrink;
+      c->f_target = c->f_hypo;
+      c->f_frozen = factor == 0 || (growing && c->f_base > c->f_hypo) ||
+                    (!growing && c->f_base < c->f_hypo) || !main_def;
+    }
+    float initial_free = avail - gaps;
+    for (k = 0; k < cnt; ++k)
+      initial_free -= (it[k]->f_frozen ? it[k]->f_target : it[k]->f_base) +
+                      m_main(it[k], row);
+    for (size_t iter = 0; iter <= cnt; ++iter) {
+      float free_space = avail - gaps, sum_f = 0, sum_scaled = 0;
+      int open = 0;
+      for (k = 0; k < cnt; ++k) {
+        box *c = it[k];
+        free_space -= (c->f_frozen ? c->f_target : c->f_base) + m_main(c, row);
+        if (!c->f_frozen) {
+          ++open;
+          sum_f += growing ? c->cs->flex_grow : c->cs->flex_shrink;
+          sum_scaled += c->cs->flex_shrink * c->f_base;
+        }
+      }
+      if (open == 0)
+        break;
+      if (sum_f < 1) {
+        float lim = initial_free * sum_f;
+        if (fabsf(lim) < fabsf(free_space))
+          free_space = lim;
+      }
+      float total_viol = 0;
+      for (k = 0; k < cnt; ++k) {
+        box *c = it[k];
+        if (c->f_frozen)
+          continue;
+        float t = c->f_base;
+        if (growing && sum_f > 0)
+          t += free_space * c->cs->flex_grow / sum_f;
+        else if (!growing && sum_scaled > 0)
+          t += free_space * (c->cs->flex_shrink * c->f_base) / sum_scaled;
+        float cl = minf(maxf(t, c->f_min), c->f_max);
+        c->f_viol = cl - t;
+        c->f_target = cl;
+        total_viol += c->f_viol;
+      }
+      for (k = 0; k < cnt; ++k) {
+        box *c = it[k];
+        if (c->f_frozen)
+          continue;
+        if (fabsf(total_viol) < 1e-4f || (total_viol > 0 && c->f_viol > 0) ||
+            (total_viol < 0 && c->f_viol < 0))
+          c->f_frozen = 1;
+      }
+    }
+    float u = gaps;
+    for (k = 0; k < cnt; ++k)
+      u += it[k]->f_target + m_main(it[k], row);
+    used_max = maxf(used_max, u);
+  }
+
+  /* 4. hypothetical cross sizes, line cross sizes */
+  for (size_t l = 0; l < nl; ++l) {
+    fline *ln = &lines[l];
+    ln->cross = 0;
+    for (k = ln->begin; k < ln->end; ++k) {
+      box *c = items[k];
+      float v = 0;
+      if (row) {
+        float fh = -1;
+        if (spec(c->cs->height, cross, &v))
+          fh = clamp_h(c, to_border_h(c, v), cross);
+        lay_box(e, c, cw, cross, c->f_target, fh);
+        ln->cross = maxf(ln->cross, c->h + m_cross(c, row));
+      } else {
+        lay_box(e, c, cw, main_def ? main : -1, c->f_cross, c->f_target);
+        ln->cross = maxf(ln->cross, c->w + m_cross(c, row));
+      }
+    }
+  }
+  float cross_total = gap_cross * (float)(nl - 1);
+  for (size_t l = 0; l < nl; ++l)
+    cross_total += lines[l].cross;
+  if (nl == 1 && cross >= 0)
+    lines[0].cross = cross;
+
+  /* align-content (multi-line, definite cross size) */
+  float line_off = 0, line_between = 0;
+  if (nl > 1 && cross >= 0) {
+    float extra = cross - cross_total;
+    uint8_t ac = b->cs->align_content;
+    if ((ac == STYLE_ALIGN_NORMAL || ac == STYLE_ALIGN_STRETCH) && extra > 0)
+      for (size_t l = 0; l < nl; ++l)
+        lines[l].cross += extra / (float)nl;
+    else if (ac == STYLE_ALIGN_END)
+      line_off = extra;
+    else if (ac == STYLE_ALIGN_CENTER)
+      line_off = extra / 2;
+    else if (ac == STYLE_ALIGN_SPACE_BETWEEN && extra > 0)
+      line_between = extra / (float)(nl - 1);
+    else if (ac == STYLE_ALIGN_SPACE_AROUND && extra > 0) {
+      line_between = extra / (float)nl;
+      line_off = line_between / 2;
+    } else if (ac == STYLE_ALIGN_SPACE_EVENLY && extra > 0) {
+      line_between = extra / (float)(nl + 1);
+      line_off = line_between;
+    }
+  }
+  {
+    float p = line_off;
+    for (size_t l = 0; l < nl; ++l) {
+      size_t li = b->cs->flex_wrap == STYLE_FLEX_WRAP_REVERSE ? nl - 1 - l : l;
+      lines[li].pos = p;
+      p += lines[li].cross + gap_cross + line_between;
+    }
+  }
+
+  /* 5. stretch, then place */
+  float main_size = main_def ? main : used_max;
+  for (size_t l = 0; l < nl; ++l) {
+    fline *ln = &lines[l];
+    size_t cnt = ln->end - ln->begin;
+    box **it = items + ln->begin;
+    for (k = 0; k < cnt; ++k) {
+      box *c = it[k];
+      if (row && self_align(b, c) == STYLE_ALIGN_STRETCH &&
+          c->cs->height.unit == STYLE_UNIT_AUTO && !cross_auto_margin(c, 1)) {
+        float h = clamp_h(c, ln->cross - m_cross(c, 1), cross);
+        lay_box(e, c, cw, cross, c->f_target, h);
+      }
+    }
+    float used = gap_main * (float)(cnt - 1);
+    int autos = 0;
+    for (k = 0; k < cnt; ++k) {
+      box *c = it[k];
+      used += c->f_target + m_main(c, row);
+      autos += c->mauto[row ? L : T] + c->mauto[row ? R : B];
+    }
+    float free_space = main_size - used;
+    float start = 0, between = 0, auto_each = 0;
+    if (autos > 0 && free_space > 0) {
+      auto_each = free_space / (float)autos;
+    } else {
+      uint8_t jc = b->cs->justify_content;
+      switch (jc) {
+      case STYLE_ALIGN_END:
+        start = free_space;
+        break;
+      case STYLE_ALIGN_CENTER:
+        start = free_space / 2;
+        break;
+      case STYLE_ALIGN_SPACE_BETWEEN:
+        if (cnt > 1 && free_space > 0)
+          between = free_space / (float)(cnt - 1);
+        break;
+      case STYLE_ALIGN_SPACE_AROUND:
+        if (free_space > 0) {
+          between = free_space / (float)cnt;
+          start = between / 2;
+        } else {
+          start = free_space / 2;
+        }
+        break;
+      case STYLE_ALIGN_SPACE_EVENLY:
+        if (free_space > 0) {
+          between = free_space / (float)(cnt + 1);
+          start = between;
+        } else {
+          start = free_space / 2;
+        }
+        break;
+      default:
+        break;
+      }
+    }
+    float pos = start;
+    for (k = 0; k < cnt; ++k) {
+      box *c = it[k];
+      float size_main = row ? c->w : c->h;
+      float size_cross = row ? c->h : c->w;
+      if (c->mauto[row ? L : T])
+        pos += auto_each;
+      pos += m_start(c, row);
+      float mpos = reverse ? main_size - pos - size_main : pos;
+      pos += size_main + m_end(c, row);
+      if (c->mauto[row ? R : B])
+        pos += auto_each;
+      pos += gap_main + between;
+
+      /* cross */
+      float ms = row ? c->m[T] : c->m[L];
+      float me = row ? c->m[B] : c->m[R];
+      int as = row ? c->mauto[T] : c->mauto[L];
+      int ae = row ? c->mauto[B] : c->mauto[R];
+      float cfree = ln->cross - size_cross - ms - me;
+      float coff = 0;
+      if (as || ae) {
+        if (as && ae)
+          coff = cfree / 2;
+        else if (as)
+          coff = cfree;
+      } else {
+        switch (self_align(b, c)) {
+        case STYLE_ALIGN_END:
+          coff = cfree;
+          break;
+        case STYLE_ALIGN_CENTER:
+          coff = cfree / 2;
+          break;
+        default:
+          break;
+        }
+      }
+      float cpos = ln->pos + coff + ms;
+      if (row) {
+        c->x = cx + mpos;
+        c->y = cy + cpos;
+      } else {
+        c->x = cx + cpos;
+        c->y = cy + mpos;
+      }
+      if (!b->has_fb && c->has_fb) {
+        b->fb = c->y + c->fb;
+        b->has_fb = 1;
+        b->lb = b->fb;
+        b->has_lb = 1;
+      }
+    }
+  }
+  if (row)
+    return ch >= 0 ? ch : cross_total;
+  return main_def ? main : used_max;
+}
+
+/* --- the box algorithm -------------------------------------------------- */
+
+static void lay_box(layout_engine *e, box *b, float cbw, float cbh,
+                       float fw, float fh) {
+  if (e->nomem)
+    return;
+  resolve_edges(b, cbw);
+  b->has_fb = b->has_lb = 0;
+  b->through = 0;
+  float v = 0;
+
+  /* width */
+  if (fw >= 0) {
+    b->w = fw;
+  } else {
+    float w;
+    if (spec(b->cs->width, cbw, &v))
+      w = to_border_w(b, v);
+    else
+      w = cbw - b->m[L] - b->m[R];
+    w = clamp_w(b, w, cbw);
+    float free_space = cbw - w - b->m[L] - b->m[R];
+    if (b->mauto[L] && b->mauto[R]) {
+      b->m[L] = b->m[R] = maxf(0, free_space / 2);
+    } else if (b->mauto[L]) {
+      b->m[L] = maxf(0, free_space);
+    } else if (b->mauto[R]) {
+      b->m[R] = maxf(0, free_space);
+    }
+    b->w = w;
+  }
+  float cw = maxf(0, b->w - pb_h(b));
+
+  /* height, if known up front */
+  float ch = -1;
+  int fixed_h = 0;
+  if (fh >= 0) {
+    b->h = fh;
+    fixed_h = 1;
+  } else if (b != e->ignore_height && spec(b->cs->height, cbh, &v)) {
+    b->h = clamp_h(b, to_border_h(b, v), cbh);
+    fixed_h = 1;
+  }
+  if (fixed_h)
+    ch = maxf(0, b->h - pb_v(b));
+
+  float content;
+  if (b->kind == K_FLEX) {
+    content = flex_layout(e, b, cw, ch);
+    b->mt = mc_of(b->m[T]);
+    b->mb = mc_of(b->m[B]);
+  } else if (b->inline_kids) {
+    content = ifc_layout(e, b, cw);
+    b->mt = mc_of(b->m[T]);
+    b->mb = mc_of(b->m[B]);
+    int collapsible = !bfc_root(e, b) && pb_v(b) == 0 && !fixed_h &&
+                      b->cs->min_height.unit != STYLE_UNIT_PX;
+    if (content == 0 && collapsible && !b->has_fb) {
+      mc all = b->mt;
+      mc_merge(&all, b->mb);
+      b->mt = b->mb = all;
+      b->through = 1;
+    }
+  } else {
+    content = flow_layout(e, b, cw, ch, !fixed_h);
+  }
+  if (!fixed_h)
+    b->h = clamp_h(b, content + pb_v(b), cbh);
+  if (b->h > 0 && b->through)
+    b->through = 0;
+
+  /* abspos boxes for which this is the containing block */
+  if (positioned(b))
+    for (box *a = b->abs_list; a; a = a->abs_next)
+      layout_abs(e, a);
+}
+
+static void layout_abs(layout_engine *e, box *a) {
+  box *cb = a->cb;
+  float cbw = cb ? cb->w - cb->bd[L] - cb->bd[R] : e->vw;
+  float cbh = cb ? cb->h - cb->bd[T] - cb->bd[B] : e->vh;
+  a->cbw = cbw;
+  a->cbh = cbh;
+  resolve_edges(a, cbw);
+  for (int i = 0; i < 4; ++i)
+    a->ins_def[i] =
+        (uint8_t)spec(a->cs->inset[i], (i == T || i == B) ? cbh : cbw,
+                      &a->ins[i]);
+  float v = 0, fw, fh = -1;
+  if (spec(a->cs->width, cbw, &v))
+    fw = clamp_w(a, to_border_w(a, v), cbw);
+  else if (a->ins_def[L] && a->ins_def[R])
+    fw = clamp_w(a, cbw - a->ins[L] - a->ins[R] - a->m[L] - a->m[R], cbw);
+  else
+    fw = fit_width(e, a, cbw,
+                   cbw - (a->ins_def[L] ? a->ins[L] : 0) -
+                       (a->ins_def[R] ? a->ins[R] : 0) - a->m[L] - a->m[R]);
+  if (!spec(a->cs->height, cbh, &v) && a->ins_def[T] && a->ins_def[B])
+    fh = clamp_h(a, cbh - a->ins[T] - a->ins[B] - a->m[T] - a->m[B], cbh);
+  lay_box(e, a, cbw, cbh, fw, fh);
+}
+
+/* --- final positions, clips ---------------------------------------------- */
+
+static int intersect(layout_rect *a, layout_rect b) {
+  float x0 = maxf(a->x, b.x), y0 = maxf(a->y, b.y);
+  float x1 = minf(a->x + a->w, b.x + b.w), y1 = minf(a->y + a->h, b.y + b.h);
+  a->x = x0;
+  a->y = y0;
+  a->w = maxf(0, x1 - x0);
+  a->h = maxf(0, y1 - y0);
+  return a->w > 0 && a->h > 0;
+}
+
+static layout_rect padding_rect(const box *b) {
+  layout_rect r = {b->ax + b->bd[L], b->ay + b->bd[T],
+                   maxf(0, b->w - b->bd[L] - b->bd[R]),
+                   maxf(0, b->h - b->bd[T] - b->bd[B])};
+  return r;
+}
+
+static void finalize(layout_engine *e, box *b, box *parent) {
+  if (b->is_abs) {
+    box *cb = b->cb;
+    float ox = cb ? cb->ax + cb->bd[L] : 0, oy = cb ? cb->ay + cb->bd[T] : 0;
+    if (b->ins_def[L])
+      b->ax = ox + b->ins[L] + b->m[L];
+    else if (b->ins_def[R])
+      b->ax = ox + b->cbw - b->ins[R] - b->m[R] - b->w;
+    else
+      b->ax = (b->sref ? b->sref->ax : 0) + b->sx + b->m[L];
+    if (b->ins_def[T])
+      b->ay = oy + b->ins[T] + b->m[T];
+    else if (b->ins_def[B])
+      b->ay = oy + b->cbh - b->ins[B] - b->m[B] - b->h;
+    else
+      b->ay = (b->sref ? b->sref->ay : 0) + b->sy + b->m[T];
+  } else if (b->kind != K_TEXT) {
+    b->ax = (b->posref ? b->posref->ax : 0) + b->x;
+    b->ay = (b->posref ? b->posref->ay : 0) + b->y;
+  }
+  if (b->cs->position == STYLE_POSITION_RELATIVE ||
+      b->cs->position == STYLE_POSITION_STICKY) {
+    float pw = parent ? parent->w : e->vw;
+    float v = 0;
+    if (spec(b->cs->inset[L], pw, &v))
+      b->ax += v;
+    else if (spec(b->cs->inset[R], pw, &v))
+      b->ax -= v;
+    if (spec(b->cs->inset[T], -1, &v))
+      b->ay += v;
+    else if (spec(b->cs->inset[B], -1, &v))
+      b->ay -= v;
+  }
+  b->opacity = (parent ? parent->opacity : 1) * b->cs->opacity;
+  b->in_fixed = (uint8_t)((parent && parent->in_fixed) ||
+                          b->cs->position == STYLE_POSITION_FIXED);
+  b->has_clip = parent ? parent->has_cclip : 0;
+  if (b->has_clip)
+    b->clip = parent->cclip;
+  b->clips = b->kind != K_TEXT && b->kind != K_INLINE &&
+             (b->cs->overflow_x != STYLE_OVERFLOW_VISIBLE ||
+              b->cs->overflow_y != STYLE_OVERFLOW_VISIBLE);
+  b->has_cclip = b->has_clip;
+  b->cclip = b->clip;
+  if (b->clips) {
+    layout_rect pr = padding_rect(b);
+    if (b->has_cclip)
+      intersect(&b->cclip, pr);
+    else
+      b->cclip = pr;
+    b->has_cclip = 1;
+  }
+  if (!b->has_clip && b->kind != K_TEXT) {
+    e->doc_w = maxf(e->doc_w, b->ax + b->w);
+    e->doc_h = maxf(e->doc_h, b->ay + b->h);
+  }
+  for (box *c = b->first; c; c = c->next)
+    finalize(e, c, b);
+}
+
+/* --- paint list ---------------------------------------------------------- */
+
+static pitem *pi_push(layout_engine *e, int type, const box *b) {
+  if (!grow((void **)&e->items, &e->cap_items, e->nitems + 1,
+            sizeof *e->items)) {
+    e->nomem = 1;
+    return NULL;
+  }
+  pitem *p = &e->items[e->nitems++];
+  memset(p, 0, sizeof *p);
+  p->type = (uint8_t)type;
+  p->b = b;
+  p->fixed = b ? b->in_fixed : 0;
+  return p;
+}
+
+static dl_radii box_radii(const box *b, float w, float h) {
+  float r[4];
+  float base = minf(w, h);
+  for (int i = 0; i < 4; ++i) {
+    style_length l = b->cs->border_radius[i];
+    r[i] = l.unit == STYLE_UNIT_PERCENT ? l.value * base / 100.0f
+                                        : maxf(0, l.value);
+  }
+  /* scale down so adjacent radii fit each side */
+  float f = 1;
+  float sides[4] = {r[0] + r[1], r[3] + r[2], r[0] + r[3], r[1] + r[2]};
+  float lens[4] = {w, w, h, h};
+  for (int i = 0; i < 4; ++i)
+    if (sides[i] > lens[i] && sides[i] > 0)
+      f = minf(f, lens[i] / sides[i]);
+  dl_radii d = {r[0] * f, r[1] * f, r[2] * f, r[3] * f};
+  return d;
+}
+
+static int visible(const box *b) {
+  return b->cs->visibility == STYLE_VISIBILITY_VISIBLE;
+}
+
+static void emit_box(layout_engine *e, const box *b) {
+  if (!visible(b))
+    return;
+  pitem *p = pi_push(e, P_BOX, b);
+  if (p == NULL)
+    return;
+  layout_rect r = {b->ax, b->ay, b->w, b->h};
+  p->r = r;
+  p->has_clip = b->has_clip;
+  p->clip = b->clip;
+}
+
+static void push_run(layout_engine *e, const box *owner, const box *tb,
+                     const char *text, size_t len, float x, float baseline,
+                     float w, float ascent, float descent) {
+  if (!grow((void **)&e->runs, &e->cap_runs, e->nruns + 1, sizeof *e->runs)) {
+    e->nomem = 1;
+    return;
+  }
+  layout_text_run *r = &e->runs[e->nruns];
+  r->node = tb->node;
+  r->style = tb->cs;
+  r->text = text;
+  r->len = len;
+  r->x = x;
+  r->baseline = baseline;
+  r->width = w;
+  r->ascent = ascent;
+  r->descent = descent;
+  r->opacity = tb->parent ? tb->parent->opacity : owner->opacity;
+  pitem *p = pi_push(e, P_TEXT, tb->parent ? tb->parent : owner);
+  if (p == NULL)
+    return;
+  layout_rect rr = {x, baseline - ascent, w, ascent + descent};
+  p->r = rr;
+  p->run = (uint32_t)e->nruns++;
+  p->fixed = owner->in_fixed;
+  p->has_clip = owner->has_cclip;
+  p->clip = owner->cclip;
+}
+
+static void emit_marker(layout_engine *e, const box *b) {
+  if (b->marker == NULL || !visible(b))
+    return;
+  size_t len = strlen(b->marker);
+  float w = advance(e, b->marker, len, b->cs);
+  float gap = advance(e, " ", 1, b->cs);
+  vmetrics v = line_metrics(e, b->cs);
+  float base = b->has_fb ? b->ay + b->fb
+                         : b->ay + b->bd[T] + b->pd[T] + v.above;
+  float x = b->ax + b->bd[L] + b->pd[L] - w - gap;
+  box tmp = *b;
+  tmp.node = NULL;
+  tmp.parent = (box *)b;
+  push_run(e, b, &tmp, b->marker, len, x, base, w, v.ascent, v.descent);
+}
+
+static void paint_context(layout_engine *e, box *b);
+
+static void paint_ifc(layout_engine *e, box *b) {
+  ifc *f = b->ifc;
+  if (f == NULL)
+    return;
+  for (size_t i = 0; i < f->nseq && !e->nomem; ++i) {
+    seq *s = &f->seq[i];
+    if (s->type == SEQ_FRAG) {
+      frag *fr = &f->frags[s->idx];
+      if (!visible(fr->b))
+        continue;
+      pitem *p = pi_push(e, P_FRAG, fr->b);
+      if (p == NULL)
+        return;
+      layout_rect r = {b->ax + fr->x, b->ay + fr->y, fr->w, fr->h};
+      p->r = r;
+      p->first = fr->first;
+      p->last = fr->last;
+      p->fixed = b->in_fixed;
+      p->has_clip = b->has_cclip;
+      p->clip = b->cclip;
+    } else if (s->type == SEQ_RUN) {
+      run_rec *r = &f->runs[s->idx];
+      if (!visible(r->b))
+        continue;
+      push_run(e, b, r->b, r->b->text + r->start, r->len, b->ax + r->x,
+               b->ay + r->baseline, r->w, r->ascent, r->descent);
+    } else if (!positioned(s->b)) {
+      paint_context(e, s->b);
+    }
+  }
+}
+
+static void paint_flow(layout_engine *e, box *b) {
+  if (b->inline_kids) {
+    paint_ifc(e, b);
+    return;
+  }
+  for (box *c = b->first; c && !e->nomem; c = c->next) {
+    if (c->is_abs || positioned(c) || c->kind == K_TEXT ||
+        c->kind == K_INLINE)
+      continue;
+    emit_box(e, c);
+    emit_marker(e, c);
+    if (c->clips) {
+      pitem *p = pi_push(e, P_PUSH, c);
+      if (p != NULL) {
+        p->r = padding_rect(c);
+        dl_radii o = box_radii(c, c->w, c->h);
+        p->radii.tl = maxf(0, o.tl - maxf(c->bd[T], c->bd[L]));
+        p->radii.tr = maxf(0, o.tr - maxf(c->bd[T], c->bd[R]));
+        p->radii.br = maxf(0, o.br - maxf(c->bd[B], c->bd[R]));
+        p->radii.bl = maxf(0, o.bl - maxf(c->bd[B], c->bd[L]));
+      }
+    }
+    paint_flow(e, c);
+    if (c->clips)
+      pi_push(e, P_POP, c);
+  }
+}
+
+/* Positioned descendants that belong to b's stacking context, in tree
+ * order. Atomic inlines collect their own. */
+static void collect_positioned(layout_engine *e, box *b, box ***out,
+                               size_t *n, size_t *cap) {
+  for (box *c = b->first; c && !e->nomem; c = c->next) {
+    if (c->kind == K_TEXT)
+      continue;
+    if (positioned(c)) {
+      if (!grow((void **)out, cap, *n + 1, sizeof **out)) {
+        e->nomem = 1;
+        return;
+      }
+      (*out)[(*n)++] = c;
+    } else if (!c->atomic) {
+      collect_positioned(e, c, out, n, cap);
+    }
+  }
+}
+
+static int zof(const box *b) { return b->cs->z_index_auto ? 0 : b->cs->z_index; }
+
+static void paint_context(layout_engine *e, box *b) {
+  int outer_clip = positioned(b) && b->has_clip;
+  if (outer_clip) {
+    pitem *p = pi_push(e, P_PUSH, b);
+    if (p != NULL)
+      p->r = b->clip;
+  }
+  emit_box(e, b);
+  emit_marker(e, b);
+  if (b->clips) {
+    pitem *p = pi_push(e, P_PUSH, b);
+    if (p != NULL)
+      p->r = padding_rect(b);
+  }
+  box **pos = NULL;
+  size_t np = 0, cap = 0;
+  collect_positioned(e, b, &pos, &np, &cap);
+  /* stable sort by z-index */
+  for (size_t i = 1; i < np; ++i) {
+    box *x = pos[i];
+    size_t j = i;
+    while (j > 0 && zof(pos[j - 1]) > zof(x)) {
+      pos[j] = pos[j - 1];
+      --j;
+    }
+    pos[j] = x;
+  }
+  size_t i = 0;
+  for (; i < np && zof(pos[i]) < 0; ++i)
+    paint_context(e, pos[i]);
+  paint_flow(e, b);
+  for (; i < np; ++i)
+    paint_context(e, pos[i]);
+  free(pos);
+  if (b->clips)
+    pi_push(e, P_POP, b);
+  if (outer_clip)
+    pi_push(e, P_POP, b);
+}
+
+/* --- public API --------------------------------------------------------- */
+
+layout_status layout_create(dom_document *doc, style_engine *styles,
+                            layout_engine **out) {
+  if (out == NULL)
+    return LAYOUT_ERR_INVALID_ARG;
+  *out = NULL;
+  if (doc == NULL || styles == NULL)
+    return LAYOUT_ERR_INVALID_ARG;
+  layout_engine *e = calloc(1, sizeof *e);
+  if (e == NULL)
+    return LAYOUT_ERR_NOMEM;
+  e->doc = doc;
+  e->styles = styles;
+  layout_set_measurer(e, NULL);
+  *out = e;
+  return LAYOUT_OK;
+}
+
+static void free_ifcs(layout_engine *e) {
+  for (size_t i = 0; i < e->nbox; ++i) {
+    ifc *f = e->index[i]->ifc;
+    if (f != NULL) {
+      free(f->runs);
+      free(f->frags);
+      free(f->seq);
+      e->index[i]->ifc = NULL;
+    }
+  }
+}
+
+void layout_destroy(layout_engine *e) {
+  if (e == NULL)
+    return;
+  free_ifcs(e);
+  while (e->arena != NULL) {
+    arena_block *n = e->arena->next;
+    free(e->arena);
+    e->arena = n;
+  }
+  free(e->index);
+  free(e->runs);
+  free(e->items);
+  free(e);
+}
+
+void layout_set_measurer(layout_engine *e, const layout_text_measurer *m) {
+  if (e == NULL)
+    return;
+  if (m != NULL && m->advance != NULL && m->metrics != NULL) {
+    e->meas = *m;
+  } else {
+    e->meas.advance = default_advance;
+    e->meas.metrics = default_metrics;
+    e->meas.userdata = NULL;
+  }
+}
+
+static void set_slots(layout_engine *e) {
+  for (size_t i = 0; i < e->nbox; ++i) {
+    box *b = e->index[i];
+    if (b->node == NULL || dom_type(b->node) != DOM_NODE_ELEMENT)
+      continue;
+    void **slot = style_layout_slot(e->styles, b->node);
+    if (slot != NULL)
+      *slot = (void *)(uintptr_t)(i + 1);
+  }
+}
+
+static const box *box_of(const layout_engine *e, const dom_node *el) {
+  if (e == NULL || el == NULL || !e->laid_out)
+    return NULL;
+  void **slot = style_layout_slot(e->styles, el);
+  if (slot == NULL || *slot == NULL)
+    return NULL;
+  size_t i = (size_t)(uintptr_t)*slot - 1;
+  if (i >= e->nbox || e->index[i]->node != el)
+    return NULL;
+  return e->index[i];
+}
+
+layout_status layout_run(layout_engine *e, float vw, float vh, int force,
+                         int *changed) {
+  if (changed != NULL)
+    *changed = 0;
+  if (e == NULL || !(vw >= 0) || !(vh >= 0))
+    return LAYOUT_ERR_INVALID_ARG;
+  uint32_t gen = style_generation(e->styles);
+  if (e->laid_out && !force && vw == e->vw && vh == e->vh &&
+      gen == e->style_gen && dom_dirty(dom_root(e->doc)) == 0)
+    return LAYOUT_OK;
+
+  free_ifcs(e);
+  arena_reset(e);
+  e->nbox = 0;
+  e->nomem = 0;
+  e->root = NULL;
+  e->icb_abs = NULL;
+  e->nruns = e->nitems = 0;
+  e->vw = vw;
+  e->vh = vh;
+  e->style_gen = gen;
+  e->doc_w = vw;
+  e->doc_h = 0;
+  e->laid_out = 0;
+
+  dom_node *html = dom_html(e->doc);
+  if (html != NULL)
+    e->root = build_element(e, html, NULL);
+  if (e->root != NULL && !e->nomem) {
+    box *r = e->root;
+    lay_box(e, r, vw, vh, -1, -1);
+    r->x = r->m[L];
+    r->y = r->m[T];
+    for (box *a = e->icb_abs; a; a = a->abs_next)
+      layout_abs(e, a);
+    finalize(e, r, NULL);
+    e->doc_h = maxf(e->doc_h, r->ay + r->h + r->m[B]);
+    paint_context(e, r);
+  }
+  if (e->nomem) {
+    e->nruns = e->nitems = 0;
+    return LAYOUT_ERR_NOMEM;
+  }
+  set_slots(e);
+  e->laid_out = 1;
+  if (changed != NULL)
+    *changed = 1;
+  return LAYOUT_OK;
+}
+
+int layout_box(const layout_engine *e, const dom_node *el,
+               layout_box_info *out) {
+  const box *b = box_of(e, el);
+  if (b == NULL || out == NULL)
+    return 0;
+  if (b->kind == K_INLINE && !b->has_geom)
+    return 0;
+  memset(out, 0, sizeof *out);
+  layout_rect bb = {b->ax, b->ay, b->w, b->h};
+  out->border_box = bb;
+  out->padding_box = padding_rect(b);
+  layout_rect cb = {out->padding_box.x + b->pd[L], out->padding_box.y + b->pd[T],
+                    maxf(0, out->padding_box.w - b->pd[L] - b->pd[R]),
+                    maxf(0, out->padding_box.h - b->pd[T] - b->pd[B])};
+  out->content_box = cb;
+  for (int i = 0; i < 4; ++i) {
+    out->margin[i] = b->m[i];
+    out->border[i] = b->bd[i];
+    out->padding[i] = b->pd[i];
+  }
+  return 1;
+}
+
+float layout_document_width(const layout_engine *e) {
+  return e ? e->doc_w : 0;
+}
+
+float layout_document_height(const layout_engine *e) {
+  return e ? e->doc_h : 0;
+}
+
+static int contains(layout_rect r, float x, float y) {
+  return x >= r.x && y >= r.y && x < r.x + r.w && y < r.y + r.h;
+}
+
+dom_node *layout_hit_test(const layout_engine *e, float x, float y) {
+  if (e == NULL || !e->laid_out || e->root == NULL)
+    return NULL;
+  for (size_t i = e->nitems; i-- > 0;) {
+    const pitem *p = &e->items[i];
+    if (p->type == P_PUSH || p->type == P_POP)
+      continue;
+    if (!contains(p->r, x, y) || (p->has_clip && !contains(p->clip, x, y)))
+      continue;
+    for (const box *b = p->b; b; b = b->parent)
+      if (b->node != NULL && dom_type(b->node) == DOM_NODE_ELEMENT)
+        return b->node;
+  }
+  if (x >= 0 && y >= 0 && x < maxf(e->vw, e->doc_w) &&
+      y < maxf(e->vh, e->doc_h))
+    return e->root->node;
+  return NULL;
+}
+
+size_t layout_text_runs(const layout_engine *e, const layout_text_run **out) {
+  if (out != NULL)
+    *out = e ? e->runs : NULL;
+  return e ? e->nruns : 0;
+}
+
+static dl_color with_opacity(style_color c, float opacity) {
+  dl_color d = {c.r, c.g, c.b, (uint8_t)lroundf((float)c.a * opacity)};
+  return d;
+}
+
+layout_status layout_paint(const layout_engine *e, dl_list *list,
+                           float scroll_y, float scale,
+                           layout_text_paint_fn paint_text, void *ud) {
+  if (e == NULL || list == NULL || !(scale > 0))
+    return LAYOUT_ERR_INVALID_ARG;
+  for (size_t i = 0; i < e->nitems; ++i) {
+    const pitem *p = &e->items[i];
+    float sy = p->fixed ? 0 : scroll_y;
+    dl_rect r = {p->r.x * scale, (p->r.y - sy) * scale, p->r.w * scale,
+                 p->r.h * scale};
+    switch (p->type) {
+    case P_PUSH: {
+      dl_radii rr = {p->radii.tl * scale, p->radii.tr * scale,
+                     p->radii.br * scale, p->radii.bl * scale};
+      dl_push_clip(list, r, rr);
+      break;
+    }
+    case P_POP:
+      dl_pop_clip(list);
+      break;
+    case P_TEXT:
+      if (paint_text != NULL) {
+        layout_text_run run = e->runs[p->run];
+        run.x *= scale;
+        run.baseline = (run.baseline - sy) * scale;
+        run.width *= scale;
+        run.ascent *= scale;
+        run.descent *= scale;
+        dl_color c = with_opacity(run.style->color, run.opacity);
+        if (c.a > 0)
+          paint_text(list, &run, c, ud);
+      }
+      break;
+    case P_BOX:
+    case P_FRAG: {
+      const box *b = p->b;
+      const style_computed *cs = b->cs;
+      if (r.w <= 0 || r.h <= 0)
+        break;
+      dl_radii rad = {0, 0, 0, 0};
+      if (p->type == P_BOX) {
+        rad = box_radii(b, p->r.w, p->r.h);
+        rad.tl *= scale;
+        rad.tr *= scale;
+        rad.br *= scale;
+        rad.bl *= scale;
+      }
+      dl_color bg = with_opacity(cs->background_color, b->opacity);
+      if (bg.a > 0) {
+        if (rad.tl > 0 || rad.tr > 0 || rad.br > 0 || rad.bl > 0)
+          dl_fill_rounded_rect(list, r, rad, bg);
+        else
+          dl_fill_rect(list, r, bg);
+      }
+      float w[4];
+      for (int s = 0; s < 4; ++s)
+        w[s] = cs->border_style[s] == STYLE_BORDER_NONE ||
+                       cs->border_style[s] == STYLE_BORDER_HIDDEN
+                   ? 0
+                   : b->bd[s] * scale;
+      if (p->type == P_FRAG) {
+        if (!p->first)
+          w[L] = 0;
+        if (!p->last)
+          w[R] = 0;
+      }
+      int same = 1;
+      for (int s = 1; s < 4; ++s)
+        if (memcmp(&cs->border_color[s], &cs->border_color[0],
+                   sizeof cs->border_color[0]) != 0 &&
+            w[s] > 0)
+          same = 0;
+      if (same) {
+        int first = -1;
+        for (int s = 0; s < 4 && first < 0; ++s)
+          if (w[s] > 0)
+            first = s;
+        if (first >= 0) {
+          dl_color c = with_opacity(cs->border_color[first], b->opacity);
+          if (c.a > 0)
+            dl_border(list, r, dl_edges_init(w[T], w[R], w[B], w[L]), rad, c);
+        }
+      } else {
+        for (int s = 0; s < 4; ++s) {
+          if (w[s] <= 0)
+            continue;
+          float ws[4] = {0, 0, 0, 0};
+          ws[s] = w[s];
+          dl_color c = with_opacity(cs->border_color[s], b->opacity);
+          if (c.a > 0)
+            dl_border(list, r, dl_edges_init(ws[T], ws[R], ws[B], ws[L]), rad,
+                      c);
+        }
+      }
+      break;
+    }
+    default:
+      break;
+    }
+  }
+  return dl_error(list) == DL_OK ? LAYOUT_OK : LAYOUT_ERR_NOMEM;
+}
+
+const char *layout_status_str(layout_status status) {
+  switch (status) {
+  case LAYOUT_OK:
+    return "ok";
+  case LAYOUT_ERR_INVALID_ARG:
+    return "invalid argument";
+  case LAYOUT_ERR_NOMEM:
+    return "out of memory";
+  }
+  return "unknown error";
+}

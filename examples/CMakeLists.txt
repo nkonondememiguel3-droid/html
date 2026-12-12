@@ -17,7 +17,7 @@ foreach(name IN LISTS example_dirs)
     add_executable(${target} ${dir}/main.c)
     ui_target_defaults(${target})
     ui_executable_runtime(${target})
-    target_link_libraries(${target} PRIVATE ui_platform ui_render ui_dom ui_style)
+    target_link_libraries(${target} PRIVATE ui_platform ui_render ui_dom ui_style ui_layout)
     set_target_properties(${target} PROPERTIES
       OUTPUT_NAME ${name}
       VS_DEBUGGER_WORKING_DIRECTORY ${dir})

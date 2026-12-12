@@ -21,6 +21,9 @@ and a Vulkan 1.3 renderer draws it in a native window. Windows only for v1.
 ./scripts/run-example.ps1 dom_tree --bench 20000         # parse/lookup timing
 ./scripts/run-example.ps1 style_inspector                # cascade demo
 ./scripts/run-example.ps1 style_inspector --bench 5000   # restyle timing
+./scripts/run-example.ps1 layout_viewer                  # HTML/CSS drawn with Vulkan
+./scripts/run-example.ps1 layout_viewer --dump 800       # element boxes at 800px
+./scripts/run-example.ps1 layout_viewer --screenshot out.ppm 1100 720
 ```
 
 Or with CMake directly: `cmake --preset msvc`, `cmake --build --preset debug`,
@@ -32,6 +35,7 @@ Or with CMake directly: `cmake --preset msvc`, `cmake --build --preset debug`,
 | --- | --- |
 | `src/dom/` | document tree over lexbor (`dom.h`, no lexbor types exposed): parsing, navigation, attributes, classes, id/class lookup, edits, dirty flags |
 | `src/style/` | CSS tokenizer, properties and shorthands, selectors, stylesheet parser, and the cascade engine (`style.h`): computed styles with incremental restyling |
+| `src/layout/` | box tree, block flow with margin collapsing, line breaking, inline-block, flexbox, positioning, paint order, hit testing (`layout.h`) |
 | `src/platform/` | Win32 window, events, Vulkan surface hook (`plat.h`) |
 | `src/display_list/` | drawing commands (`display_list.h`) and their GPU encoding |
 | `src/render/` | Vulkan renderer (`render.h`, no Vulkan types exposed); headless mode for tests and screenshots |
@@ -99,3 +103,34 @@ user-agent, author and inline declarations, applies inheritance and the
 `inherit`/`initial`/`unset` keywords, and resolves `em rem vw vh vmin vmax`
 and `currentColor`. Not yet: `@media` and other at-rules, `var()`, `calc()`,
 pseudo-elements, CSS nesting. They are skipped and reported to the log.
+
+## Layout and painting
+
+```c
+layout_engine *layout = NULL;
+layout_create(doc, styles, &layout);
+
+/* every frame, or when something changed: */
+style_set_viewport(styles, w, h);
+style_compute(styles, NULL);
+layout_run(layout, w, h, 0, NULL);       /* no work if nothing changed */
+dom_clear_dirty_subtree(dom_root(doc));
+
+dl_reset(list);
+layout_paint(layout, list, scroll_y, dpi_scale, draw_text, NULL);
+render_submit(renderer, list);
+
+dom_node *under_mouse = layout_hit_test(layout, x, y + scroll_y);
+```
+
+Supported: block flow (auto margins, min/max sizes, box-sizing, margin
+collapsing), inline formatting (line breaking, `white-space`,
+`text-align`, `line-height`, inline boxes with padding and borders,
+inline-block), flexbox (direction, wrap, grow/shrink/basis with min/max
+clamping, content-based minimum sizes, `justify-content`, `align-*`,
+`gap`, `order`, auto margins), `position` relative/absolute/fixed, overflow
+clipping, `z-index`, opacity, list markers. Text is measured through a
+callback (`layout_set_measurer`); module 6 plugs in real fonts. Not yet:
+floats, tables, grid, baseline alignment in flex, `vertical-align`,
+scrolling containers, incremental relayout (each change relays out the
+whole page: 2000 cards take about 23 ms in Release).

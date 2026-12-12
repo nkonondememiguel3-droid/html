@@ -91,6 +91,7 @@ struct style_engine {
   float vw, vh;
   dom_node *focused;
   uint32_t pass;
+  uint32_t generation;
 
   node_block *blocks;
   style_node *free_nodes;
@@ -829,6 +830,10 @@ static void copy_prop(style_computed *to, const style_computed *from,
   case CSS_PROP_TEXT_DECORATION_LINE: to->text_decoration = from->text_decoration; break;
   case CSS_PROP_LINE_HEIGHT: to->line_height = from->line_height; break;
   case CSS_PROP_LETTER_SPACING: to->letter_spacing = from->letter_spacing; break;
+  case CSS_PROP_LIST_STYLE_TYPE: to->list_style_type = from->list_style_type; break;
+  case CSS_PROP_LIST_STYLE_POSITION:
+    to->list_style_position = from->list_style_position;
+    break;
   case CSS_PROP_COUNT: break;
   }
 }
@@ -846,17 +851,8 @@ static void apply_value(style_engine *e, style_computed *c,
   case CSS_PROP_OVERFLOW_Y: c->overflow_y = (uint8_t)v->ident; break;
   case CSS_PROP_WIDTH: c->width = length_of(v, u); break;
   case CSS_PROP_HEIGHT: c->height = length_of(v, u); break;
-  case CSS_PROP_MIN_WIDTH:
-  case CSS_PROP_MIN_HEIGHT: {
-    style_length l = length_of(v, u);
-    if (l.unit == STYLE_UNIT_AUTO) /* min-size: auto behaves as 0 here */
-      l.unit = STYLE_UNIT_PX, l.value = 0;
-    if (p == CSS_PROP_MIN_WIDTH)
-      c->min_width = l;
-    else
-      c->min_height = l;
-    break;
-  }
+  case CSS_PROP_MIN_WIDTH: c->min_width = length_of(v, u); break;
+  case CSS_PROP_MIN_HEIGHT: c->min_height = length_of(v, u); break;
   case CSS_PROP_MAX_WIDTH: c->max_width = length_of(v, u); break;
   case CSS_PROP_MAX_HEIGHT: c->max_height = length_of(v, u); break;
   case CSS_PROP_MARGIN_TOP:
@@ -979,6 +975,10 @@ static void apply_value(style_engine *e, style_computed *c,
     break;
   }
   case CSS_PROP_LETTER_SPACING: c->letter_spacing = to_px(v, u); break;
+  case CSS_PROP_LIST_STYLE_TYPE: c->list_style_type = (uint8_t)v->ident; break;
+  case CSS_PROP_LIST_STYLE_POSITION:
+    c->list_style_position = (uint8_t)v->ident;
+    break;
   case CSS_PROP_COUNT: break;
   }
 }
@@ -1170,6 +1170,8 @@ style_status style_compute(style_engine *e, size_t *restyled) {
     }
   }
   e->restyle_all = 0;
+  if (count > 0)
+    ++e->generation;
   if (restyled != NULL)
     *restyled = count;
   return STYLE_OK;
@@ -1189,6 +1191,10 @@ void **style_layout_slot(const style_engine *e, const dom_node *el) {
     return NULL;
   style_node *s = rec(el);
   return s != NULL && s->pass != 0 ? &s->layout : NULL;
+}
+
+uint32_t style_generation(const style_engine *e) {
+  return e != NULL ? e->generation : 0;
 }
 
 const char *style_status_str(style_status status) {

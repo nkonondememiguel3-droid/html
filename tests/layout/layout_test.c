@@ -1,0 +1,735 @@
+/*
+ * layout_test.c - geometry tests. With the built-in measurer and a 10px
+ * font every character is 5px wide and a line is 12px tall (ascent 8,
+ * descent 2, gap 2), with the baseline 9px below the line top.
+ */
+#include "layout.h"
+#include "ut.h"
+
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static dom_document *doc;
+static style_engine *styles;
+static layout_engine *lay;
+
+static const char k_base[] = "html, body { margin: 0 } html { font-size: 10px }";
+
+static void teardown(void) {
+  layout_destroy(lay);
+  style_engine_destroy(styles);
+  dom_destroy(doc);
+  lay = NULL;
+  styles = NULL;
+  doc = NULL;
+}
+
+static void relayout(void) {
+  UT_ASSERT_EQ_INT(STYLE_OK, style_compute(styles, NULL));
+  UT_ASSERT_EQ_INT(LAYOUT_OK, layout_run(lay, 800, 600, 0, NULL));
+  dom_clear_dirty_subtree(dom_root(doc));
+}
+
+static void setup(const char *html, const char *css) {
+  teardown();
+  UT_ASSERT_EQ_INT(DOM_OK, dom_parse(html, strlen(html), &doc));
+  UT_ASSERT_EQ_INT(STYLE_OK, style_engine_create(doc, &styles));
+  UT_ASSERT_EQ_INT(STYLE_OK, style_add_sheet(styles, "base", k_base,
+                                             strlen(k_base), NULL));
+  if (css != NULL)
+    UT_ASSERT_EQ_INT(STYLE_OK,
+                     style_add_sheet(styles, "test", css, strlen(css), NULL));
+  style_set_viewport(styles, 800, 600);
+  UT_ASSERT_EQ_INT(LAYOUT_OK, layout_create(doc, styles, &lay));
+  relayout();
+}
+
+static layout_box_info box(const char *id) {
+  layout_box_info b;
+  memset(&b, 0, sizeof b);
+  dom_node *n = dom_get_by_id(doc, id);
+  UT_ASSERT_NOT_NULL(n);
+  if (!layout_box(lay, n, &b)) {
+    fprintf(stderr, "    no box for #%s\n", id);
+    UT_ASSERT_MSG(0, "%s", "element has no box");
+  }
+  return b;
+}
+
+static int near(float a, float b) { return fabsf(a - b) < 0.01f; }
+
+#define ASSERT_NEAR(expected, actual)                                          \
+  do {                                                                         \
+    float e_ = (float)(expected), a_ = (float)(actual);                        \
+    if (!near(e_, a_)) {                                                       \
+      fprintf(stderr, "    %s: expected %g, got %g\n", #actual, e_, a_);       \
+      UT_ASSERT_MSG(0, "%s", "value differs");                                                \
+    }                                                                          \
+  } while (0)
+
+#define ASSERT_RECT(r, X, Y, W, H)                                             \
+  do {                                                                         \
+    ASSERT_NEAR(X, (r).x);                                                     \
+    ASSERT_NEAR(Y, (r).y);                                                     \
+    ASSERT_NEAR(W, (r).w);                                                     \
+    ASSERT_NEAR(H, (r).h);                                                     \
+  } while (0)
+
+static size_t runs(const layout_text_run **out) {
+  return layout_text_runs(lay, out);
+}
+
+static int run_is(const layout_text_run *r, const char *text) {
+  return r->len == strlen(text) && memcmp(r->text, text, r->len) == 0;
+}
+
+#define ASSERT_RUN(r, TEXT, X, BASELINE, W)                                    \
+  do {                                                                         \
+    if (!run_is(&(r), TEXT)) {                                                 \
+      fprintf(stderr, "    run text: expected '%s', got '%.*s'\n", TEXT,       \
+              (int)(r).len, (r).text);                                         \
+      UT_ASSERT_MSG(0, "%s", "run text differs");                                             \
+    }                                                                          \
+    ASSERT_NEAR(X, (r).x);                                                     \
+    ASSERT_NEAR(BASELINE, (r).baseline);                                       \
+    ASSERT_NEAR(W, (r).width);                                                 \
+  } while (0)
+
+/* --- API ---------------------------------------------------------------- */
+
+UT_TEST(rejects_bad_arguments) {
+  layout_engine *e = (layout_engine *)1;
+  UT_ASSERT_EQ_INT(LAYOUT_ERR_INVALID_ARG, layout_create(NULL, NULL, &e));
+  UT_ASSERT_NULL(e);
+  layout_destroy(NULL);
+  UT_ASSERT_EQ_INT(LAYOUT_ERR_INVALID_ARG, layout_run(NULL, 1, 1, 0, NULL));
+  UT_ASSERT_NULL(layout_hit_test(NULL, 0, 0));
+  UT_ASSERT_EQ_INT(0, layout_box(NULL, NULL, NULL));
+  UT_ASSERT_EQ_STR("out of memory", layout_status_str(LAYOUT_ERR_NOMEM));
+}
+
+/* --- block flow --------------------------------------------------------- */
+
+UT_TEST(block_fills_its_container) {
+  setup("<div id=d></div>",
+        "#d { margin: 10px; padding: 5px; border: 1px solid }");
+  layout_box_info b = box("d");
+  ASSERT_RECT(b.border_box, 10, 10, 780, 12);
+  ASSERT_RECT(b.padding_box, 11, 11, 778, 10);
+  ASSERT_RECT(b.content_box, 16, 16, 768, 0);
+  ASSERT_NEAR(10, b.margin[STYLE_LEFT]);
+  ASSERT_NEAR(1, b.border[STYLE_TOP]);
+  ASSERT_NEAR(5, b.padding[STYLE_RIGHT]);
+  teardown();
+}
+
+UT_TEST(auto_margins_and_box_sizing) {
+  setup("<div id=a></div><div id=b></div><div id=c></div>",
+        "div { height: 10px }"
+        "#a { width: 200px; margin: 0 auto }"
+        "#b { width: 200px; padding: 10px; border: 5px solid;"
+        "     box-sizing: border-box; margin-left: auto }"
+        "#c { width: 200px; padding: 10px }");
+  ASSERT_NEAR(300, box("a").border_box.x);
+  ASSERT_NEAR(200, box("a").border_box.w);
+  ASSERT_NEAR(600, box("b").border_box.x);
+  ASSERT_NEAR(200, box("b").border_box.w);
+  ASSERT_NEAR(170, box("b").content_box.w);
+  ASSERT_NEAR(220, box("c").border_box.w);
+  teardown();
+}
+
+UT_TEST(percentages_and_min_max_widths) {
+  setup("<div id=p></div><div id=q></div><div id=r></div><div id=s></div>",
+        "#p { width: 50% } #q { width: 10%; min-width: 100px }"
+        "#r { width: 90%; max-width: 500px }"
+        "#s { width: 50%; max-width: 100px; min-width: 200px }");
+  ASSERT_NEAR(400, box("p").border_box.w);
+  ASSERT_NEAR(100, box("q").border_box.w);
+  ASSERT_NEAR(500, box("r").border_box.w);
+  ASSERT_NEAR(200, box("s").border_box.w); /* min wins over max */
+  teardown();
+}
+
+UT_TEST(blocks_stack_and_parents_grow) {
+  setup("<div id=o><div id=a></div><div id=b></div></div><div id=m></div>",
+        "#a { height: 50px } #b { height: 30px }"
+        "#m { height: 5px; min-height: 20px; max-height: 10px }");
+  ASSERT_NEAR(0, box("a").border_box.y);
+  ASSERT_NEAR(50, box("b").border_box.y);
+  ASSERT_NEAR(80, box("o").border_box.h);
+  ASSERT_NEAR(80, box("m").border_box.y);
+  ASSERT_NEAR(20, box("m").border_box.h); /* min wins over max */
+  ASSERT_NEAR(100, layout_document_height(lay));
+  ASSERT_NEAR(800, layout_document_width(lay));
+  teardown();
+}
+
+UT_TEST(sibling_margins_collapse) {
+  setup("<div id=a></div><div id=b></div><div id=c></div><div id=d></div>",
+        "div { height: 10px }"
+        "#a { margin-bottom: 20px } #b { margin-top: 30px }"
+        "#c { margin-top: -10px }"
+        "#d { margin-top: -5px } #c { margin-bottom: 15px }");
+  ASSERT_NEAR(40, box("b").border_box.y);  /* max(20, 30) */
+  ASSERT_NEAR(40, box("c").border_box.y);  /* 50 - 10 */
+  ASSERT_NEAR(60, box("d").border_box.y);  /* 50 + 15 - 5 */
+  teardown();
+}
+
+UT_TEST(parent_and_child_margins_collapse) {
+  setup("<div id=o><div id=i></div></div><div id=n></div>"
+        "<div id=o2><div id=i2></div></div>",
+        "#o { margin-top: 5px; margin-bottom: 4px }"
+        "#i { margin: 20px 0 15px; height: 10px }"
+        "#n { height: 10px }"
+        "#o2 { margin-top: 5px; border-top: 1px solid }"
+        "#i2 { margin-top: 20px; height: 10px }");
+  ASSERT_NEAR(20, box("o").border_box.y); /* max(5, 20) through the top */
+  ASSERT_NEAR(20, box("i").border_box.y);
+  ASSERT_NEAR(10, box("o").border_box.h); /* child's margins stick out */
+  ASSERT_NEAR(45, box("n").border_box.y); /* 30 + max(15, 4) */
+  /* A border stops collapsing. */
+  ASSERT_NEAR(60, box("o2").border_box.y);
+  ASSERT_NEAR(81, box("i2").border_box.y);
+  ASSERT_NEAR(31, box("o2").border_box.h);
+  teardown();
+}
+
+UT_TEST(empty_blocks_collapse_through) {
+  setup("<div id=a></div><div id=e></div><div id=b></div>",
+        "#a { height: 10px; margin-bottom: 10px } #e { margin: 20px 0 }"
+        "#b { height: 10px; margin-top: 5px }");
+  ASSERT_NEAR(30, box("b").border_box.y);
+  teardown();
+}
+
+/* --- inline formatting -------------------------------------------------- */
+
+UT_TEST(text_wraps_into_lines) {
+  setup("<div id=t>aaaa bbbb cccc</div>", "#t { width: 50px }");
+  ASSERT_NEAR(24, box("t").border_box.h);
+  const layout_text_run *r;
+  UT_ASSERT_EQ_UINT(2, runs(&r));
+  ASSERT_RUN(r[0], "aaaa bbbb", 0, 9, 45);
+  ASSERT_RUN(r[1], "cccc", 0, 21, 20);
+  ASSERT_NEAR(8, r[0].ascent);
+  ASSERT_NEAR(2, r[0].descent);
+  UT_ASSERT(r[0].node != NULL && dom_type(r[0].node) == DOM_NODE_TEXT);
+  teardown();
+}
+
+UT_TEST(text_align) {
+  setup("<div id=c>aaaa bbbb cccc</div><div id=r>aaaa bbbb cccc</div>",
+        "div { width: 50px } #c { text-align: center }"
+        "#r { text-align: right }");
+  const layout_text_run *r;
+  UT_ASSERT_EQ_UINT(4, runs(&r));
+  ASSERT_NEAR(2.5, r[0].x);
+  ASSERT_NEAR(15, r[1].x);
+  ASSERT_NEAR(5, r[2].x);
+  ASSERT_NEAR(30, r[3].x);
+  teardown();
+}
+
+UT_TEST(white_space_modes) {
+  setup("<div id=p>a  b\nc</div><div id=n>aaaa bbbb</div>"
+        "<div id=c>  a   \n  b  </div><div id=w>aa  bb</div>",
+        "#p { white-space: pre } #n { width: 20px; white-space: nowrap }"
+        "#w { width: 20px; white-space: pre-wrap }");
+  const layout_text_run *r;
+  size_t n = runs(&r);
+  UT_ASSERT_EQ_UINT(6, n);
+  ASSERT_RUN(r[0], "a  b", 0, 9, 20);
+  ASSERT_RUN(r[1], "c", 0, 21, 5);
+  ASSERT_NEAR(24, box("p").border_box.h);
+  ASSERT_RUN(r[2], "aaaa bbbb", 0, 24 + 9, 45); /* nowrap overflows */
+  ASSERT_NEAR(12, box("n").border_box.h);
+  ASSERT_RUN(r[3], "a b", 0, 36 + 9, 15); /* collapsed and trimmed */
+  ASSERT_RUN(r[4], "aa", 0, 48 + 9, 10);  /* pre-wrap breaks at spaces */
+  ASSERT_RUN(r[5], "bb", 0, 60 + 9, 10);
+  teardown();
+}
+
+UT_TEST(inline_elements_take_horizontal_space) {
+  setup("<div id=t>aa <span id=s>bb</span> cc</div>",
+        "#s { padding: 0 5px; border-left: 2px solid }");
+  const layout_text_run *r;
+  UT_ASSERT_EQ_UINT(3, runs(&r));
+  ASSERT_RUN(r[0], "aa ", 0, 9, 15);
+  ASSERT_RUN(r[1], "bb", 22, 9, 10);
+  ASSERT_RUN(r[2], " cc", 37, 9, 15);
+  ASSERT_RECT(box("s").border_box, 15, 1, 22, 10);
+  ASSERT_NEAR(12, box("t").border_box.h);
+  teardown();
+}
+
+UT_TEST(words_break_across_inline_elements) {
+  setup("<div id=t>aaaa <b id=b>bb</b>cc dd</div>", "#t { width: 40px }");
+  const layout_text_run *r;
+  UT_ASSERT_EQ_UINT(3, runs(&r));
+  ASSERT_RUN(r[0], "aaaa", 0, 9, 20);
+  ASSERT_RUN(r[1], "bb", 0, 21, 10); /* "bbcc" moves as one word */
+  ASSERT_RUN(r[2], "cc dd", 10, 21, 25);
+  ASSERT_RECT(box("b").border_box, 0, 13, 10, 10);
+  teardown();
+}
+
+UT_TEST(inline_block_shrinks_to_fit_and_sits_on_baseline) {
+  setup("<div id=t>xx <span id=ib>aaaa bbbb</span> yy</div>",
+        "#ib { display: inline-block; padding: 2px }");
+  ASSERT_RECT(box("ib").border_box, 15, 0, 49, 16);
+  ASSERT_NEAR(16, box("t").border_box.h);
+  const layout_text_run *r;
+  UT_ASSERT_EQ_UINT(3, runs(&r));
+  ASSERT_RUN(r[0], "xx ", 0, 11, 15);
+  ASSERT_RUN(r[1], "aaaa bbbb", 17, 11, 45);
+  ASSERT_RUN(r[2], " yy", 64, 11, 15);
+  teardown();
+}
+
+UT_TEST(mixed_content_gets_anonymous_blocks) {
+  setup("<div id=t>aa<p id=p>bb</p>cc</div>", "p { margin: 0 }");
+  ASSERT_NEAR(12, box("p").border_box.y);
+  ASSERT_NEAR(36, box("t").border_box.h);
+  const layout_text_run *r;
+  UT_ASSERT_EQ_UINT(3, runs(&r));
+  ASSERT_NEAR(9, r[0].baseline);
+  ASSERT_NEAR(21, r[1].baseline);
+  ASSERT_NEAR(33, r[2].baseline);
+  teardown();
+}
+
+UT_TEST(line_height) {
+  setup("<div id=a>x</div><div id=b>x</div><div id=c>x</div>",
+        "#a { line-height: 20px } #b { line-height: 2 }"
+        "#c { line-height: 50% }");
+  ASSERT_NEAR(20, box("a").border_box.h);
+  ASSERT_NEAR(20, box("b").border_box.h);
+  ASSERT_NEAR(5, box("c").border_box.h);
+  const layout_text_run *r;
+  UT_ASSERT_EQ_UINT(3, runs(&r));
+  ASSERT_NEAR(13, r[0].baseline); /* half-leading 5 + ascent 8 */
+  teardown();
+}
+
+/* --- flexbox ------------------------------------------------------------ */
+
+UT_TEST(flex_row_places_items) {
+  setup("<div id=f><div id=a></div><div id=b></div><div id=c></div></div>",
+        "#f { display: flex } #f > div { width: 100px } #c { height: 30px }");
+  ASSERT_NEAR(0, box("a").border_box.x);
+  ASSERT_NEAR(100, box("b").border_box.x);
+  ASSERT_NEAR(200, box("c").border_box.x);
+  ASSERT_NEAR(30, box("a").border_box.h); /* stretched */
+  ASSERT_NEAR(30, box("f").border_box.h);
+  teardown();
+}
+
+UT_TEST(flex_justify_content_and_gap) {
+  setup("<div id=f><div id=a></div><div id=b></div></div>"
+        "<div id=g><div id=c></div><div id=d></div></div>"
+        "<div id=h><div id=e></div><div id=k></div></div>"
+        "<div id=m><div id=n></div><div id=o></div></div>",
+        "#f, #g, #h, #m { display: flex } #f div, #g div, #h div, #m div"
+        "{ width: 100px; height: 10px }"
+        "#f { justify-content: center } #g { justify-content: space-between }"
+        "#h { gap: 10px } #m { justify-content: space-evenly }");
+  ASSERT_NEAR(300, box("a").border_box.x);
+  ASSERT_NEAR(400, box("b").border_box.x);
+  ASSERT_NEAR(0, box("c").border_box.x);
+  ASSERT_NEAR(700, box("d").border_box.x);
+  ASSERT_NEAR(110, box("k").border_box.x);
+  ASSERT_NEAR(200, box("n").border_box.x);
+  ASSERT_NEAR(500, box("o").border_box.x);
+  teardown();
+}
+
+UT_TEST(flex_grow_and_shrink) {
+  setup("<div class=f><div id=a></div><div id=b></div></div>"
+        "<div class=f><div id=c></div><div id=d></div></div>"
+        "<div class=f><div id=e></div><div id=g></div></div>"
+        "<div class=f><div id=h></div><div id=i></div></div>",
+        ".f { display: flex; width: 600px }"
+        "#a { flex: 1 } #b { flex: 2 }"
+        "#c, #d { width: 400px } #e { width: 200px } #g { width: 600px }"
+        "#h { width: 400px; min-width: 350px } #i { width: 400px }");
+  ASSERT_NEAR(200, box("a").border_box.w);
+  ASSERT_NEAR(400, box("b").border_box.w);
+  ASSERT_NEAR(200, box("b").border_box.x);
+  ASSERT_NEAR(300, box("c").border_box.w);
+  ASSERT_NEAR(300, box("d").border_box.w);
+  ASSERT_NEAR(150, box("e").border_box.w); /* shrink weighted by basis */
+  ASSERT_NEAR(450, box("g").border_box.w);
+  ASSERT_NEAR(350, box("h").border_box.w); /* frozen at min-width */
+  ASSERT_NEAR(250, box("i").border_box.w);
+  teardown();
+}
+
+UT_TEST(flex_cross_axis_alignment) {
+  setup("<div class=f id=f1><div id=a></div></div>"
+        "<div class=f id=f2><div id=b></div></div>"
+        "<div class=f id=f3><div id=c></div><div id=d></div></div>",
+        ".f { display: flex; height: 100px } .f div { width: 10px }"
+        "#f1 { align-items: center } #a { height: 20px }"
+        "#f2 { align-items: flex-end } #b { height: 20px }"
+        "#d { align-self: flex-start; height: 5px }");
+  ASSERT_NEAR(40, box("a").border_box.y);
+  ASSERT_NEAR(100 + 80, box("b").border_box.y);
+  ASSERT_NEAR(100, box("c").border_box.h); /* stretch */
+  ASSERT_NEAR(5, box("d").border_box.h);
+  ASSERT_NEAR(200, box("d").border_box.y);
+  teardown();
+}
+
+UT_TEST(flex_column_wrap_and_order) {
+  setup("<div id=col><div id=a></div><div id=b></div></div>"
+        "<div id=w><div id=c></div><div id=d></div><div id=e></div></div>"
+        "<div id=o><div id=x></div><div id=y></div></div>",
+        "#col { display: flex; flex-direction: column }"
+        "#a { height: 10px } #b { height: 20px; margin-top: 5px }"
+        "#w { display: flex; flex-wrap: wrap; width: 250px; row-gap: 4px }"
+        "#w div { width: 100px; height: 10px }"
+        "#o { display: flex } #o div { width: 10px; height: 10px }"
+        "#y { order: -1 }");
+  ASSERT_NEAR(0, box("a").border_box.y);
+  ASSERT_NEAR(15, box("b").border_box.y);
+  ASSERT_NEAR(800, box("a").border_box.w); /* stretched across */
+  ASSERT_NEAR(35, box("col").border_box.h);
+  ASSERT_NEAR(35, box("c").border_box.y);
+  ASSERT_NEAR(100, box("d").border_box.x);
+  ASSERT_NEAR(0, box("e").border_box.x);
+  ASSERT_NEAR(35 + 14, box("e").border_box.y);
+  ASSERT_NEAR(24, box("w").border_box.h);
+  ASSERT_NEAR(10, box("x").border_box.x);
+  ASSERT_NEAR(0, box("y").border_box.x);
+  teardown();
+}
+
+UT_TEST(flex_items_size_to_content) {
+  setup("<div id=f><span id=s>aaaa bbbb</span><div id=g></div></div>"
+        "<div id=n><span id=t>aaaa bbbb</span></div>",
+        "#f, #n { display: flex } #g { flex: 1 } #n { width: 10px }");
+  ASSERT_NEAR(45, box("s").border_box.w);
+  ASSERT_NEAR(45, box("g").border_box.x);
+  ASSERT_NEAR(755, box("g").border_box.w);
+  ASSERT_NEAR(20, box("t").border_box.w); /* not below min-content */
+  ASSERT_NEAR(24, box("t").border_box.h);
+  teardown();
+}
+
+UT_TEST(flex_column_items_shrink_below_specified_height) {
+  setup("<div id=c><div id=a></div><div id=b>x</div></div>",
+        "#c { display: flex; flex-direction: column; height: 100px }"
+        "#a, #b { height: 80px }");
+  ASSERT_NEAR(50, box("a").border_box.h);
+  ASSERT_NEAR(50, box("b").border_box.h);
+  ASSERT_NEAR(50, box("b").border_box.y);
+  teardown();
+}
+
+UT_TEST(flex_auto_margins) {
+  setup("<div id=f><div id=a></div><div id=b></div></div>",
+        "#f { display: flex; height: 50px } #f div { width: 10px;"
+        " height: 10px } #b { margin-left: auto; margin-top: auto }");
+  ASSERT_NEAR(0, box("a").border_box.x);
+  ASSERT_NEAR(790, box("b").border_box.x);
+  ASSERT_NEAR(40, box("b").border_box.y);
+  teardown();
+}
+
+/* --- positioning -------------------------------------------------------- */
+
+UT_TEST(relative_and_absolute_positioning) {
+  setup("<div id=r></div><div id=after></div>"
+        "<div id=cb><div id=a1></div><div id=a2></div><div id=a3></div>"
+        "<div id=flow></div><div id=a4></div></div>"
+        "<div id=fx></div>",
+        "#r { position: relative; top: 5px; left: 10px; height: 10px }"
+        "#after { height: 10px }"
+        "#cb { position: relative; margin-top: 30px; width: 300px;"
+        "      height: 200px; border: 2px solid }"
+        "#a1 { position: absolute; top: 10px; right: 20px; width: 50px;"
+        "      height: 50px }"
+        "#a2 { position: absolute; left: 10px; right: 10px; height: 5px }"
+        "#a3 { position: absolute; bottom: 0; height: 20px; width: 1px }"
+        "#flow { height: 7px }"
+        "#a4 { position: absolute; width: 1px; height: 1px }"
+        "#fx { position: fixed; bottom: 0; left: 0; right: 0; height: 10px }");
+  ASSERT_RECT(box("r").border_box, 10, 5, 800, 10);
+  ASSERT_NEAR(10, box("after").border_box.y); /* r's space is kept */
+  /* cb border box: y 50, x 0, padding box starts at (2, 52) */
+  ASSERT_RECT(box("a1").border_box, 2 + 300 - 20 - 50, 52 + 10, 50, 50);
+  ASSERT_NEAR(12, box("a2").border_box.x);
+  ASSERT_NEAR(280, box("a2").border_box.w);
+  ASSERT_NEAR(52, box("a2").border_box.y); /* static position */
+  ASSERT_NEAR(52 + 200 - 20, box("a3").border_box.y);
+  ASSERT_NEAR(52, box("flow").border_box.y); /* abspos take no space */
+  ASSERT_NEAR(59, box("a4").border_box.y);   /* static: after #flow */
+  ASSERT_NEAR(2, box("a4").border_box.x);
+  ASSERT_RECT(box("fx").border_box, 0, 590, 800, 10);
+  teardown();
+}
+
+UT_TEST(percentage_heights) {
+  setup("<div id=h></div><div id=o><div id=i></div></div>",
+        "html, body { height: 100% } #h { height: 50% }"
+        "#i { height: 50% }");
+  ASSERT_NEAR(300, box("h").border_box.h);
+  ASSERT_NEAR(0, box("i").border_box.h); /* parent height is auto */
+  teardown();
+}
+
+UT_TEST(display_none_has_no_box) {
+  setup("<div id=a>hidden</div><div id=b>x</div>", "#a { display: none }");
+  layout_box_info b;
+  UT_ASSERT_EQ_INT(0, layout_box(lay, dom_get_by_id(doc, "a"), &b));
+  ASSERT_NEAR(0, box("b").border_box.y);
+  const layout_text_run *r;
+  UT_ASSERT_EQ_UINT(1, runs(&r));
+  teardown();
+}
+
+UT_TEST(list_markers) {
+  setup("<ul id=u><li id=l>aa</li></ul><ol><li>x</li><li>y</li></ol>"
+        "<ul id=n><li>z</li></ul><ul id=in><li>w</li></ul>",
+        "ul, ol { margin: 0; padding-left: 20px } #n { list-style: none }"
+        "#in { list-style-position: inside }");
+  const layout_text_run *r;
+  size_t n = runs(&r);
+  UT_ASSERT_EQ_UINT(9, n);
+  UT_ASSERT_NULL(r[0].node); /* marker first, same baseline as text */
+  UT_ASSERT(r[0].x + r[0].width <= 20);
+  ASSERT_NEAR(r[1].baseline, r[0].baseline);
+  ASSERT_RUN(r[1], "aa", 20, 9, 10);
+  UT_ASSERT(run_is(&r[2], "1."));
+  UT_ASSERT(run_is(&r[4], "2."));
+  ASSERT_RUN(r[6], "z", 20, 45, 5);
+  UT_ASSERT_NULL(r[7].node); /* inside marker starts the line */
+  ASSERT_NEAR(20, r[7].x);
+  UT_ASSERT(r[8].x > 20);
+  teardown();
+}
+
+/* --- hit testing and painting ------------------------------------------- */
+
+UT_TEST(hit_testing) {
+  setup("<div id=a><span id=s>text</span></div>"
+        "<div id=clip><div id=inner></div></div><div id=over></div>",
+        "#a { height: 50px }"
+        "#clip { height: 20px; overflow: hidden }"
+        "#inner { height: 100px }"
+        "#over { position: absolute; top: 0; left: 100px; width: 50px;"
+        " height: 50px }");
+  UT_ASSERT(layout_hit_test(lay, 2, 2) == dom_get_by_id(doc, "s"));
+  UT_ASSERT(layout_hit_test(lay, 50, 30) == dom_get_by_id(doc, "a"));
+  UT_ASSERT(layout_hit_test(lay, 110, 10) == dom_get_by_id(doc, "over"));
+  UT_ASSERT(layout_hit_test(lay, 10, 60) == dom_get_by_id(doc, "inner"));
+  /* #inner reaches y=150, but #clip cuts it at 70. */
+  UT_ASSERT(layout_hit_test(lay, 10, 90) == dom_html(doc));
+  UT_ASSERT(layout_hit_test(lay, 10, 590) == dom_html(doc));
+  UT_ASSERT_NULL(layout_hit_test(lay, -1, 10));
+  teardown();
+}
+
+static int count_cmds(const dl_list *l, dl_cmd_type t) {
+  int n = 0;
+  for (size_t i = 0; i < dl_count(l); ++i)
+    n += dl_commands(l)[i].type == t;
+  return n;
+}
+
+typedef struct {
+  int calls;
+  float x, baseline;
+  dl_color color;
+} text_log;
+
+static void paint_text(dl_list *list, const layout_text_run *run,
+                       dl_color color, void *ud) {
+  (void)list;
+  text_log *t = ud;
+  if (t->calls++ == 0) {
+    t->x = run->x;
+    t->baseline = run->baseline;
+    t->color = color;
+  }
+}
+
+UT_TEST(painting) {
+  setup("<div id=a>hi</div><div id=b></div><div id=c><i></i></div>"
+        "<div id=v></div><div id=z2></div><div id=z1></div>",
+        "#a { background: red; color: blue; height: 20px }"
+        "#b { border: 1px solid green; border-radius: 4px; height: 10px;"
+        "     background: rgb(0, 0, 0) }"
+        "#c { overflow: hidden; height: 10px }"
+        "#c i { display: block; height: 30px; background: lime }"
+        "#v { visibility: hidden; background: red; height: 5px }"
+        "#z2 { position: relative; z-index: 2; background: #000002;"
+        "      height: 5px }"
+        "#z1 { position: relative; z-index: 1; background: #000001;"
+        "      height: 5px }");
+  dl_list *l = NULL;
+  UT_ASSERT_EQ_INT(DL_OK, dl_create(&l));
+  text_log t = {0};
+  UT_ASSERT_EQ_INT(LAYOUT_OK, layout_paint(lay, l, 0, 1, paint_text, &t));
+  UT_ASSERT_EQ_INT(DL_OK, dl_error(l));
+  const dl_cmd *c = dl_commands(l);
+  size_t n = dl_count(l);
+  UT_ASSERT(n >= 6);
+  /* #a's background comes first, full width. */
+  UT_ASSERT_EQ_INT(DL_CMD_FILL, c[0].type);
+  ASSERT_RECT(c[0].rect, 0, 0, 800, 20);
+  UT_ASSERT_EQ_UINT(255, c[0].color.r);
+  UT_ASSERT_EQ_INT(1, count_cmds(l, DL_CMD_BORDER));
+  UT_ASSERT_EQ_INT(1, count_cmds(l, DL_CMD_PUSH_CLIP));
+  UT_ASSERT_EQ_INT(1, count_cmds(l, DL_CMD_POP_CLIP));
+  /* No fill for the hidden element; z-index 1 before 2 at the end. */
+  int red = 0;
+  for (size_t i = 0; i < n; ++i)
+    red += c[i].type == DL_CMD_FILL && c[i].color.r == 255;
+  UT_ASSERT_EQ_INT(1, red);
+  UT_ASSERT_EQ_UINT(1, c[n - 2].color.b);
+  UT_ASSERT_EQ_UINT(2, c[n - 1].color.b);
+  UT_ASSERT_EQ_INT(1, t.calls);
+  ASSERT_NEAR(9, t.baseline);
+  UT_ASSERT_EQ_UINT(255, t.color.b);
+  /* Scale and scroll apply to every coordinate. */
+  dl_reset(l);
+  text_log t2 = {0};
+  UT_ASSERT_EQ_INT(LAYOUT_OK, layout_paint(lay, l, 5, 2, paint_text, &t2));
+  ASSERT_RECT(dl_commands(l)[0].rect, 0, -10, 1600, 40);
+  ASSERT_NEAR(8, t2.baseline);
+  dl_destroy(l);
+  teardown();
+}
+
+/* --- engine behavior ---------------------------------------------------- */
+
+UT_TEST(relayout_only_when_something_changed) {
+  setup("<div id=a>x</div>", "#a { height: 10px } #a.big { height: 50px }");
+  int changed = -1;
+  UT_ASSERT_EQ_INT(LAYOUT_OK, layout_run(lay, 800, 600, 0, &changed));
+  UT_ASSERT_EQ_INT(0, changed);
+  UT_ASSERT_EQ_INT(DOM_OK, dom_add_class(dom_get_by_id(doc, "a"), "big"));
+  style_compute(styles, NULL);
+  UT_ASSERT_EQ_INT(LAYOUT_OK, layout_run(lay, 800, 600, 0, &changed));
+  UT_ASSERT_EQ_INT(1, changed);
+  ASSERT_NEAR(50, box("a").border_box.h);
+  dom_clear_dirty_subtree(dom_root(doc));
+  UT_ASSERT_EQ_INT(LAYOUT_OK, layout_run(lay, 400, 600, 0, &changed));
+  UT_ASSERT_EQ_INT(1, changed);
+  ASSERT_NEAR(400, box("a").border_box.w);
+  UT_ASSERT_EQ_INT(LAYOUT_OK, layout_run(lay, 400, 600, 1, &changed));
+  UT_ASSERT_EQ_INT(1, changed);
+  teardown();
+}
+
+UT_TEST(text_edits_relayout) {
+  setup("<div id=a>x</div>", "#a { width: 20px }");
+  const char *t = "aaaa bbbb";
+  UT_ASSERT_EQ_INT(DOM_OK, dom_set_text(dom_get_by_id(doc, "a"), t, 9));
+  relayout();
+  ASSERT_NEAR(24, box("a").border_box.h);
+  teardown();
+}
+
+static float fixed_advance(const char *s, size_t len,
+                           const style_computed *cs, void *ud) {
+  (void)s;
+  (void)cs;
+  (void)ud;
+  return 10.0f * (float)len;
+}
+
+static layout_font_metrics fixed_metrics(const style_computed *cs, void *ud) {
+  (void)cs;
+  (void)ud;
+  layout_font_metrics m = {10, 5, 0};
+  return m;
+}
+
+UT_TEST(custom_measurer) {
+  setup("<div id=a>ab</div>", NULL);
+  layout_text_measurer m = {fixed_advance, fixed_metrics, NULL};
+  layout_set_measurer(lay, &m);
+  UT_ASSERT_EQ_INT(LAYOUT_OK, layout_run(lay, 800, 600, 1, NULL));
+  const layout_text_run *r;
+  UT_ASSERT_EQ_UINT(1, runs(&r));
+  ASSERT_RUN(r[0], "ab", 0, 10, 20);
+  ASSERT_NEAR(15, box("a").border_box.h);
+  layout_set_measurer(lay, NULL);
+  UT_ASSERT_EQ_INT(LAYOUT_OK, layout_run(lay, 800, 600, 1, NULL));
+  ASSERT_NEAR(12, box("a").border_box.h);
+  teardown();
+}
+
+UT_TEST(destroy_order_does_not_matter) {
+  setup("<div id=a>x</div>", NULL);
+  style_engine_destroy(styles);
+  styles = NULL;
+  layout_destroy(lay); /* must not touch the style engine */
+  lay = NULL;
+  teardown();
+}
+
+UT_TEST(large_document) {
+  size_t cap = 3000 * 90 + 64, len = 0;
+  char *html = malloc(cap);
+  UT_ASSERT_NOT_NULL(html);
+  len += (size_t)snprintf(html, cap, "<div id=list>");
+  for (int i = 0; i < 3000; ++i)
+    len += (size_t)snprintf(html + len, cap - len,
+                            "<div class=row><b>%d</b> some item text</div>",
+                            i);
+  html[len] = '\0';
+  setup(html, "#list { display: flex; flex-direction: column }"
+              ".row { display: flex; gap: 4px; padding: 2px }");
+  free(html);
+  ASSERT_NEAR(3000 * 16, box("list").border_box.h);
+  teardown();
+}
+
+int main(void) {
+  static const ut_case cases[] = {
+      UT_CASE(rejects_bad_arguments),
+      UT_CASE(block_fills_its_container),
+      UT_CASE(auto_margins_and_box_sizing),
+      UT_CASE(percentages_and_min_max_widths),
+      UT_CASE(blocks_stack_and_parents_grow),
+      UT_CASE(sibling_margins_collapse),
+      UT_CASE(parent_and_child_margins_collapse),
+      UT_CASE(empty_blocks_collapse_through),
+      UT_CASE(text_wraps_into_lines),
+      UT_CASE(text_align),
+      UT_CASE(white_space_modes),
+      UT_CASE(inline_elements_take_horizontal_space),
+      UT_CASE(words_break_across_inline_elements),
+      UT_CASE(inline_block_shrinks_to_fit_and_sits_on_baseline),
+      UT_CASE(mixed_content_gets_anonymous_blocks),
+      UT_CASE(line_height),
+      UT_CASE(flex_row_places_items),
+      UT_CASE(flex_justify_content_and_gap),
+      UT_CASE(flex_grow_and_shrink),
+      UT_CASE(flex_cross_axis_alignment),
+      UT_CASE(flex_column_wrap_and_order),
+      UT_CASE(flex_items_size_to_content),
+      UT_CASE(flex_column_items_shrink_below_specified_height),
+      UT_CASE(flex_auto_margins),
+      UT_CASE(relative_and_absolute_positioning),
+      UT_CASE(percentage_heights),
+      UT_CASE(display_none_has_no_box),
+      UT_CASE(list_markers),
+      UT_CASE(hit_testing),
+      UT_CASE(painting),
+      UT_CASE(relayout_only_when_something_changed),
+      UT_CASE(text_edits_relayout),
+      UT_CASE(custom_measurer),
+      UT_CASE(destroy_order_does_not_matter),
+      UT_CASE(large_document),
+  };
+  ut_set_teardown(teardown);
+  return ut_run("layout", cases, UT_COUNT(cases));
+}

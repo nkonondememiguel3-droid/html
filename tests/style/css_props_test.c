@@ -459,8 +459,25 @@ UT_TEST(property_table) {
     UT_ASSERT_NOT_NULL(css_prop_name((css_prop)p));
 }
 
+UT_TEST(list_style_shorthand_and_longhands) {
+  ok("list-style", "none");
+  UT_ASSERT_EQ_UINT(2, decls.count);
+  UT_ASSERT_EQ_UINT(STYLE_LIST_NONE, find(CSS_PROP_LIST_STYLE_TYPE)->value.ident);
+  UT_ASSERT_EQ_UINT(STYLE_LIST_OUTSIDE,
+                    find(CSS_PROP_LIST_STYLE_POSITION)->value.ident);
+  ok("list-style", "inside upper-roman");
+  UT_ASSERT_EQ_UINT(STYLE_LIST_UPPER_ROMAN,
+                    find(CSS_PROP_LIST_STYLE_TYPE)->value.ident);
+  UT_ASSERT_EQ_UINT(STYLE_LIST_INSIDE,
+                    find(CSS_PROP_LIST_STYLE_POSITION)->value.ident);
+  bad("list-style", "disc square");
+  ok("list-style-type", "decimal");
+  UT_ASSERT_EQ_INT(CSS_DECL_UNSUPPORTED, decl("list-style-image", "none", 0));
+}
+
 int main(void) {
   static const ut_case cases[] = {
+      UT_CASE(list_style_shorthand_and_longhands),
       UT_CASE(hex_colors),
       UT_CASE(named_colors),
       UT_CASE(functional_colors),

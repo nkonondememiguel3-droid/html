@@ -116,6 +116,7 @@ UT_TEST(user_agent_defaults) {
   UT_ASSERT(is_color(cs("a")->color, 0, 0, 0xEE, 255));
   UT_ASSERT(cs("a")->text_decoration & STYLE_DECORATION_UNDERLINE);
   UT_ASSERT_EQ_INT(STYLE_CURSOR_POINTER, cs("a")->cursor);
+  UT_ASSERT_EQ_UINT(STYLE_LIST_DISC, cs("li")->list_style_type);
   /* initial values */
   const style_computed *s = cs("s");
   UT_ASSERT_EQ_INT(STYLE_UNIT_AUTO, s->width.unit);
@@ -346,7 +347,10 @@ UT_TEST(incremental_compute_touches_only_dirty_subtrees) {
   size_t first = compute();
   UT_ASSERT(first >= 9); /* html head body div p p div p p */
   dom_clear_dirty_subtree(dom_root(doc));
+  uint32_t gen = style_generation(eng);
+  UT_ASSERT(gen > 0);
   UT_ASSERT_EQ_UINT(0, compute()); /* nothing changed */
+  UT_ASSERT_EQ_UINT(gen, style_generation(eng));
 
   dom_node *b = dom_get_by_id(doc, "b");
   UT_ASSERT_EQ_INT(DOM_OK, dom_add_class(b, "hot"));
