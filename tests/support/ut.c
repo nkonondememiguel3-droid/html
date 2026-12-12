@@ -1,0 +1,114 @@
+#include "ut.h"
+
+#include <setjmp.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <string.h>
+
+#ifdef _WIN32
+#include <windows.h>
+#endif
+
+#if defined(_MSC_VER) && defined(_DEBUG) && !defined(__SANITIZE_ADDRESS__)
+#define UT_CRT_LEAK_CHECK 1
+#include <crtdbg.h>
+#else
+#define UT_CRT_LEAK_CHECK 0
+#endif
+
+typedef enum { UT_PASS, UT_FAILED, UT_SKIPPED } ut_result;
+
+static jmp_buf ut_jump;
+static ut_result ut_current;
+
+int ut_str_eq_(const char *a, const char *b) {
+  if (a == NULL || b == NULL)
+    return a == b;
+  return strcmp(a, b) == 0;
+}
+
+void ut_fail(const char *file, int line, const char *fmt, ...) {
+  va_list ap;
+  fprintf(stderr, "    %s(%d): ", file, line);
+  va_start(ap, fmt);
+  vfprintf(stderr, fmt, ap);
+  va_end(ap);
+  fputc('\n', stderr);
+  ut_current = UT_FAILED;
+  longjmp(ut_jump, 1);
+}
+
+void ut_skip(const char *file, int line, const char *reason) {
+  fprintf(stderr, "    %s(%d): skipped: %s\n", file, line, reason);
+  ut_current = UT_SKIPPED;
+  longjmp(ut_jump, 1);
+}
+
+static void ut_setup_crt(void) {
+#if UT_CRT_LEAK_CHECK
+  /* Report to stderr instead of popping modal dialogs, so CI never hangs. */
+  _CrtSetReportMode(_CRT_WARN, _CRTDBG_MODE_FILE);
+  _CrtSetReportFile(_CRT_WARN, _CRTDBG_FILE_STDERR);
+  _CrtSetReportMode(_CRT_ERROR, _CRTDBG_MODE_FILE);
+  _CrtSetReportFile(_CRT_ERROR, _CRTDBG_FILE_STDERR);
+  _CrtSetReportMode(_CRT_ASSERT, _CRTDBG_MODE_FILE);
+  _CrtSetReportFile(_CRT_ASSERT, _CRTDBG_FILE_STDERR);
+  /* Track allocations, check heap integrity on every alloc/free, and dump any
+   * leak still present when the process exits. */
+  _CrtSetDbgFlag(_CRTDBG_ALLOC_MEM_DF | _CRTDBG_CHECK_ALWAYS_DF |
+                 _CRTDBG_LEAK_CHECK_DF);
+#endif
+#ifdef _WIN32
+  /* No "abort/retry/ignore" or WER dialogs on crash. */
+  SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
+#endif
+  /* Unbuffered output: no lazily-allocated stdio buffers inside a test. */
+  setvbuf(stdout, NULL, _IONBF, 0);
+  setvbuf(stderr, NULL, _IONBF, 0);
+}
+
+int ut_run(const char *suite, const ut_case *cases, size_t count) {
+  size_t passed = 0, failed = 0, skipped = 0;
+  ut_setup_crt();
+  printf("[suite] %s (%zu tests)\n", suite, count);
+
+  for (size_t i = 0; i < count; ++i) {
+#if UT_CRT_LEAK_CHECK
+    _CrtMemState before, after, diff;
+    _CrtMemCheckpoint(&before);
+#endif
+    ut_current = UT_PASS;
+    if (setjmp(ut_jump) == 0)
+      cases[i].fn();
+
+    if (ut_current == UT_PASS) {
+#if UT_CRT_LEAK_CHECK
+      _CrtMemCheckpoint(&after);
+      if (_CrtMemDifference(&diff, &before, &after) &&
+          (diff.lCounts[_NORMAL_BLOCK] > 0 || diff.lCounts[_CLIENT_BLOCK] > 0)) {
+        fprintf(stderr, "    memory leak detected in %s:\n", cases[i].name);
+        _CrtMemDumpStatistics(&diff);
+        _CrtMemDumpAllObjectsSince(&before);
+        ut_current = UT_FAILED;
+      }
+#endif
+    }
+    switch (ut_current) {
+    case UT_PASS:
+      ++passed;
+      printf("  [ ok ] %s\n", cases[i].name);
+      break;
+    case UT_SKIPPED:
+      ++skipped;
+      printf("  [skip] %s\n", cases[i].name);
+      break;
+    case UT_FAILED:
+      ++failed;
+      printf("  [FAIL] %s\n", cases[i].name);
+      break;
+    }
+  }
+  printf("[suite] %s: %zu passed, %zu failed, %zu skipped\n", suite, passed,
+         failed, skipped);
+  return failed == 0 ? 0 : 1;
+}

@@ -1,0 +1,40 @@
+{
+  "version": 6,
+  "cmakeMinimumRequired": { "major": 3, "minor": 28, "patch": 0 },
+  "configurePresets": [
+    {
+      "name": "msvc",
+      "displayName": "MSVC (Visual Studio 2026), Debug + Release",
+      "generator": "Visual Studio 18 2026",
+      "architecture": "x64",
+      "binaryDir": "${sourceDir}/build/msvc",
+      "condition": { "type": "equals", "lhs": "${hostSystemName}", "rhs": "Windows" }
+    },
+    {
+      "name": "msvc-asan",
+      "inherits": "msvc",
+      "displayName": "MSVC with AddressSanitizer",
+      "binaryDir": "${sourceDir}/build/msvc-asan",
+      "cacheVariables": { "UI_ENABLE_ASAN": "ON" }
+    }
+  ],
+  "buildPresets": [
+    { "name": "debug", "configurePreset": "msvc", "configuration": "Debug" },
+    { "name": "release", "configurePreset": "msvc", "configuration": "Release" },
+    { "name": "asan", "configurePreset": "msvc-asan", "configuration": "Debug" }
+  ],
+  "testPresets": [
+    {
+      "name": "debug", "configurePreset": "msvc", "configuration": "Debug",
+      "output": { "outputOnFailure": true }
+    },
+    {
+      "name": "release", "configurePreset": "msvc", "configuration": "Release",
+      "output": { "outputOnFailure": true }
+    },
+    {
+      "name": "asan", "configurePreset": "msvc-asan", "configuration": "Debug",
+      "output": { "outputOnFailure": true }
+    }
+  ]
+}
