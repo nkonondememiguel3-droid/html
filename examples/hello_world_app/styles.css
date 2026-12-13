@@ -4,3 +4,27 @@ body {
     background-color: aliceblue;
     font-family: 'Gill Sans', 'Gill Sans MT', Calibri, 'Trebuchet MS', sans-serif;
 }
+
+h1,
+h2 {
+    text-decoration-line: underline;
+}
+
+h2:hover {
+    background-color: grey;
+}
+
+button {
+    color: blue;
+    border-radius: 5px;
+    border-color: white;
+    background-color: aliceblue;
+}
+
+button:hover {
+    background-color: black;
+}
+
+p {
+    font-size: large;
+}
