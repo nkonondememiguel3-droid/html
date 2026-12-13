@@ -1,6 +1,6 @@
 # Every folder under examples/ that has a main.c becomes the target
 # example_<folder>. A folder may provide its own CMakeLists.txt instead.
-# Folders without either (e.g. hello_world, which is only HTML for now) are
+# Folders without either are
 # skipped. scripts/run-example.ps1 builds and launches them by name.
 
 file(GLOB example_dirs LIST_DIRECTORIES true RELATIVE ${CMAKE_CURRENT_SOURCE_DIR}
