@@ -110,6 +110,17 @@ ui_add_test(ui_test
   LIBS ui_ui
   LABELS unit)
 
+ui_add_test(ui_forms_test
+  SOURCES ui/ui_forms_test.c
+  LIBS ui_ui
+  LABELS unit)
+
+ui_add_test(textedit_test
+  SOURCES ui/textedit_test.c
+  LIBS ui_ui
+  LABELS unit)
+target_include_directories(textedit_test PRIVATE ${PROJECT_SOURCE_DIR}/src/ui)
+
 ui_add_test(ui_app_test
   SOURCES ui/ui_app_test.c
   LIBS ui_app

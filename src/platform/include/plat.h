@@ -154,6 +154,13 @@ int plat_should_close(const plat_window *window);
 /* The mouse cursor shown over the client area. */
 plat_status plat_set_cursor(plat_window *window, int cursor);
 
+/* The system clipboard's text, UTF-8 with '\n' line breaks (CRLF on the
+ * clipboard). Setting an empty text empties the clipboard. get returns a
+ * malloc'd copy, or NULL when the clipboard holds no text. */
+plat_status plat_clipboard_set_text(plat_window *window, const char *utf8,
+                                    size_t len);
+char *plat_clipboard_get_text(plat_window *window);
+
 /* Thread-safe: makes plat_wait_events return and queues PLAT_EV_WAKE, so
  * a worker (a file watcher, a network task) can tell the UI thread that
  * there is work. Wakes that pile up before the UI thread looks may arrive

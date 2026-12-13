@@ -86,6 +86,9 @@ void layout_destroy(layout_engine *engine); /* accepts NULL */
 /* NULL restores the built-in approximation. The struct is copied. */
 void layout_set_measurer(layout_engine *engine,
                          const layout_text_measurer *measurer);
+/* The measurer in use (the built-in one if none was set). */
+void layout_get_measurer(const layout_engine *engine,
+                         layout_text_measurer *out);
 
 /* Replaced elements: img, input, textarea, select, button, canvas and
  * video are offered to `size`. Returning 1 makes the element replaced: it
@@ -94,7 +97,13 @@ void layout_set_measurer(layout_engine *engine,
  * content box is drawn by `paint`. Returning 0 lays it out as usual.
  * Without a handler, img is replaced with a natural size of 0 x 0 (so
  * only its attributes and CSS size it) and the rest lay out as usual. */
+enum {
+  LAYOUT_NOT_REPLACED = 0,
+  LAYOUT_REPLACED = 1,          /* its natural size has an aspect ratio */
+  LAYOUT_REPLACED_NO_RATIO = 2  /* form controls: width and height apart */
+};
 typedef struct layout_replaced_handler {
+  /* Returns one of LAYOUT_NOT_REPLACED / REPLACED / REPLACED_NO_RATIO. */
   int (*size)(void *userdata, const dom_node *element, float *w, float *h);
   /* `rect`: the content box in list coordinates (scrolled and scaled),
    * `radii`: its rounding, `opacity`: the element's. May be NULL. */

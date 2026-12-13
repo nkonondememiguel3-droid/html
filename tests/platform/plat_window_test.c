@@ -3,6 +3,7 @@
 #include "plat.h"
 #include "ut.h"
 
+#include <stdlib.h>
 #include <string.h>
 
 #include <windows.h>
@@ -280,6 +281,41 @@ UT_TEST(cursor_shape_is_settable) {
   plat_window_destroy(w);
 }
 
+UT_TEST(clipboard_text_round_trips) {
+  /* Only when the clipboard holds text or nothing: it is put back after. */
+  if (CountClipboardFormats() > 0 && !IsClipboardFormatAvailable(CF_UNICODETEXT))
+    UT_SKIP("the clipboard holds something other than text");
+  plat_window *w = make_window(100, 100);
+  char *saved = plat_clipboard_get_text(w);
+  const char *text = "h\xC3\xA9llo \xE2\x9C\x93 \xF0\x9F\x98\x80\nline 2";
+  UT_ASSERT_EQ_INT(PLAT_OK, plat_clipboard_set_text(w, text, strlen(text)));
+  char *got = plat_clipboard_get_text(w);
+  int same = got != NULL && strcmp(got, text) == 0;
+  free(got);
+  /* on the clipboard itself, lines end in CRLF */
+  int crlf = 0;
+  if (OpenClipboard(NULL)) {
+    HANDLE h = GetClipboardData(CF_UNICODETEXT);
+    const wchar_t *s = h ? GlobalLock(h) : NULL;
+    crlf = s != NULL && wcsstr(s, L"\r\nline 2") != NULL;
+    if (s != NULL)
+      GlobalUnlock(h);
+    CloseClipboard();
+  }
+  UT_ASSERT_EQ_INT(PLAT_OK, plat_clipboard_set_text(w, "", 0));
+  char *empty = plat_clipboard_get_text(w);
+  if (saved != NULL)
+    plat_clipboard_set_text(w, saved, strlen(saved));
+  free(saved);
+  UT_ASSERT(same);
+  UT_ASSERT(crlf);
+  UT_ASSERT(empty == NULL);
+  free(empty);
+  UT_ASSERT_EQ_INT(PLAT_ERR_INVALID_ARG, plat_clipboard_set_text(NULL, "x", 1));
+  UT_ASSERT(plat_clipboard_get_text(NULL) == NULL);
+  plat_window_destroy(w);
+}
+
 UT_TEST(dpi_is_reported) {
   plat_window *w = make_window(100, 100);
   UT_ASSERT(plat_window_dpi(w) >= 96);
@@ -316,6 +352,7 @@ int main(void) {
       UT_CASE(keys_are_translated),
       UT_CASE(text_input_joins_surrogate_pairs),
       UT_CASE(cursor_shape_is_settable),
+      UT_CASE(clipboard_text_round_trips),
       UT_CASE(dpi_is_reported),
       UT_CASE(vk_instance_extensions_include_surface),
   };

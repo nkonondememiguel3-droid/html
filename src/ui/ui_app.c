@@ -71,6 +71,11 @@ static void size_cb(void *ud, uint32_t *w, uint32_t *h) {
   *h = (uint32_t)(sh > 0 ? sh : 0);
 }
 
+static char *clipboard_get(void *ud) { return plat_clipboard_get_text(ud); }
+static void clipboard_set(void *ud, const char *utf8, size_t len) {
+  plat_clipboard_set_text(ud, utf8, len);
+}
+
 static void on_render_log(void *ud, render_log_level level, const char *msg) {
   ui_app *a = ud;
   if (level == RENDER_LOG_INFO)
@@ -381,8 +386,12 @@ ui_status ui_app_create(const ui_app_options *o, ui_app **out) {
     st = UI_ERR_NOMEM;
     goto fail;
   }
-  if (!a->headless && (st = open_window(a, o)) != UI_OK)
-    goto fail;
+  if (!a->headless) {
+    if ((st = open_window(a, o)) != UI_OK)
+      goto fail;
+    ui_clipboard cb = {clipboard_get, clipboard_set, a->window};
+    ui_set_clipboard(a->ui, &cb); /* headless: ui's own clipboard */
+  }
 
   render_desc rd = {0};
   if (a->headless) {

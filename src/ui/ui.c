@@ -7,7 +7,7 @@
  * so handlers may change the DOM freely. Layout is brought up to date
  * before every hit test, so a hit never returns a freed element.
  */
-#include "ui.h"
+#include "ui_internal.h"
 
 #include "style.h"
 
@@ -19,49 +19,6 @@
 #define ARROW_STEP 40.0f
 #define PAGE_FRACTION 0.875f
 #define HOVER_PASSES 3 /* hover restyles that move the page under it */
-
-typedef struct handler {
-  style_selector *sel;
-  ui_event_type type;
-  ui_handler_fn fn;
-  void *ud;
-} handler;
-
-typedef struct node_list {
-  dom_node **n;
-  size_t len, cap;
-} node_list;
-
-/* Element pointers that handlers might free while they are in use. */
-typedef struct frame {
-  struct frame *outer;
-  dom_node **nodes;
-  size_t len;
-  ui_event *ev;
-} frame;
-
-struct ui {
-  page *page;
-  page_reload_fn user_reload;
-  void *user_reload_ud;
-
-  handler *h;
-  size_t nh, caph;
-
-  float scale, vw, vh, scroll_y;
-  int has_size;
-  float mx, my; /* last pointer position, viewport CSS px */
-  int mouse_in;
-
-  node_list hover;  /* innermost first */
-  node_list active; /* innermost first */
-  dom_node *pressed;     /* left button went down here */
-  dom_node *last_down;   /* any button: where keys scroll without focus */
-  dom_node *focused;
-  frame *frames;
-  int dispatching;
-  int handlers_ran;
-};
 
 /* --- small helpers -------------------------------------------------------- */
 
@@ -111,6 +68,14 @@ static int has_attr(const dom_node *n, const char *name) {
   return dom_attr(n, name, &len) != NULL;
 }
 
+style_engine *ui__styles(const ui *u) { return styles(u); }
+layout_engine *ui__layout(const ui *u) { return lay(u); }
+int ui__is_element(const dom_node *n) { return is_element(n); }
+int ui__tag_is(const dom_node *n, const char *tag) { return tag_is(n, tag); }
+int ui__has_attr(const dom_node *n, const char *name) {
+  return has_attr(n, name);
+}
+
 static void set_bits(ui *u, dom_node *n, unsigned bits, int on) {
   unsigned st = style_state(styles(u), n);
   unsigned to = on ? st | bits : st & ~bits;
@@ -143,6 +108,7 @@ static void on_release(dom_node *el, void *ud) {
   forget(&u->pressed, el);
   forget(&u->last_down, el);
   forget(&u->focused, el);
+  forms_forget(u, el);
   for (frame *f = u->frames; f != NULL; f = f->outer) {
     for (size_t i = 0; i < f->len; ++i)
       forget(&f->nodes[i], el);
@@ -207,6 +173,26 @@ static void fire(ui *u, ui_event_type type, dom_node *target) {
   ui_event ev = make_event(u, type, target);
   dispatch(u, &ev);
 }
+
+int ui__fire(ui *u, ui_event_type type, dom_node *target) {
+  ui_event ev = make_event(u, type, target);
+  dispatch(u, &ev);
+  return !ev.default_prevented;
+}
+
+/* A click and its default action: toggle, submit, follow a label. */
+static void click_with(ui *u, dom_node *target, const plat_event *e) {
+  ui_event ev = make_event(u, UI_EV_CLICK, target);
+  if (e != NULL) {
+    ev.button = e->button;
+    ev.mods = e->mods;
+  }
+  dispatch(u, &ev); /* clears ev.target if a handler frees it */
+  if (!ev.default_prevented && ev.target != NULL)
+    forms_activate(u, ev.target);
+}
+
+void ui__click(ui *u, dom_node *target) { click_with(u, target, NULL); }
 
 /* --- layout and hit testing ---------------------------------------------- */
 
@@ -319,6 +305,10 @@ int ui_focus(ui *u, dom_node *el) {
   dom_node *old = u->focused;
   if (old == el)
     return 1;
+  frame f = {u->frames, &old, 1, NULL}; /* CHANGE handlers may free it */
+  u->frames = &f;
+  forms_focus_moved(u, old, el);
+  u->frames = f.outer;
   if (old != NULL)
     set_bits(u, old, STYLE_STATE_FOCUS, 0);
   if (el != NULL)
@@ -481,7 +471,7 @@ static dom_node *key_target(const ui *u) {
 }
 
 static int is_button(const dom_node *n) {
-  if (tag_is(n, "button"))
+  if (tag_is(n, "button") || forms_is_button(n))
     return 1;
   size_t len = 0;
   const char *role = dom_attr(n, "role", &len);
@@ -520,6 +510,8 @@ static void mouse_down(ui *u, const plat_event *e) {
   while (is_element(n) && !focusable(u, n))
     n = dom_parent(n);
   ui_focus(u, is_element(n) ? n : NULL);
+  if (target != NULL && e->button == PLAT_BUTTON_LEFT)
+    forms_mouse_down(u, target, e->mods);
 }
 
 static void mouse_up(ui *u, const plat_event *e) {
@@ -541,15 +533,12 @@ static void mouse_up(ui *u, const plat_event *e) {
   }
   if (e->button != PLAT_BUTTON_LEFT)
     return;
+  u->selecting = NULL;
   dom_node *pressed = u->pressed;
   u->pressed = NULL;
   dom_node *c = pressed && target ? common_ancestor(pressed, target) : NULL;
-  if (c != NULL) {
-    ui_event ev = make_event(u, UI_EV_CLICK, c);
-    ev.button = e->button;
-    ev.mods = e->mods;
-    dispatch(u, &ev);
-  }
+  if (c != NULL)
+    click_with(u, c, e);
 }
 
 static void wheel(ui *u, const plat_event *e) {
@@ -564,7 +553,7 @@ static void wheel(ui *u, const plat_event *e) {
   u->frames = &f;
   dispatch(u, &ev);
   u->frames = f.outer;
-  if (!ev.default_prevented)
+  if (!ev.default_prevented && !forms_wheel(u, target, e->wheel_y))
     scroll_by(u, target, e->wheel_x * WHEEL_STEP, -e->wheel_y * WHEEL_STEP);
 }
 
@@ -574,7 +563,7 @@ static void key_down(ui *u, const plat_event *e) {
   ev.mods = e->mods;
   ev.repeat = e->repeat;
   dispatch(u, &ev);
-  if (ev.default_prevented)
+  if (ev.default_prevented || forms_key(u, e))
     return;
   dom_node *from = u->focused != NULL ? u->focused : u->last_down;
   int shift = (e->mods & PLAT_MOD_SHIFT) != 0;
@@ -585,11 +574,11 @@ static void key_down(ui *u, const plat_event *e) {
     break;
   case PLAT_KEY_ENTER:
     if (u->focused != NULL)
-      fire(u, UI_EV_CLICK, u->focused);
+      ui__click(u, u->focused);
     break;
   case PLAT_KEY_SPACE:
     if (u->focused != NULL && is_button(u->focused))
-      fire(u, UI_EV_CLICK, u->focused);
+      ui__click(u, u->focused);
     else
       scroll_by(u, from, 0,
                 (shift ? -1.0f : 1.0f) * page_step(u, from, shift ? -1.0f : 1.0f));
@@ -641,6 +630,10 @@ int ui_handle(ui *u, const plat_event *e) {
       ev.mods = e->mods;
       dispatch(u, &ev);
     }
+    if (u->selecting != NULL && u->pressed != NULL) {
+      forms_mouse_drag(u);
+      changed = 1;
+    }
     break;
   }
   case PLAT_EV_MOUSE_LEAVE:
@@ -680,6 +673,9 @@ int ui_handle(ui *u, const plat_event *e) {
     ev.codepoint = e->codepoint;
     ev.mods = e->mods;
     dispatch(u, &ev);
+    if (!ev.default_prevented)
+      forms_text(u, e->codepoint, e->mods);
+    changed = 1;
     break;
   }
   default:
@@ -698,6 +694,7 @@ static void on_reload(page *p, void *ud) {
   ui *u = ud;
   u->hover.len = u->active.len = 0;
   u->pressed = u->last_down = NULL;
+  forms_clear(u);
   style_engine *s = page_styles(p);
   style_set_release_listener(s, on_release, u);
   dom_node *root = dom_root(page_document(p));
@@ -733,6 +730,14 @@ ui_status ui_create(const char *html_path, const page_options *options,
   u->user_reload_ud = po.reload_userdata;
   po.on_reload = on_reload;
   po.reload_userdata = u;
+  /* form controls first, then the caller's replaced elements (images) */
+  if (po.replaced != NULL) {
+    u->user_replaced = *po.replaced;
+    u->has_user_replaced = 1;
+  }
+  layout_replaced_handler rh;
+  forms_handler(u, &rh);
+  po.replaced = &rh;
   page_status ps = page_open(html_path, &po, &u->page);
   if (ps != PAGE_OK) {
     free(u);
@@ -750,6 +755,7 @@ void ui_destroy(ui *u) {
     return;
   style_set_release_listener(page_styles(u->page), NULL, NULL);
   page_close(u->page);
+  forms_free(u);
   for (size_t i = 0; i < u->nh; ++i)
     style_selector_free(u->h[i].sel);
   free(u->h);
@@ -826,8 +832,12 @@ ui_status ui_paint(ui *u, dl_list *list, layout_text_paint_fn paint_text,
                    void *userdata) {
   if (u == NULL || list == NULL)
     return UI_ERR_INVALID_ARG;
+  u->paint_text = paint_text;
+  u->paint_ud = userdata;
   layout_status ls = layout_paint(lay(u), list, u->scroll_y, u->scale,
                                   paint_text, userdata);
+  u->paint_text = NULL;
+  u->paint_ud = NULL;
   return ls == LAYOUT_OK ? UI_OK
          : ls == LAYOUT_ERR_NOMEM ? UI_ERR_NOMEM
                                   : UI_ERR_INVALID_ARG;

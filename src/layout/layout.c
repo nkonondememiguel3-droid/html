@@ -102,7 +102,7 @@ typedef struct box {
   float cbw, cbh; /* abspos: containing block padding box size */
 
   uint8_t kind, atomic, inline_kids, is_abs, flex_item, through, clips;
-  uint8_t replaced;
+  uint8_t replaced, no_ratio;
   float nat_w, nat_h; /* replaced: natural size, negative when none */
   uint8_t has_fb, has_lb, intr_ready, has_geom, in_fixed, has_clip;
   uint8_t mauto[4];
@@ -355,7 +355,7 @@ static void replaced_size(const box *b, float cbw, float cbh, float fixed_w,
                           float *bw, float *bh) {
   float pbh = pb_h(b), pbv = pb_v(b);
   float nw = b->nat_w, nh = b->nat_h;
-  float ratio = nw > 0 && nh > 0 ? nw / nh : 0;
+  float ratio = nw > 0 && nh > 0 && !b->no_ratio ? nw / nh : 0;
   float w = 0, h = 0;
   int ws = repl_spec(b, b->cs->width, cbw, "width", pbh, &w);
   int hs = repl_spec(b, b->cs->height, cbh, "height", pbv, &h);
@@ -666,7 +666,8 @@ static int is_replaced(layout_engine *e, const dom_node *el, float *w,
     *w = *h = 0;
     return 1;
   }
-  return e->repl.size != NULL && e->repl.size(e->repl.userdata, el, w, h);
+  return e->repl.size != NULL ? e->repl.size(e->repl.userdata, el, w, h)
+                              : LAYOUT_NOT_REPLACED;
 }
 
 static box *build_element(layout_engine *e, dom_node *el, box *pos_anc) {
@@ -699,6 +700,7 @@ static box *build_element(layout_engine *e, dom_node *el, box *pos_anc) {
   b->atomic = (uint8_t)atomic;
   if (replaced) {
     b->replaced = 1;
+    b->no_ratio = replaced == LAYOUT_REPLACED_NO_RATIO;
     b->nat_w = nat_w;
     b->nat_h = nat_h;
     if (b->kind != K_BLOCK) { /* inline or flex: an atomic inline or a box */
@@ -2846,6 +2848,11 @@ void layout_set_measurer(layout_engine *e, const layout_text_measurer *m) {
     e->meas.metrics = default_metrics;
     e->meas.userdata = NULL;
   }
+}
+
+void layout_get_measurer(const layout_engine *e, layout_text_measurer *out) {
+  if (e != NULL && out != NULL)
+    *out = e->meas;
 }
 
 void layout_set_replaced(layout_engine *e, const layout_replaced_handler *h) {

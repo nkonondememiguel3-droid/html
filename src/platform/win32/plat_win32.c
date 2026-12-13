@@ -125,6 +125,93 @@ plat_status plat_set_cursor(plat_window *w, int cursor) {
   return PLAT_OK;
 }
 
+/* The clipboard may be held by another program for a moment. */
+static int open_clipboard(HWND hwnd) {
+  for (int i = 0; i < 20; ++i) {
+    if (OpenClipboard(hwnd))
+      return 1;
+    Sleep(5);
+  }
+  return 0;
+}
+
+plat_status plat_clipboard_set_text(plat_window *w, const char *utf8,
+                                    size_t len) {
+  if (w == NULL || (utf8 == NULL && len > 0))
+    return PLAT_ERR_INVALID_ARG;
+  /* '\n' -> "\r\n", NUL-terminated for the conversion */
+  size_t extra = 0;
+  for (size_t i = 0; i < len; ++i)
+    extra += utf8[i] == '\n' && (i == 0 || utf8[i - 1] != '\r');
+  char *crlf = malloc(len + extra + 1);
+  if (crlf == NULL)
+    return PLAT_ERR_NOMEM;
+  size_t o = 0;
+  for (size_t i = 0; i < len; ++i) {
+    if (utf8[i] == '\0')
+      break;
+    if (utf8[i] == '\n' && (i == 0 || utf8[i - 1] != '\r'))
+      crlf[o++] = '\r';
+    crlf[o++] = utf8[i];
+  }
+  crlf[o] = '\0';
+  size_t n = plat_utf8_to_utf16(crlf, NULL, 0);
+  if (n == (size_t)-1) {
+    free(crlf);
+    return PLAT_ERR_INVALID_ARG;
+  }
+  HGLOBAL mem = NULL;
+  if (o > 0) {
+    mem = GlobalAlloc(GMEM_MOVEABLE, (n + 1) * sizeof(WCHAR));
+    uint16_t *dst = mem ? GlobalLock(mem) : NULL;
+    if (dst == NULL) {
+      if (mem != NULL)
+        GlobalFree(mem);
+      free(crlf);
+      return PLAT_ERR_NOMEM;
+    }
+    plat_utf8_to_utf16(crlf, dst, n + 1);
+    GlobalUnlock(mem);
+  }
+  free(crlf);
+  if (!open_clipboard(w->hwnd)) {
+    if (mem != NULL)
+      GlobalFree(mem);
+    return PLAT_ERR_OS;
+  }
+  EmptyClipboard();
+  int ok = mem == NULL || SetClipboardData(CF_UNICODETEXT, mem) != NULL;
+  CloseClipboard();
+  if (!ok) {
+    GlobalFree(mem); /* not taken by the clipboard */
+    return PLAT_ERR_OS;
+  }
+  return PLAT_OK;
+}
+
+char *plat_clipboard_get_text(plat_window *w) {
+  if (w == NULL || !IsClipboardFormatAvailable(CF_UNICODETEXT) ||
+      !open_clipboard(w->hwnd))
+    return NULL;
+  char *out = NULL;
+  HANDLE h = GetClipboardData(CF_UNICODETEXT);
+  const uint16_t *src = h ? GlobalLock(h) : NULL;
+  if (src != NULL) {
+    size_t n = plat_utf16_to_utf8(src, NULL, 0);
+    if (n != (size_t)-1 && (out = malloc(n + 1)) != NULL) {
+      plat_utf16_to_utf8(src, out, n + 1);
+      size_t o = 0; /* "\r\n" -> "\n" */
+      for (size_t i = 0; out[i]; ++i)
+        if (!(out[i] == '\r' && out[i + 1] == '\n'))
+          out[o++] = out[i];
+      out[o] = '\0';
+    }
+    GlobalUnlock(h);
+  }
+  CloseClipboard();
+  return out;
+}
+
 void plat_wake(plat_window *w) {
   if (w == NULL || w->hwnd == NULL)
     return;

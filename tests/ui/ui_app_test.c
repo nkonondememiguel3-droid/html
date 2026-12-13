@@ -317,6 +317,45 @@ UT_TEST(a_full_image_atlas_is_cleared_for_the_frame) {
   teardown();
 }
 
+/* Dark pixels in a rectangle of the frame. */
+static int dark_in(int x0, int y0, int x1, int y1) {
+  int n = 0;
+  for (int y = y0; y < y1; ++y)
+    for (int x = x0; x < x1; ++x)
+      n += (rgb(x, y) & 0xFF) < 0x80;
+  return n;
+}
+
+UT_TEST(typed_text_appears_in_a_field) {
+  setup_page(0,
+             "<!doctype html><link rel=stylesheet href=app.css>"
+             "<input id=f style='display:block;width:150px;height:30px;"
+             "font-size:20px;padding:0 4px;border:1px solid rgb(200,200,200);"
+             "margin:0'>",
+             NULL);
+  frame();
+  UT_ASSERT_EQ_INT(0, dark_in(6, 3, 150, 28)); /* empty, not focused */
+  inject(PLAT_EV_MOUSE_MOVE, 20, 15, 0);
+  inject(PLAT_EV_MOUSE_DOWN, 20, 15, 0);
+  inject(PLAT_EV_MOUSE_UP, 20, 15, 0);
+  frame();
+  int caret = dark_in(4, 3, 8, 28); /* the caret, at the start */
+  UT_ASSERT(caret > 0);
+  plat_event e;
+  memset(&e, 0, sizeof e);
+  e.type = PLAT_EV_TEXT;
+  for (const char *s = "MMM"; *s; ++s) {
+    e.codepoint = (uint32_t)*s;
+    ui_app_inject(app, &e);
+  }
+  frame();
+  UT_ASSERT_EQ_STR("MMM", ui_value(ui_app_ui(app),
+                                   dom_get_by_id(ui_document(ui_app_ui(app)),
+                                                 "f")));
+  UT_ASSERT(dark_in(6, 3, 60, 28) > 60); /* glyphs */
+  teardown();
+}
+
 int main(void) {
   static const ut_case cases[] = {
       UT_CASE(input_changes_what_is_drawn),
@@ -326,6 +365,7 @@ int main(void) {
       UT_CASE(images_are_drawn_at_their_size),
       UT_CASE(saved_images_reload),
       UT_CASE(a_full_image_atlas_is_cleared_for_the_frame),
+      UT_CASE(typed_text_appears_in_a_field),
   };
   text_global_init(); /* HarfBuzz's process-wide tables, freed at exit */
   ut_set_teardown(teardown);

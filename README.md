@@ -35,6 +35,9 @@ and a Vulkan 1.3 renderer draws it in a native window. Windows only for v1.
 ./scripts/run-example.ps1 todo                           # events, focus, scrolling
 ./scripts/run-example.ps1 todo --selftest                # injected input, headless
 ./scripts/run-example.ps1 todo --screenshot todo.ppm     # the self-test's last frame
+./scripts/run-example.ps1 profile                        # images and forms
+./scripts/run-example.ps1 profile --selftest             # typing, clicks, submit, headless
+./scripts/run-example.ps1 profile --screenshot p.ppm     # the self-test's last frame
 ./scripts/run-example.ps1 conc_pages -Config Release     # parallel layout of 400 pages
 ./scripts/run-example.ps1 conc_pages --pages 1000 --threads 4
 ```
@@ -52,10 +55,11 @@ Or with CMake directly: `cmake --preset msvc`, `cmake --build --preset debug`,
 | `src/text/` | fonts (files and the Windows font folder, CSS weight matching, per-character fallback), HarfBuzz shaping, bidi and line breaks, glyph atlas (`text.h`) |
 | `src/text_layout/` | plugs the text system into layout (measurer, bidi, UAX #14) and painting (`text_layout.h`) |
 | `src/watch/` | folder watcher for hot reload: ReadDirectoryChangesW on its own thread, debounced (`watch.h`) |
+| `src/image/` | PNG, JPEG, GIF, BMP and TGA decoding (stb_image, fetched and pinned), downscaling, the RGBA image atlas (`image.h`) |
 | `src/page/` | an HTML file with its stylesheets, styled and laid out, reloaded as its files change; selector bindings (`page.h`) |
-| `src/ui/` | interactive pages: DOM events from input, selector-bound handlers, hover / active / focus, Tab, scrolling (`ui.h`); in a window or offscreen with rendering, text and hot reload (`ui_app.h`) |
+| `src/ui/` | interactive pages: DOM events from input, selector-bound handlers, hover / active / focus, Tab, scrolling, form controls (`ui.h`); in a window or offscreen with rendering, text, images and hot reload (`ui_app.h`) |
 | `src/conc/` | Go-style concurrency: thread pool (`conc_go`), `conc_parallel_for`, wait groups, mutexes, channels, `conc_select` (`conc.h`) |
-| `src/platform/` | Win32 window, events (mouse, wheel, keys, text), cursors, Vulkan surface hook (`plat.h`) |
+| `src/platform/` | Win32 window, events (mouse, wheel, keys, text), cursors, clipboard, Vulkan surface hook (`plat.h`) |
 | `src/display_list/` | drawing commands (`display_list.h`) and their GPU encoding |
 | `src/render/` | Vulkan renderer (`render.h`, no Vulkan types exposed); headless mode for tests and screenshots |
 | `tests/` | CTest suites; `tests/support/ut.h` is the test framework |
@@ -318,6 +322,62 @@ static void on_delete(ui *u, ui_event *ev, void *ud) {
   mode renders
   offscreen: `ui_app_inject` feeds events, `ui_app_read_pixels` reads the
   frame. The `ui` core alone needs no window or GPU (`tests/ui/ui_test.c`).
+
+## Images and forms
+
+```html
+<img src="avatars/night.png" style="width:128px;border-radius:50%">
+<form id="signup">
+  <input id="name" placeholder="Your name" maxlength="40">
+  <input id="pw" type="password">
+  <textarea id="bio" rows="4"></textarea>
+  <label><input id="news" type="checkbox" checked> Newsletter</label>
+  <input type="radio" name="theme" value="light" checked>
+  <input type="radio" name="theme" value="dark">
+  <button>Save</button>
+</form>
+```
+
+```c
+ui_on(u, "#signup", UI_EV_INPUT, on_typing, &model);   /* every edit */
+ui_on(u, "#signup", UI_EV_SUBMIT, on_save, &model);    /* button or Enter */
+
+static void on_save(ui *u, ui_event *ev, void *ud) {
+  const char *name = ui_value(u, dom_get_by_id(ui_document(u), "name"));
+  int news = ui_checked(u, dom_get_by_id(ui_document(u), "news"));
+  ...
+}
+ui_set_value(u, field, "Ada");                         /* no events */
+```
+
+- `<img src>` is read relative to the page's folder (PNG, JPEG, GIF, BMP,
+  TGA), decoded once and kept in an RGBA atlas at about the size it is
+  drawn, so a large photo shown small costs little. Images size like a
+  browser's: natural size, `width` / `height` attributes, CSS sizes and
+  min / max keep the aspect ratio; `border-radius` and `opacity` apply. A
+  frame that needs more than the atlas holds empties it and paints again.
+  Saving an image file reloads it (hot reload).
+- Form controls are drawn and edited by the ui: text fields (text,
+  password, email, ...), textareas (wrapping, Up / Down by line),
+  checkboxes, radio groups (same `name` in the same form), `<label>`
+  (`for=`, or wrapping the control), submit buttons. Editing: caret and
+  selection with the mouse or Shift+arrows, Ctrl for words, Home / End,
+  Ctrl+A / C / X / V (the system clipboard in a window), Backspace /
+  Delete, `maxlength`, `readonly`, `disabled`, `placeholder`.
+- `UI_EV_INPUT` fires on each edit, `UI_EV_CHANGE` when a checkbox or radio
+  is toggled or a changed text field loses focus (or Enter),
+  `UI_EV_SUBMIT` at the `<form>` on Enter in a text field or a click on its
+  submit button. `ui_prevent_default` in a click handler keeps a checkbox
+  as it was.
+- Values live in the ui, not the DOM (`ui_value`, `ui_set_value`); checked
+  state is the `checked` attribute, so `:checked` styles follow. Keep what
+  matters in your own state: values do not survive an HTML reload (the
+  profile example restores them in a `page_bind`).
+- Not yet: `<select>`, undo, IME composition, blinking caret, a radio
+  group as one Tab stop.
+- Layout knows replaced elements through `layout_set_replaced`: a size
+  callback (natural size, with or without an aspect ratio) and a paint
+  callback for the content box; the ui and `ui_app` install theirs.
 
 ## Concurrency
 

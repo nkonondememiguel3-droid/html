@@ -1,0 +1,119 @@
+/* profile - module 9 example: images and forms. */
+html { background: #eef1f6; }
+html.dark { background: #161a24; }
+* { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  min-height: 100vh;
+  font-family: "Segoe UI", sans-serif;
+  font-size: 15px;
+  color: #1f2430;
+}
+html.dark body { color: #e4e8f1; }
+
+header {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  padding: 14px 24px;
+  background: #2f5bea;
+  color: white;
+}
+h1 { margin: 0; font-size: 22px; }
+#status { margin: 0; padding: 4px 10px; border-radius: 6px; }
+#status.ok { background: #1f9d55; }
+#status.error { background: #d64545; }
+
+main {
+  display: flex;
+  gap: 20px;
+  padding: 20px 24px;
+  align-items: flex-start;
+}
+
+.card {
+  background: white;
+  border: 1px solid #d9dee8;
+  border-radius: 12px;
+  padding: 18px 20px;
+}
+html.dark .card { background: #222838; border-color: #333b50; }
+
+#preview { width: 260px; flex: none; text-align: center; }
+#avatar {
+  display: block;
+  width: 128px;
+  height: 128px;
+  margin: 0 auto 12px;
+  border: 4px solid #2f5bea;
+  border-radius: 50%;
+}
+#shown-name { margin: 0 0 4px; font-size: 20px; }
+#shown-email { margin: 0 0 10px; color: #5b6475; }
+#shown-bio { margin: 0 0 10px; font-style: italic; }
+html.dark #shown-email { color: #a9b1c4; }
+
+form { flex: 1; display: flex; flex-direction: column; }
+h3 { margin: 0 0 8px; font-size: 15px; }
+
+#gallery { display: flex; gap: 10px; margin-bottom: 6px; }
+.pick {
+  width: 56px;
+  height: 56px;
+  border: 3px solid transparent;
+  border-radius: 50%;
+  cursor: pointer;
+}
+.pick:hover { border-color: #b9c6f5; }
+.pick.chosen { border-color: #2f5bea; }
+.pick:focus { border-color: #f0a020; }
+
+label { margin-top: 8px; font-size: 13px; color: #5b6475; }
+html.dark label { color: #a9b1c4; }
+
+input, textarea {
+  width: 100%;
+  margin-top: 3px;
+  padding: 6px 8px;
+  border: 1px solid #c3cad8;
+  border-radius: 6px;
+  background: white;
+  color: #1f2430;
+  font-family: "Segoe UI", sans-serif;
+  font-size: 15px;
+}
+input:focus, textarea:focus { border-color: #2f5bea; }
+html.dark input, html.dark textarea {
+  background: #161a24;
+  border-color: #3a4358;
+  color: #e4e8f1;
+}
+
+.row { display: flex; align-items: center; margin-top: 12px; }
+.row label { margin: 0 16px 0 0; font-size: 14px; color: inherit; }
+input[type=checkbox], input[type=radio] {
+  width: auto;
+  margin: 0 6px 0 0;
+  padding: 0;
+  border: none;
+  background: transparent;
+}
+.legend { margin-right: 12px; font-size: 13px; color: #5b6475; }
+
+button {
+  margin-right: 14px;
+  padding: 8px 22px;
+  border: none;
+  border-radius: 6px;
+  background: #2f5bea;
+  color: white;
+  font-family: "Segoe UI", sans-serif;
+  font-size: 15px;
+  cursor: pointer;
+}
+button:hover { background: #2448c4; }
+button:active { background: #1c3aa0; }
+
+.hint { font-size: 13px; color: #7a8394; }
+footer { padding: 0 24px 20px; }

@@ -24,6 +24,19 @@
  * Focusable: elements with a tabindex (Tab order only for tabindex >= 0),
  * a[href], and button / input / select / textarea unless disabled.
  *
+ * Forms. <input> (text, password and the other text types; checkbox,
+ * radio; submit, button, reset) and <textarea> are drawn and edited by
+ * ui: typing, the caret and selection (mouse, Shift+arrows, Ctrl for
+ * words, Home / End, Ctrl+A), Backspace / Delete, Ctrl+C / X / V,
+ * maxlength, readonly, disabled, placeholder; textareas wrap and move by
+ * line with Up / Down. A click (or Space) toggles a checkbox, checks a
+ * radio (unchecking the others with its name in the same form) and
+ * follows a <label> (for=id, or the control inside it); a submit button,
+ * or Enter in a text field, fires UI_EV_SUBMIT at the form. Values live
+ * in ui, not in the DOM: read them with ui_value; checked state is the
+ * `checked` attribute (so :checked styles follow). <select> is not
+ * interactive yet; values do not survive an HTML reload.
+ *
  * Headless use (tests, tools): create a ui, call ui_update with a size,
  * feed it events with ui_handle. ui_app.h runs one in a window.
  *
@@ -70,6 +83,11 @@ typedef enum ui_event_type {
   UI_EV_FOCUS,          /* no bubbling */
   UI_EV_BLUR,           /* no bubbling */
   UI_EV_SCROLL,         /* to the element that scrolled (<html>: the page) */
+  UI_EV_INPUT,          /* bubbles; the user changed a text field */
+  UI_EV_CHANGE,         /* bubbles; a checkbox or radio toggled by the user,
+                           or a text field left (blur, Enter) changed */
+  UI_EV_SUBMIT,         /* bubbles; to a <form>: Enter in one of its text
+                           fields, or a click on its submit button */
   UI_EV_COUNT
 } ui_event_type;
 
@@ -138,6 +156,27 @@ dom_node *ui_hovered(const ui *ui); /* innermost element under the pointer */
 /* The page's own scroll position (scroll containers: layout_scroll_*). */
 float ui_scroll_y(const ui *ui);
 void ui_scroll_to(ui *ui, float y);
+
+/* A form control's value: the text of a text field or textarea, the
+ * value attribute of a checkbox or radio ("on" without one). NULL for
+ * other elements. Valid until the value changes or the element goes. */
+const char *ui_value(ui *ui, dom_node *element);
+/* Sets a text field's or textarea's value (the caret goes to the end);
+ * fires no event. */
+ui_status ui_set_value(ui *ui, dom_node *element, const char *utf8);
+int ui_checked(const ui *ui, const dom_node *element);
+/* Checks or unchecks a checkbox or radio (a radio's group follows);
+ * fires no event. */
+ui_status ui_set_checked(ui *ui, dom_node *element, int checked);
+
+/* Where Ctrl+C / X / V go. `get` returns a malloc'd UTF-8 string (or
+ * NULL); ui frees it. NULL: a clipboard inside ui (the default). */
+typedef struct ui_clipboard {
+  char *(*get)(void *userdata);
+  void (*set)(void *userdata, const char *utf8, size_t len);
+  void *userdata;
+} ui_clipboard;
+void ui_set_clipboard(ui *ui, const ui_clipboard *clipboard);
 
 /* The PLAT_CURSOR_* that the element under the pointer asks for. */
 int ui_cursor(const ui *ui);

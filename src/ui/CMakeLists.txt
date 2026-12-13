@@ -1,6 +1,6 @@
 # Interactive pages: DOM events from platform input, hover/active/focus,
 # scrolling (ui.h).
-add_library(ui_ui STATIC ui.c)
+add_library(ui_ui STATIC ui.c ui_forms.c textedit.c)
 ui_target_defaults(ui_ui)
 target_include_directories(ui_ui PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(ui_ui PUBLIC ui_page ui_platform ui_display_list)

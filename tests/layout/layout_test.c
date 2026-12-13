@@ -997,13 +997,14 @@ static int fake_size(void *ud, const dom_node *el, float *w, float *h) {
   if (len == 6 && memcmp(tag, "button", 6) == 0)
     return 0; /* not replaced: lays out its children */
   int img = len == 3 && memcmp(tag, "img", 3) == 0;
+  int input = len == 5 && memcmp(tag, "input", 5) == 0;
   const char *alt = dom_attr(el, "alt", &len);
   int iw = img ? 0 : -1, ih = iw; /* broken image: 0 x 0; others: none */
   if (alt != NULL)
     sscanf(alt, "w%dh%d", &iw, &ih);
   *w = (float)iw;
   *h = (float)ih;
-  return 1;
+  return input ? LAYOUT_REPLACED_NO_RATIO : LAYOUT_REPLACED;
 }
 
 static void fake_paint(void *ud, const dom_node *el, dl_list *list,
@@ -1083,6 +1084,19 @@ UT_TEST(replaced_without_natural_size) {
   ASSERT_NEAR(300, box("c").border_box.w); /* the CSS default object */
   ASSERT_NEAR(150, box("c").border_box.h);
   ASSERT_NEAR(12, box("d").border_box.h);
+  teardown();
+}
+
+UT_TEST(controls_have_no_aspect_ratio) {
+  setup("<div style='display:flex;flex-direction:column;width:300px'>"
+        "<input id=a alt=w100h20><img id=b alt=w100h20></div>"
+        "<input id=c alt=w100h20 style='width:50px'>",
+        NULL);
+  use_replaced();
+  ASSERT_NEAR(300, box("a").border_box.w); /* stretched */
+  ASSERT_NEAR(26, box("a").border_box.h); /* its own (+ UA padding, border) */
+  ASSERT_NEAR(60, box("b").border_box.h); /* an image keeps its ratio */
+  ASSERT_NEAR(26, box("c").border_box.h);
   teardown();
 }
 
@@ -1224,6 +1238,7 @@ int main(void) {
       UT_CASE(replaced_elements_take_their_natural_size),
       UT_CASE(replaced_sizes_respect_min_max_padding_and_borders),
       UT_CASE(replaced_without_natural_size),
+      UT_CASE(controls_have_no_aspect_ratio),
       UT_CASE(block_replaced_elements_do_not_stretch),
       UT_CASE(replaced_children_are_not_laid_out),
       UT_CASE(replaced_content_is_painted_by_the_handler),

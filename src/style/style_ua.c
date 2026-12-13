@@ -66,6 +66,13 @@ const char style_ua_css[] =
     "input, textarea, select { padding: 1px 2px; border: 2px inset #767676;\n"
     "  background-color: white; color: black; cursor: text }\n"
     "select { cursor: default }\n"
+    "input[type=hidden i] { display: none !important }\n"
+    "input[type=checkbox i], input[type=radio i] { padding: 0; border: none;\n"
+    "  background-color: transparent; margin: 3px 3px 3px 4px;\n"
+    "  cursor: default }\n"
+    "input[type=submit i], input[type=button i], input[type=reset i],\n"
+    "input[type=image i] { padding: 1px 6px; border: 2px outset #767676;\n"
+    "  background-color: #efefef; cursor: default }\n"
     "textarea { white-space: pre-wrap }\n"
     "button:disabled, input:disabled, select:disabled, textarea:disabled\n"
     "  { color: #6d6d6d; cursor: default }\n";

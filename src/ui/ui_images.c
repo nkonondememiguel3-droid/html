@@ -128,13 +128,13 @@ static int size_cb(void *ud, const dom_node *el, float *w, float *h) {
   *w = *h = 0; /* no image: only its attributes and CSS size it */
   char src[MAX_SRC];
   if (!src_of(el, src, sizeof src))
-    return 1;
+    return LAYOUT_REPLACED;
   entry *en = find(m, src, 1);
   if (en != NULL && en->ok) {
     *w = (float)en->img.width;
     *h = (float)en->img.height;
   }
-  return 1;
+  return LAYOUT_REPLACED;
 }
 
 static void paint_cb(void *ud, const dom_node *el, dl_list *list,

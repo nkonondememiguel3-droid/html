@@ -1,0 +1,67 @@
+<!doctype html>
+<html>
+<head>
+<title>profile</title>
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<header>
+  <h1>Your profile</h1>
+  <p id="status">Fill in the form and press Save.</p>
+</header>
+
+<main>
+  <section id="preview" class="card">
+    <img id="avatar" src="avatars/sunrise.png" alt="">
+    <h2 id="shown-name">Ada Lovelace</h2>
+    <p id="shown-email">ada@example.com</p>
+    <p id="shown-bio">Writes the first program.</p>
+    <p id="shown-news" class="hint">Gets the newsletter</p>
+  </section>
+
+  <form id="form" class="card">
+    <h3>Pick an avatar</h3>
+    <div id="gallery">
+      <img class="pick" tabindex="0" data-name="sunrise" src="avatars/sunrise.png" alt="">
+      <img class="pick" tabindex="0" data-name="ocean" src="avatars/ocean.png" alt="">
+      <img class="pick" tabindex="0" data-name="forest" src="avatars/forest.png" alt="">
+      <img class="pick" tabindex="0" data-name="night" src="avatars/night.png" alt="">
+      <img class="pick" tabindex="0" data-name="candy" src="avatars/candy.png" alt="">
+      <img class="pick" tabindex="0" data-name="rings" src="avatars/rings.png" alt="">
+    </div>
+
+    <label for="name">Name</label>
+    <input id="name" placeholder="Your name">
+    <label for="email">Email</label>
+    <input id="email" type="email" placeholder="you@example.com">
+    <label for="password">Password</label>
+    <input id="password" type="password" placeholder="at least 6 characters">
+    <label for="bio">About you</label>
+    <textarea id="bio" rows="4" placeholder="A few words"></textarea>
+
+    <div class="row">
+      <input id="news" type="checkbox">
+      <label for="news">Send me the newsletter</label>
+    </div>
+    <div class="row">
+      <span class="legend">Theme</span>
+      <input id="light" type="radio" name="theme" value="light">
+      <label for="light">Light</label>
+      <input id="dark" type="radio" name="theme" value="dark">
+      <label for="dark">Dark</label>
+    </div>
+    <div class="row">
+      <button id="save">Save</button>
+      <span id="count" class="hint">0 characters</span>
+    </div>
+  </form>
+</main>
+
+<footer class="hint">
+  Tab moves between the fields; Enter in a field saves. Ctrl+A, Ctrl+C,
+  Ctrl+X and Ctrl+V work in the text fields. Edit <b>app.css</b>,
+  <b>index.html</b> or an image in <b>avatars/</b> and save: the page
+  reloads and keeps what you typed.
+</footer>
+</body>
+</html>
