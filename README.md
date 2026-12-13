@@ -7,7 +7,10 @@ and a Vulkan 1.3 renderer draws it in a native window. Windows only for v1.
 
 - Visual Studio 2026 (MSVC) with the C++ desktop workload, CMake 3.28+
 - Vulkan SDK (validation layers are used in debug builds)
-- Third-party libraries are fetched by CMake and pinned: lexbor v3.0.1,
+- Optional: a JDK 22 or newer for the Java example (`java_notes`) and its
+  test; JAVA_HOME or the usual install folders are searched
+- Third-party libraries are fetched by CMake and pinned: lexbor v3.0.1
+  (with `cmake/patches/lexbor-3.0.1-oom.patch`, out-of-memory fixes),
   and for text FreeType 2.13.3, HarfBuzz 10.1.0, SheenBidi 2.8, libunibreak
   6.1 (archives checked by SHA-256 and cached in `.deps/`; the tests also
   fetch the DejaVu 2.37 fonts)
@@ -38,6 +41,8 @@ and a Vulkan 1.3 renderer draws it in a native window. Windows only for v1.
 ./scripts/run-example.ps1 profile                        # images and forms
 ./scripts/run-example.ps1 profile --selftest             # typing, clicks, submit, headless
 ./scripts/run-example.ps1 profile --screenshot p.ppm     # the self-test's last frame
+./scripts/run-example.ps1 java_notes                     # htmlui.dll driven from Java
+./scripts/run-example.ps1 java_notes --selftest          # the same, headless
 ./scripts/run-example.ps1 conc_pages -Config Release     # parallel layout of 400 pages
 ./scripts/run-example.ps1 conc_pages --pages 1000 --threads 4
 ```
@@ -49,6 +54,8 @@ Or with CMake directly: `cmake --preset msvc`, `cmake --build --preset debug`,
 
 | Path | What |
 | --- | --- |
+| `src/core/` | the allocator every part of the library uses, replaceable by an embedder (`ui_mem.h`) |
+| `src/embed/` | `htmlui.dll`: the whole library behind one frozen C ABI (`htmlui.h`, exports in `htmlui.def`) |
 | `src/dom/` | document tree over lexbor (`dom.h`, no lexbor types exposed): parsing, navigation, attributes, classes, id/class lookup, edits, dirty flags |
 | `src/style/` | CSS tokenizer, properties and shorthands, selectors, stylesheet parser, and the cascade engine (`style.h`): computed styles with incremental restyling |
 | `src/layout/` | box tree, block flow with margin collapsing, line breaking, inline-block, flexbox, positioning, paint order, hit testing (`layout.h`) |
@@ -75,6 +82,15 @@ each test. The ASan preset builds everything with `/fsanitize=address`, and the
 `asan_canary` test must crash, which proves the sanitizer is active. Vulkan
 tests run with `VK_LAYER_KHRONOS_validation` and synchronization validation,
 and fail on any validation error or warning.
+
+`mem_test` installs its own allocator before anything else runs and drives
+the whole pipeline: HTML, CSS, layout, real text (FreeType, HarfBuzz,
+SheenBidi, libunibreak), images, events, form editing and a CSS reload.
+It checks three things: every allocation goes through the hook (the debug
+CRT sees none); everything is given back; and with allocation 1, 2, 3, ...
+failing in turn (all of them, about 2,000 runs), nothing crashes and
+nothing leaks. That sweep found four bugs in lexbor's error paths, fixed
+by the pinned patch.
 
 ## Using the document tree
 
@@ -153,7 +169,8 @@ inline-block), flexbox (direction, wrap, grow/shrink/basis with min/max
 clamping, content-based minimum sizes, `justify-content`, `align-*`,
 `gap`, `order`, auto margins), `position` relative/absolute/fixed, overflow
 clipping, `z-index`, opacity, list markers, `direction` with bidi
-reordering per line. Text is measured through a callback
+reordering per line. As in browsers, the root's background (or body's, if
+the root has none) fills the whole window. Text is measured through a callback
 (`layout_set_measurer`); `text_layout.h` provides one with real fonts. Not yet:
 floats, tables, grid, baseline alignment in flex, `vertical-align`,
 scrolling containers, incremental relayout (each change relays out the
@@ -378,6 +395,62 @@ ui_set_value(u, field, "Ada");                         /* no events */
 - Layout knows replaced elements through `layout_set_replaced`: a size
   callback (natural size, with or without an aspect ratio) and a paint
   callback for the content box; the ui and `ui_app` install theirs.
+
+## Embedding: htmlui.dll
+
+The library also builds as one DLL with a frozen C ABI, for applications
+and for other languages (Java FFM, Python ctypes, C#, ...):
+
+```c
+#include "htmlui.h"           /* the one header; links htmlui.lib */
+
+static void on_save(ui *u, ui_event *ev, void *state) { ... }
+
+int main(void) {
+  ui_set_allocator(&my_allocator);       /* optional, before anything else */
+  if ((htmlui_version() >> 16) != HTMLUI_VERSION_MAJOR) return 1;
+  ui_app *app;
+  if (htmlui_open("ui/index.html", "My app", 900, 600, HTMLUI_HOT_RELOAD,
+                  &app) != UI_OK)
+    return 1;
+  ui_on(ui_app_ui(app), "#save", UI_EV_CLICK, on_save, &state);
+  ui_app_run(app);
+  ui_app_destroy(app);
+}
+```
+
+- **Frozen ABI, version 1.** What `htmlui.h` and the headers it includes
+  declare keeps its names, signatures, struct layouts and enum values
+  through 1.x; new functions may be added in minor versions.
+  `tests/embed/abi_test.c` holds the layout of every public struct and the
+  value of every public constant (`abi_golden.h`). It fails, naming the
+  field, if one moves, and it fails if a function declared in a public
+  header is not exported. It sees the library the way an application
+  does: it includes only `htmlui.h` and links only the DLL.
+- **Plain C, FFI-friendly.** Opaque handles, a `void *userdata` on every
+  callback, status codes, no `exit()`, nothing global but the allocator.
+  The `htmlui_*` helpers take and return handles and scalars only, so a
+  binding never builds a struct:
+  - `htmlui_open`, to open a page;
+  - `htmlui_by_id`, to find an element;
+  - `htmlui_event_*`, to read an event;
+  - `htmlui_text` / `htmlui_set_text`, for text;
+  - `htmlui_click`, `htmlui_type` and `htmlui_key`, to drive the UI from
+    tests or automation.
+- **Your allocator.** `ui_set_allocator` (before the first call that
+  allocates) routes every allocation through your functions: the
+  library's own and those of lexbor, FreeType, HarfBuzz, SheenBidi,
+  libunibreak and stb_image. Only the Vulkan driver keeps its own heap.
+  Strings the library returns are freed with `ui_mem_free`.
+- **Threads.** A `ui_app` belongs to the thread that opened it. Handlers
+  run on that thread, inside `ui_app_run` / `ui_app_step`. The allocator
+  must be thread-safe, because the thread pool and the file watcher use
+  it too.
+- **From Java.** `examples/java_notes` is a notes app whose logic is Java.
+  `HtmlUi.java` is a small binding over `java.lang.foreign` (JDK 22+): a
+  `MethodHandle` per function and one upcall stub for all handlers. A
+  Java exception never unwinds through C; it is rethrown once control is
+  back in Java.
 
 ## Concurrency
 

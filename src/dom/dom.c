@@ -11,6 +11,7 @@
  * id and class lookups use hash indexes built in one document-order walk
  * and dropped on any change that could affect them.
  */
+#include "ui_mem.h"
 #include "dom.h"
 #include "strmap.h"
 
@@ -85,7 +86,7 @@ static node_ext *ext_ensure(lxb_dom_node_t *n) {
     return n->user;
   dom_document *doc = doc_of(n);
   if (doc->free_ext == NULL) {
-    ext_block *b = calloc(1, sizeof *b); /* in_use = 0 everywhere */
+    ext_block *b = ui_mem_calloc(1, sizeof *b); /* in_use = 0 everywhere */
     if (b == NULL)
       return NULL;
     b->next = doc->blocks;
@@ -165,12 +166,12 @@ static void invalidate_index(dom_document *doc) { doc->index_valid = 0; }
 /* --- documents ---------------------------------------------------------- */
 
 static dom_status doc_create(dom_document **out) {
-  dom_document *doc = calloc(1, sizeof *doc);
+  dom_document *doc = ui_mem_calloc(1, sizeof *doc);
   if (doc == NULL)
     return DOM_ERR_NOMEM;
   doc->html = lxb_html_document_create();
   if (doc->html == NULL) {
-    free(doc);
+    ui_mem_free(doc);
     return DOM_ERR_NOMEM;
   }
   strmap_init(&doc->ids);
@@ -216,13 +217,13 @@ static FILE *open_utf8(const char *path) {
                               0);
   if (n <= 0)
     return NULL;
-  wchar_t *w = malloc((size_t)n * sizeof *w);
+  wchar_t *w = ui_mem_malloc((size_t)n * sizeof *w);
   if (w == NULL)
     return NULL;
   FILE *f = NULL;
   if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, w, n) > 0)
     f = _wfopen(w, L"rb");
-  free(w);
+  ui_mem_free(w);
   return f;
 #else
   return fopen(path, "rb");
@@ -242,11 +243,11 @@ dom_status dom_load_file(const char *path, dom_document **out) {
 
   /* Read in growing chunks: works for any stream and needs no size query. */
   size_t cap = 64 * 1024, len = 0;
-  char *buf = malloc(cap);
+  char *buf = ui_mem_malloc(cap);
   dom_status st = buf ? DOM_OK : DOM_ERR_NOMEM;
   while (st == DOM_OK) {
     if (len == cap) {
-      char *bigger = cap <= SIZE_MAX / 2 ? realloc(buf, cap * 2) : NULL;
+      char *bigger = cap <= SIZE_MAX / 2 ? ui_mem_realloc(buf, cap * 2) : NULL;
       if (bigger == NULL) {
         st = DOM_ERR_NOMEM;
         break;
@@ -265,7 +266,7 @@ dom_status dom_load_file(const char *path, dom_document **out) {
   fclose(f);
   if (st == DOM_OK)
     st = dom_parse(buf, len, out);
-  free(buf);
+  ui_mem_free(buf);
   return st;
 }
 
@@ -283,10 +284,10 @@ void dom_destroy(dom_document *doc) {
   strmap_free(&doc->classes);
   while (doc->blocks != NULL) {
     ext_block *next = doc->blocks->next;
-    free(doc->blocks);
+    ui_mem_free(doc->blocks);
     doc->blocks = next;
   }
-  free(doc);
+  ui_mem_free(doc);
 }
 
 dom_node *dom_root(const dom_document *doc) {
@@ -408,7 +409,7 @@ static int sb_append(strbuf *sb, const char *s, size_t n) {
     size_t cap = sb->cap ? sb->cap : 64;
     while (cap < sb->len + n + 1)
       cap = cap <= SIZE_MAX / 2 ? cap * 2 : SIZE_MAX;
-    char *b = realloc(sb->buf, cap);
+    char *b = ui_mem_realloc(sb->buf, cap);
     if (b == NULL)
       return 0;
     sb->buf = b;
@@ -438,7 +439,7 @@ dom_status dom_text_content(const dom_node *node, char **out, size_t *len) {
     size_t dl;
     const char *d = dom_data(n, &dl);
     if (!sb_append(&sb, d, dl)) {
-      free(sb.buf);
+      ui_mem_free(sb.buf);
       return DOM_ERR_NOMEM;
     }
   }
@@ -647,7 +648,7 @@ dom_status dom_add_class(dom_node *node, const char *cls) {
            (len == 0 || sb_append(&sb, " ", 1)) &&
            sb_append(&sb, cls, strlen(cls));
   dom_status st = ok ? dom_set_attr(node, "class", sb.buf) : DOM_ERR_NOMEM;
-  free(sb.buf);
+  ui_mem_free(sb.buf);
   return st;
 }
 
@@ -681,7 +682,7 @@ dom_status dom_remove_class(dom_node *node, const char *cls) {
   if (!c.failed)
     each_token(v, len, keep_token, &c);
   dom_status st = c.failed ? DOM_ERR_NOMEM : dom_set_attr(node, "class", sb.buf);
-  free(sb.buf);
+  ui_mem_free(sb.buf);
   return st;
 }
 
@@ -1007,7 +1008,7 @@ dom_status dom_serialize(const dom_node *node, dom_write_fn write,
   return st == LXB_STATUS_OK ? DOM_OK : DOM_ERR_NOMEM;
 }
 
-void dom_free(void *p) { free(p); }
+void dom_free(void *p) { ui_mem_free(p); }
 
 const char *dom_status_str(dom_status status) {
   switch (status) {

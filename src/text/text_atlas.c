@@ -4,6 +4,7 @@
  * Glyph sizes repeat a lot (one font size gives one height range), so
  * shelves waste little and allocation is O(shelves).
  */
+#include "ui_mem.h"
 #include "text_internal.h"
 
 #include <stdlib.h>
@@ -14,13 +15,13 @@
 text_status atlas_init(atlas *a, uint32_t size) {
   memset(a, 0, sizeof *a);
   a->size = size;
-  a->px = calloc((size_t)size * size, 1);
+  a->px = ui_mem_calloc((size_t)size * size, 1);
   return a->px ? TEXT_OK : TEXT_ERR_NOMEM;
 }
 
 void atlas_free(atlas *a) {
-  free(a->px);
-  free(a->shelves);
+  ui_mem_free(a->px);
+  ui_mem_free(a->shelves);
   memset(a, 0, sizeof *a);
 }
 
@@ -59,7 +60,7 @@ int atlas_alloc(atlas *a, uint32_t w, uint32_t h, uint32_t *x, uint32_t *y) {
     }
     if (a->nshelves == a->capshelves) {
       uint32_t cap = a->capshelves ? a->capshelves * 2 : 32;
-      shelf *p = realloc(a->shelves, cap * sizeof *p);
+      shelf *p = ui_mem_realloc(a->shelves, cap * sizeof *p);
       if (p == NULL)
         return 0;
       a->shelves = p;

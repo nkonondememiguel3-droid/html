@@ -7,6 +7,7 @@
  * so handlers may change the DOM freely. Layout is brought up to date
  * before every hit test, so a hit never returns a freed element.
  */
+#include "ui_mem.h"
 #include "ui_internal.h"
 
 #include "style.h"
@@ -28,7 +29,7 @@ static int grow(void **p, size_t *cap, size_t need, size_t size) {
   size_t n = *cap ? *cap * 2 : 8;
   while (n < need)
     n *= 2;
-  void *q = realloc(*p, n * size);
+  void *q = ui_mem_realloc(*p, n * size);
   if (q == NULL)
     return 0;
   *p = q;
@@ -133,7 +134,7 @@ static int dispatch(ui *u, ui_event *ev) {
     return 1;
   node_list path = {0};
   if (!path_of(ev->target, &path)) {
-    free(path.n);
+    ui_mem_free(path.n);
     return 0;
   }
   frame f = {u->frames, path.n, path.len, ev};
@@ -155,7 +156,7 @@ static int dispatch(ui *u, ui_event *ev) {
   ev->current = NULL;
   --u->dispatching;
   u->frames = f.outer;
-  free(path.n);
+  ui_mem_free(path.n);
   return 1;
 }
 
@@ -219,7 +220,7 @@ static int update_hover(ui *u) {
   dom_node *target = u->mouse_in ? hit(u, u->mx, u->my) : NULL;
   node_list now = {0};
   if (!path_of(target, &now)) {
-    free(now.n);
+    ui_mem_free(now.n);
     return 0;
   }
   node_list old = u->hover;
@@ -227,7 +228,7 @@ static int update_hover(ui *u) {
   for (size_t i = 0; same && i < now.len; ++i)
     same = old.n[i] == now.n[i];
   if (same) {
-    free(now.n);
+    ui_mem_free(now.n);
     return 0;
   }
   for (size_t i = 0; i < old.len; ++i)
@@ -252,7 +253,7 @@ static int update_hover(ui *u) {
       fire(u, UI_EV_MOUSE_ENTER, n);
   }
   u->frames = f.outer;
-  free(old.n);
+  ui_mem_free(old.n);
   return 1;
 }
 
@@ -354,7 +355,7 @@ static void tab(ui *u, int backwards) {
     if (ti < 0)
       continue;
     if (!grow((void **)&stops, &cap, n + 1, sizeof *stops)) {
-      free(stops);
+      ui_mem_free(stops);
       return;
     }
     stops[n].n = el;
@@ -363,7 +364,7 @@ static void tab(ui *u, int backwards) {
     ++n;
   }
   if (n == 0) {
-    free(stops);
+    ui_mem_free(stops);
     return;
   }
   qsort(stops, n, sizeof *stops, by_tab_order);
@@ -394,7 +395,7 @@ static void tab(ui *u, int backwards) {
   else
     next = at % n;
   dom_node *target = stops[next].n;
-  free(stops);
+  ui_mem_free(stops);
   ui_focus(u, target);
 }
 
@@ -719,7 +720,7 @@ ui_status ui_create(const char *html_path, const page_options *options,
   *out = NULL;
   if (html_path == NULL)
     return UI_ERR_INVALID_ARG;
-  ui *u = calloc(1, sizeof *u);
+  ui *u = ui_mem_calloc(1, sizeof *u);
   if (u == NULL)
     return UI_ERR_NOMEM;
   u->scale = 1;
@@ -740,7 +741,7 @@ ui_status ui_create(const char *html_path, const page_options *options,
   po.replaced = &rh;
   page_status ps = page_open(html_path, &po, &u->page);
   if (ps != PAGE_OK) {
-    free(u);
+    ui_mem_free(u);
     return ps == PAGE_ERR_NOMEM ? UI_ERR_NOMEM
            : ps == PAGE_ERR_IO  ? UI_ERR_IO
                                 : UI_ERR_INVALID_ARG;
@@ -758,10 +759,10 @@ void ui_destroy(ui *u) {
   forms_free(u);
   for (size_t i = 0; i < u->nh; ++i)
     style_selector_free(u->h[i].sel);
-  free(u->h);
-  free(u->hover.n);
-  free(u->active.n);
-  free(u);
+  ui_mem_free(u->h);
+  ui_mem_free(u->hover.n);
+  ui_mem_free(u->active.n);
+  ui_mem_free(u);
 }
 
 page *ui_page(const ui *u) { return u ? u->page : NULL; }

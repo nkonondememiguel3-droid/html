@@ -16,6 +16,7 @@
  * thread-safe. Bitmaps are packed in a fixed order afterwards, so the
  * atlas is the same with or without a pool.
  */
+#include "ui_mem.h"
 #include "text_internal.h"
 
 #include FT_OUTLINE_H
@@ -126,7 +127,7 @@ static int grow_bytes(void **p, size_t *cap, size_t need, size_t elem) {
   size_t c = *cap ? *cap * 2 : 64;
   while (c < need)
     c *= 2;
-  void *q = realloc(*p, c * elem);
+  void *q = ui_mem_realloc(*p, c * elem);
   if (q == NULL)
     return 0;
   *p = q;
@@ -157,7 +158,7 @@ static void ctx_free(raster_ctx *c) {
     if (c->lib)
       FT_Done_FreeType(c->lib);
   }
-  free(c->faces);
+  ui_mem_free(c->faces);
   memset(c, 0, sizeof *c);
 }
 
@@ -175,7 +176,7 @@ text_status text_create(const text_options *options, text_system **out) {
     return TEXT_ERR_INVALID_ARG;
   text_global_init();
 
-  text_system *ts = calloc(1, sizeof *ts);
+  text_system *ts = ui_mem_calloc(1, sizeof *ts);
   if (ts == NULL)
     return TEXT_ERR_NOMEM;
   text_status st = TEXT_ERR_NOMEM;
@@ -190,7 +191,7 @@ text_status text_create(const text_options *options, text_system **out) {
   if (!hb_buffer_allocation_successful(ts->buf))
     goto fail;
   ts->nctx = 1 + (o.pool ? conc_pool_threads(o.pool) : 0);
-  ts->ctx = calloc(ts->nctx, sizeof *ts->ctx);
+  ts->ctx = ui_mem_calloc(ts->nctx, sizeof *ts->ctx);
   if (ts->ctx == NULL)
     goto fail;
   ts->ctx[0].lib = ts->lib;
@@ -211,23 +212,23 @@ void text_destroy(text_system *ts) {
     return;
   for (uint32_t i = 0; ts->ctx && i < ts->nctx; ++i)
     ctx_free(&ts->ctx[i]);
-  free(ts->ctx);
+  ui_mem_free(ts->ctx);
   fonts_free(&ts->db);
   atlas_free(&ts->at);
   hb_buffer_destroy(ts->buf);
   if (ts->lib)
     FT_Done_FreeType(ts->lib);
-  free(ts->gmap);
-  free(ts->sent);
-  free(ts->smap);
-  free(ts->stext);
-  free(ts->sglyphs);
-  free(ts->cp);
-  free(ts->cpoff);
-  free(ts->cpface);
-  free(ts->cpscript);
-  free(ts->tmp);
-  free(ts);
+  ui_mem_free(ts->gmap);
+  ui_mem_free(ts->sent);
+  ui_mem_free(ts->smap);
+  ui_mem_free(ts->stext);
+  ui_mem_free(ts->sglyphs);
+  ui_mem_free(ts->cp);
+  ui_mem_free(ts->cpoff);
+  ui_mem_free(ts->cpface);
+  ui_mem_free(ts->cpscript);
+  ui_mem_free(ts->tmp);
+  ui_mem_free(ts);
 }
 
 text_status text_add_font_file(text_system *ts, const char *path) {
@@ -317,13 +318,13 @@ static text_status shape_uncached(text_system *ts, const char *utf8,
     return TEXT_ERR_NOMEM;
   size_t cap = ts->capcp;
   /* the other scratch arrays follow cp's capacity */
-  uint32_t *o = realloc(ts->cpoff, cap * sizeof *o);
+  uint32_t *o = ui_mem_realloc(ts->cpoff, cap * sizeof *o);
   if (o)
     ts->cpoff = o;
-  uint32_t *fa = realloc(ts->cpface, cap * sizeof *fa);
+  uint32_t *fa = ui_mem_realloc(ts->cpface, cap * sizeof *fa);
   if (fa)
     ts->cpface = fa;
-  hb_script_t *sc = realloc(ts->cpscript, cap * sizeof *sc);
+  hb_script_t *sc = ui_mem_realloc(ts->cpscript, cap * sizeof *sc);
   if (sc)
     ts->cpscript = sc;
   if (!o || !fa || !sc)
@@ -371,7 +372,7 @@ static text_status shape_uncached(text_system *ts, const char *utf8,
 
   /* segments in logical order; glyphs appended per segment */
   size_t nseg_max = n ? n : 1;
-  size_t *seg_from = malloc(nseg_max * 2 * sizeof *seg_from);
+  size_t *seg_from = ui_mem_malloc(nseg_max * 2 * sizeof *seg_from);
   if (seg_from == NULL)
     return TEXT_ERR_NOMEM;
   size_t *seg_glyphs = seg_from + nseg_max;
@@ -417,7 +418,7 @@ static text_status shape_uncached(text_system *ts, const char *utf8,
   }
   if (st == TEXT_OK && rtl && nseg > 1) {
     /* Visual order: right-to-left runs put the last segment first. */
-    text_glyph *copy = malloc(ts->ntmp * sizeof *copy);
+    text_glyph *copy = ui_mem_malloc(ts->ntmp * sizeof *copy);
     if (copy == NULL) {
       st = TEXT_ERR_NOMEM;
     } else {
@@ -428,10 +429,10 @@ static text_status shape_uncached(text_system *ts, const char *utf8,
         at += seg_glyphs[s];
       }
       memcpy(ts->tmp, copy, ts->ntmp * sizeof *copy);
-      free(copy);
+      ui_mem_free(copy);
     }
   }
-  free(seg_from);
+  ui_mem_free(seg_from);
   if (st != TEXT_OK)
     return st;
   /* letter-spacing after each cluster (grapheme), then the total */
@@ -458,10 +459,10 @@ static void shape_cache_clear(text_system *ts) {
 static int smap_insert(text_system *ts, uint64_t hash, uint32_t idx) {
   if ((ts->nsent + 1) * 2 > ts->scap) {
     uint32_t cap = ts->scap ? ts->scap * 2 : 1024;
-    uint32_t *m = calloc(cap, sizeof *m);
+    uint32_t *m = ui_mem_calloc(cap, sizeof *m);
     if (m == NULL)
       return 0;
-    free(ts->smap);
+    ui_mem_free(ts->smap);
     ts->smap = m;
     ts->scap = cap;
     for (uint32_t e = 0; e < ts->nsent; ++e) {
@@ -590,7 +591,7 @@ static gentry *gmap_find(text_system *ts, uint64_t key) {
 static gentry *gmap_insert(text_system *ts, uint64_t key) {
   if ((ts->gcount + 1) * 2 > ts->gcap) {
     uint32_t cap = ts->gcap ? ts->gcap * 2 : 1024;
-    gentry *m = calloc(cap, sizeof *m);
+    gentry *m = ui_mem_calloc(cap, sizeof *m);
     if (m == NULL)
       return NULL;
     for (uint32_t i = 0; i < ts->gcap; ++i) {
@@ -602,7 +603,7 @@ static gentry *gmap_insert(text_system *ts, uint64_t key) {
         j = (j + 1) & (cap - 1);
       m[j] = ts->gmap[i];
     }
-    free(ts->gmap);
+    ui_mem_free(ts->gmap);
     ts->gmap = m;
     ts->gcap = cap;
   }
@@ -639,7 +640,7 @@ static FT_Face ctx_face(raster_ctx *c, const font_db *db, uint32_t face) {
   if (!c->owns)
     return db->faces[face].ft;
   if (face >= c->nfaces) {
-    FT_Face *p = realloc(c->faces, db->nfaces * sizeof *p);
+    FT_Face *p = ui_mem_realloc(c->faces, db->nfaces * sizeof *p);
     if (p == NULL)
       return NULL;
     memset(p + c->nfaces, 0, (db->nfaces - c->nfaces) * sizeof *p);
@@ -677,7 +678,7 @@ static void raster(raster_ctx *c, const font_db *db, bitmap *b) {
   const FT_Bitmap *bm = &ft->glyph->bitmap;
   if (bm->width == 0 || bm->rows == 0 || bm->width > 4000 || bm->rows > 4000)
     return;
-  b->px = malloc((size_t)bm->width * bm->rows);
+  b->px = ui_mem_malloc((size_t)bm->width * bm->rows);
   if (b->px == NULL) {
     b->ok = 0;
     return;
@@ -750,7 +751,7 @@ text_status text_draw(text_system *ts, dl_list *list, const char *utf8,
       bitmap b = {key, NULL, 0, 0, 0, 0, 0};
       raster(&ts->ctx[0], &ts->db, &b);
       int ok = b.ok && store(ts, &b);
-      free(b.px);
+      ui_mem_free(b.px);
       if (!ok) {
         st = b.ok ? TEXT_ERR_ATLAS_FULL : TEXT_ERR_NOMEM;
         pen += g[i].x_advance;
@@ -830,11 +831,11 @@ text_status text_prepare(text_system *ts, const text_item *items,
   keyset set = {NULL, 64};
   while (set.cap < total * 2 + 2)
     set.cap *= 2;
-  set.slots = calloc(set.cap, sizeof *set.slots);
-  bitmap *all = calloc(total ? total : 1, sizeof *all);
+  set.slots = ui_mem_calloc(set.cap, sizeof *set.slots);
+  bitmap *all = ui_mem_calloc(total ? total : 1, sizeof *all);
   if (set.slots == NULL || all == NULL) {
-    free(set.slots);
-    free(all);
+    ui_mem_free(set.slots);
+    ui_mem_free(all);
     return TEXT_ERR_NOMEM;
   }
   size_t nall = 0, nmiss = 0;
@@ -859,9 +860,9 @@ text_status text_prepare(text_system *ts, const text_item *items,
       pen += g[k].x_advance;
     }
   }
-  free(set.slots);
+  ui_mem_free(set.slots);
   if (st != TEXT_OK) {
-    free(all);
+    ui_mem_free(all);
     return st;
   }
   /* 2. the missing ones first, at the front, sorted */
@@ -872,7 +873,7 @@ text_status text_prepare(text_system *ts, const text_item *items,
       all[i] = t;
     }
   if (nmiss == 0) {
-    free(all);
+    ui_mem_free(all);
     return TEXT_OK;
   }
   qsort(all, nmiss, sizeof *all, cmp_key);
@@ -900,8 +901,8 @@ text_status text_prepare(text_system *ts, const text_item *items,
         st = TEXT_ERR_ATLAS_FULL;
   }
   for (size_t i = 0; i < nall; ++i)
-    free(all[i].px);
-  free(all);
+    ui_mem_free(all[i].px);
+  ui_mem_free(all);
   return st;
 }
 

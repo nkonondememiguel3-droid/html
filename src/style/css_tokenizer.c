@@ -5,6 +5,7 @@
  * the purpose of name characters, which is exactly what the spec's
  * definition needs, so multi-byte sequences pass through untouched.
  */
+#include "ui_mem.h"
 #include "css_tokenizer.h"
 
 #include <math.h>
@@ -23,7 +24,7 @@ static char *chunk_alloc(css_tokens *t, size_t n) {
   css_chunk *c = t->chunks;
   if (c == NULL || c->cap - c->used < n) {
     size_t cap = n > 4096 ? n : 4096;
-    c = malloc(sizeof *c + cap);
+    c = ui_mem_malloc(sizeof *c + cap);
     if (c == NULL)
       return NULL;
     c->next = t->chunks;
@@ -37,10 +38,10 @@ static char *chunk_alloc(css_tokens *t, size_t n) {
 }
 
 void css_tokens_free(css_tokens *t) {
-  free(t->items);
+  ui_mem_free(t->items);
   while (t->chunks != NULL) {
     css_chunk *next = t->chunks->next;
-    free(t->chunks);
+    ui_mem_free(t->chunks);
     t->chunks = next;
   }
   memset(t, 0, sizeof *t);
@@ -143,7 +144,7 @@ static int vb_reserve(valbuf *v, size_t extra) {
   size_t cap = v->cap ? v->cap : 64;
   while (cap < v->len + extra)
     cap *= 2;
-  char *b = realloc(v->buf, cap);
+  char *b = ui_mem_realloc(v->buf, cap);
   if (b == NULL)
     return 0;
   v->buf = b;
@@ -338,7 +339,7 @@ static css_token *emit(lexer *L, css_token_type type, uint32_t line,
   css_tokens *t = L->out;
   if (t->count == t->capacity) {
     size_t cap = t->capacity ? t->capacity * 2 : 64;
-    css_token *items = realloc(t->items, cap * sizeof *items);
+    css_token *items = ui_mem_realloc(t->items, cap * sizeof *items);
     if (items == NULL) {
       L->failed = 1;
       return NULL;
@@ -660,7 +661,7 @@ int css_tokenize(const char *src, size_t len, css_tokens *out) {
         tok->delim = cp;
     }
   }
-  free(v.buf);
+  ui_mem_free(v.buf);
   if (!L.failed && emit(&L, CSS_TOK_EOF, L.line, L.col) != NULL)
     return 1;
   css_tokens_free(out);

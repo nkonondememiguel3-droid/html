@@ -1,6 +1,7 @@
 /*
  * text_layout.c - measurer, prepare and paint glue between text and layout.
  */
+#include "ui_mem.h"
 #include "text_layout.h"
 
 #include <math.h>
@@ -54,13 +55,13 @@ static int piece_is_rtl(const char *s, size_t len) {
   if (!may_be_rtl(s, len))
     return 0;
   uint8_t small[256], para = 0;
-  uint8_t *levels = len <= sizeof small ? small : malloc(len);
+  uint8_t *levels = len <= sizeof small ? small : ui_mem_malloc(len);
   if (levels == NULL)
     return 0;
   if (text_bidi_levels(s, len, -1, levels, &para) != TEXT_OK)
     para = 0;
   if (levels != small)
-    free(levels);
+    ui_mem_free(levels);
   return para & 1;
 }
 
@@ -115,8 +116,8 @@ text_status text_layout_prepare(text_layout *tl, const layout_engine *lay) {
   size_t n = layout_text_runs(lay, &runs);
   if (n == 0)
     return TEXT_OK;
-  text_item *items = malloc(n * sizeof *items);
-  text_font *fonts = malloc(n * sizeof *fonts);
+  text_item *items = ui_mem_malloc(n * sizeof *items);
+  text_font *fonts = ui_mem_malloc(n * sizeof *fonts);
   text_status st = TEXT_ERR_NOMEM;
   if (items != NULL && fonts != NULL) {
     for (size_t i = 0; i < n; ++i) {
@@ -129,8 +130,8 @@ text_status text_layout_prepare(text_layout *tl, const layout_engine *lay) {
     }
     st = text_prepare(tl->ts, items, n);
   }
-  free(items);
-  free(fonts);
+  ui_mem_free(items);
+  ui_mem_free(fonts);
   return st;
 }
 

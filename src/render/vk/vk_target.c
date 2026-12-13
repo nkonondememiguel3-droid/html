@@ -1,4 +1,5 @@
 /* Render targets (swapchain or offscreen image) and host-visible buffers. */
+#include "ui_mem.h"
 #include "render_vk_internal.h"
 #include "vk_choose.h"
 
@@ -73,9 +74,9 @@ static void destroy_images(render *r) {
     if (r->render_done)
       vkDestroySemaphore(r->device, r->render_done[i], NULL);
   }
-  free(r->images);
-  free(r->views);
-  free(r->render_done);
+  ui_mem_free(r->images);
+  ui_mem_free(r->views);
+  ui_mem_free(r->render_done);
   r->images = NULL;
   r->views = NULL;
   r->render_done = NULL;
@@ -83,13 +84,13 @@ static void destroy_images(render *r) {
 }
 
 static render_status alloc_image_arrays(render *r, uint32_t count) {
-  r->images = calloc(count, sizeof *r->images);
-  r->views = calloc(count, sizeof *r->views);
-  r->render_done = calloc(count, sizeof *r->render_done);
+  r->images = ui_mem_calloc(count, sizeof *r->images);
+  r->views = ui_mem_calloc(count, sizeof *r->views);
+  r->render_done = ui_mem_calloc(count, sizeof *r->render_done);
   if (r->images == NULL || r->views == NULL || r->render_done == NULL) {
-    free(r->images);
-    free(r->views);
-    free(r->render_done);
+    ui_mem_free(r->images);
+    ui_mem_free(r->views);
+    ui_mem_free(r->render_done);
     r->images = NULL;
     r->views = NULL;
     r->render_done = NULL;
@@ -196,11 +197,11 @@ render_status rvk_swapchain_create(render *r) {
                                                        &nm, NULL));
   if (nf == 0 || nm == 0)
     return RENDER_ERR_SURFACE;
-  VkSurfaceFormatKHR *formats = malloc(nf * sizeof *formats);
-  VkPresentModeKHR *modes = malloc(nm * sizeof *modes);
+  VkSurfaceFormatKHR *formats = ui_mem_malloc(nf * sizeof *formats);
+  VkPresentModeKHR *modes = ui_mem_malloc(nm * sizeof *modes);
   if (formats == NULL || modes == NULL) {
-    free(formats);
-    free(modes);
+    ui_mem_free(formats);
+    ui_mem_free(modes);
     return RENDER_ERR_NOMEM;
   }
   VkResult res1 = vkGetPhysicalDeviceSurfaceFormatsKHR(r->gpu, r->surface,
@@ -209,15 +210,15 @@ render_status rvk_swapchain_create(render *r) {
                                                             &nm, modes);
   if ((res1 != VK_SUCCESS && res1 != VK_INCOMPLETE) ||
       (res2 != VK_SUCCESS && res2 != VK_INCOMPLETE)) {
-    free(formats);
-    free(modes);
+    ui_mem_free(formats);
+    ui_mem_free(modes);
     return rvk_fail(r, res1 != VK_SUCCESS ? res1 : res2,
                     "query surface formats");
   }
   VkSurfaceFormatKHR surface_format = vkc_choose_surface_format(formats, nf);
   VkPresentModeKHR mode = vkc_choose_present_mode(modes, nm, r->vsync);
-  free(formats);
-  free(modes);
+  ui_mem_free(formats);
+  ui_mem_free(modes);
 
   VkCompositeAlphaFlagBitsKHR alpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
   if (!(caps.supportedCompositeAlpha & alpha)) {

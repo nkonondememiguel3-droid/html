@@ -13,6 +13,7 @@
  *
  * See vk_target.c for targets and buffers, vk_draw.c for the pipeline.
  */
+#include "ui_mem.h"
 #include "render_vk_internal.h"
 #include "vk_choose.h"
 
@@ -84,14 +85,14 @@ static int layer_available(const char *name) {
   uint32_t n = 0;
   if (vkEnumerateInstanceLayerProperties(&n, NULL) != VK_SUCCESS || n == 0)
     return 0;
-  VkLayerProperties *props = malloc(n * sizeof *props);
+  VkLayerProperties *props = ui_mem_malloc(n * sizeof *props);
   if (props == NULL)
     return 0;
   int found = 0;
   if (vkEnumerateInstanceLayerProperties(&n, props) == VK_SUCCESS)
     for (uint32_t i = 0; i < n && !found; ++i)
       found = strcmp(props[i].layerName, name) == 0;
-  free(props);
+  ui_mem_free(props);
   return found;
 }
 
@@ -100,14 +101,14 @@ static int instance_ext_available(const char *layer, const char *name) {
   if (vkEnumerateInstanceExtensionProperties(layer, &n, NULL) != VK_SUCCESS ||
       n == 0)
     return 0;
-  VkExtensionProperties *props = malloc(n * sizeof *props);
+  VkExtensionProperties *props = ui_mem_malloc(n * sizeof *props);
   if (props == NULL)
     return 0;
   int found = 0;
   if (vkEnumerateInstanceExtensionProperties(layer, &n, props) == VK_SUCCESS)
     for (uint32_t i = 0; i < n && !found; ++i)
       found = strcmp(props[i].extensionName, name) == 0;
-  free(props);
+  ui_mem_free(props);
   return found;
 }
 
@@ -129,7 +130,7 @@ static render_status create_instance(render *r, const render_desc *d) {
                         VALIDATION_LAYER, VK_EXT_LAYER_SETTINGS_EXTENSION_NAME);
 
   uint32_t want = r->headless ? 0 : d->instance_extension_count;
-  const char **exts = malloc((want + 2) * sizeof *exts);
+  const char **exts = ui_mem_malloc((want + 2) * sizeof *exts);
   if (exts == NULL)
     return RENDER_ERR_NOMEM;
   uint32_t ext_count = 0;
@@ -183,7 +184,7 @@ static render_status create_instance(render *r, const render_desc *d) {
       .ppEnabledExtensionNames = exts,
   };
   VkResult res = vkCreateInstance(&info, NULL, &r->instance);
-  free(exts);
+  ui_mem_free(exts);
   if (res == VK_ERROR_INCOMPATIBLE_DRIVER ||
       res == VK_ERROR_LAYER_NOT_PRESENT ||
       res == VK_ERROR_EXTENSION_NOT_PRESENT) {
@@ -215,7 +216,7 @@ static int device_has_extension(VkPhysicalDevice gpu, const char *name) {
   uint32_t n = 0;
   if (vkEnumerateDeviceExtensionProperties(gpu, NULL, &n, NULL) != VK_SUCCESS)
     return 0;
-  VkExtensionProperties *props = malloc((n ? n : 1) * sizeof *props);
+  VkExtensionProperties *props = ui_mem_malloc((n ? n : 1) * sizeof *props);
   if (props == NULL)
     return 0;
   int found = 0;
@@ -223,7 +224,7 @@ static int device_has_extension(VkPhysicalDevice gpu, const char *name) {
       VK_SUCCESS)
     for (uint32_t i = 0; i < n && !found; ++i)
       found = strcmp(props[i].extensionName, name) == 0;
-  free(props);
+  ui_mem_free(props);
   return found;
 }
 
@@ -234,8 +235,8 @@ static int find_queues(render *r, VkPhysicalDevice gpu, uint32_t *graphics,
   vkGetPhysicalDeviceQueueFamilyProperties(gpu, &n, NULL);
   if (n == 0)
     return 0;
-  VkQueueFamilyProperties *fams = malloc(n * sizeof *fams);
-  VkBool32 *can_present = calloc(n, sizeof *can_present);
+  VkQueueFamilyProperties *fams = ui_mem_malloc(n * sizeof *fams);
+  VkBool32 *can_present = ui_mem_calloc(n, sizeof *can_present);
   int ok = 0;
   if (fams != NULL && can_present != NULL) {
     vkGetPhysicalDeviceQueueFamilyProperties(gpu, &n, fams);
@@ -249,8 +250,8 @@ static int find_queues(render *r, VkPhysicalDevice gpu, uint32_t *graphics,
     *graphics = vkc_choose_queue_family(fams, can_present, n, present);
     ok = *graphics != VKC_NO_QUEUE;
   }
-  free(fams);
-  free(can_present);
+  ui_mem_free(fams);
+  ui_mem_free(can_present);
   return ok;
 }
 
@@ -259,12 +260,12 @@ static render_status pick_device(render *r) {
   RVK_TRY(r, vkEnumeratePhysicalDevices(r->instance, &n, NULL));
   if (n == 0)
     return RENDER_ERR_NO_DEVICE;
-  VkPhysicalDevice *gpus = malloc(n * sizeof *gpus);
+  VkPhysicalDevice *gpus = ui_mem_malloc(n * sizeof *gpus);
   if (gpus == NULL)
     return RENDER_ERR_NOMEM;
   VkResult res = vkEnumeratePhysicalDevices(r->instance, &n, gpus);
   if (res != VK_SUCCESS && res != VK_INCOMPLETE) {
-    free(gpus);
+    ui_mem_free(gpus);
     return rvk_fail(r, res, "vkEnumeratePhysicalDevices");
   }
 
@@ -300,7 +301,7 @@ static render_status pick_device(render *r) {
                props.deviceName);
     }
   }
-  free(gpus);
+  ui_mem_free(gpus);
   if (best_score == 0)
     return RENDER_ERR_NO_DEVICE;
   vkGetPhysicalDeviceMemoryProperties(r->gpu, &r->mem_props);
@@ -387,7 +388,7 @@ render_status render_create(const render_desc *desc, render **out) {
                    desc->instance_extensions == NULL)))
     return RENDER_ERR_INVALID_ARG;
 
-  render *r = calloc(1, sizeof *r);
+  render *r = ui_mem_calloc(1, sizeof *r);
   if (r == NULL)
     return RENDER_ERR_NOMEM;
   r->create_surface = desc->create_surface;
@@ -468,7 +469,7 @@ void render_destroy(render *r) {
     vkDestroyInstance(r->instance, NULL);
   }
   dl_instances_free(&r->pending);
-  free(r);
+  ui_mem_free(r);
 }
 
 void render_notify_resize(render *r) {

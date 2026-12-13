@@ -6,6 +6,7 @@
  * the first time its family is asked for, either directly or while
  * looking for a fallback.
  */
+#include "ui_mem.h"
 #include "text_internal.h"
 
 #include FT_TRUETYPE_TABLES_H
@@ -25,7 +26,7 @@
 /* --- small helpers ------------------------------------------------------ */
 
 static char *dup_str(const char *s, size_t n) {
-  char *d = malloc(n + 1);
+  char *d = ui_mem_malloc(n + 1);
   if (d != NULL) {
     memcpy(d, s, n);
     d[n] = '\0';
@@ -39,7 +40,7 @@ static int grow(void **p, uint32_t *cap, uint32_t need, size_t elem) {
   uint32_t c = *cap ? *cap * 2 : 16;
   while (c < need)
     c *= 2;
-  void *q = realloc(*p, (size_t)c * elem);
+  void *q = ui_mem_realloc(*p, (size_t)c * elem);
   if (q == NULL)
     return 0;
   *p = q;
@@ -56,7 +57,7 @@ static int ieq(const char *a, const char *b) {
 
 static char *utf8_from_wide(const wchar_t *w, int n) {
   int len = WideCharToMultiByte(CP_UTF8, 0, w, n, NULL, 0, NULL, NULL);
-  char *s = malloc((size_t)len + 1);
+  char *s = ui_mem_malloc((size_t)len + 1);
   if (s == NULL)
     return NULL;
   WideCharToMultiByte(CP_UTF8, 0, w, n, s, len, NULL, NULL);
@@ -77,13 +78,13 @@ static int file_exists(const char *path) {
 /* UTF-16BE name record to UTF-8. */
 static char *name_to_utf8(const FT_SfntName *n) {
   int count = (int)(n->string_len / 2);
-  wchar_t *w = malloc(((size_t)count + 1) * sizeof *w);
+  wchar_t *w = ui_mem_malloc(((size_t)count + 1) * sizeof *w);
   if (w == NULL)
     return NULL;
   for (int i = 0; i < count; ++i)
     w[i] = (wchar_t)(n->string[2 * i] << 8 | n->string[2 * i + 1]);
   char *s = utf8_from_wide(w, count);
-  free(w);
+  ui_mem_free(w);
   return s;
 }
 
@@ -109,7 +110,7 @@ static char *family_name(FT_Face ft) {
     if (rank > best_rank) {
       char *s = name_to_utf8(&nm);
       if (s != NULL) {
-        free(best);
+        ui_mem_free(best);
         best = s;
         best_rank = rank;
       }
@@ -199,7 +200,7 @@ text_status fonts_add_file(font_db *db, FT_Library lib, const char *path,
     f.hb = hb_font_create(hbf_all);
     hb_face_destroy(hbf_all); /* the font keeps a reference */
     if (f.family == NULL || f.hb == NULL) {
-      free(f.family);
+      ui_mem_free(f.family);
       hb_font_destroy(f.hb);
       FT_Done_Face(f.ft);
       continue;
@@ -251,8 +252,8 @@ static void catalogue_key(font_db *db, HKEY root, const wchar_t *fonts_dir) {
     char *p8 = utf8_from_wide(full, -1);
     if (n8 == NULL || p8 == NULL ||
         !grow((void **)&db->sys, &cap, db->nsys + 1, sizeof *db->sys)) {
-      free(n8);
-      free(p8);
+      ui_mem_free(n8);
+      ui_mem_free(p8);
       continue;
     }
     for (char *c = n8; *c; ++c)
@@ -275,7 +276,7 @@ static void load_system_family(font_db *db, FT_Library lib,
   char *copy = dup_str(family, strlen(family));
   if (copy == NULL || !grow((void **)&db->searched, &db->capsearched,
                             db->nsearched + 1, sizeof *db->searched)) {
-    free(copy);
+    ui_mem_free(copy);
     return;
   }
   db->searched[db->nsearched++] = copy;
@@ -317,29 +318,29 @@ void fonts_free(font_db *db) {
   for (uint32_t i = 0; i < db->nfaces; ++i) {
     hb_font_destroy(db->faces[i].hb);
     FT_Done_Face(db->faces[i].ft);
-    free(db->faces[i].family);
+    ui_mem_free(db->faces[i].family);
   }
   for (uint32_t i = 0; i < db->nfiles; ++i) {
     hb_blob_destroy(db->files[i].blob);
-    free(db->files[i].path);
+    ui_mem_free(db->files[i].path);
   }
   for (uint32_t i = 0; i < db->nchains; ++i) {
-    free(db->chains[i].key);
-    free(db->chains[i].faces);
+    ui_mem_free(db->chains[i].key);
+    ui_mem_free(db->chains[i].faces);
   }
   for (uint32_t i = 0; i < db->nsys; ++i) {
-    free(db->sys[i].name);
-    free(db->sys[i].path);
+    ui_mem_free(db->sys[i].name);
+    ui_mem_free(db->sys[i].path);
   }
   for (uint32_t i = 0; i < db->nsearched; ++i)
-    free(db->searched[i]);
-  free(db->faces);
-  free(db->files);
-  free(db->chains);
-  free(db->sys);
-  free(db->searched);
-  free(db->fb_keys);
-  free(db->fb_vals);
+    ui_mem_free(db->searched[i]);
+  ui_mem_free(db->faces);
+  ui_mem_free(db->files);
+  ui_mem_free(db->chains);
+  ui_mem_free(db->sys);
+  ui_mem_free(db->searched);
+  ui_mem_free(db->fb_keys);
+  ui_mem_free(db->fb_vals);
   memset(db, 0, sizeof *db);
 }
 
@@ -516,8 +517,8 @@ const chain *fonts_chain(font_db *db, FT_Library lib, const char *families,
   }
   if (c.key == NULL || !grow((void **)&db->chains, &db->capchains,
                              db->nchains + 1, sizeof *db->chains)) {
-    free(c.key);
-    free(c.faces);
+    ui_mem_free(c.key);
+    ui_mem_free(c.faces);
     return NULL;
   }
   db->chains[db->nchains++] = c;
@@ -545,11 +546,11 @@ static uint32_t fb_get(const font_db *db, uint64_t key) {
 static void fb_put(font_db *db, uint64_t key, uint32_t val) {
   if ((db->fb_count + 1) * 2 > db->fb_cap) {
     uint32_t cap = db->fb_cap ? db->fb_cap * 2 : 256;
-    uint64_t *k = calloc(cap, sizeof *k);
-    uint32_t *v = calloc(cap, sizeof *v);
+    uint64_t *k = ui_mem_calloc(cap, sizeof *k);
+    uint32_t *v = ui_mem_calloc(cap, sizeof *v);
     if (k == NULL || v == NULL) {
-      free(k);
-      free(v);
+      ui_mem_free(k);
+      ui_mem_free(v);
       return; /* only a cache */
     }
     uint64_t *ok = db->fb_keys;
@@ -561,8 +562,8 @@ static void fb_put(font_db *db, uint64_t key, uint32_t val) {
     for (uint32_t i = 0; i < ocap; ++i)
       if (ov[i])
         fb_put(db, ok[i], ov[i]);
-    free(ok);
-    free(ov);
+    ui_mem_free(ok);
+    ui_mem_free(ov);
   }
   uint32_t mask = db->fb_cap - 1;
   uint32_t i = (uint32_t)(key * 0x9E3779B97F4A7C15ull >> 40) & mask;

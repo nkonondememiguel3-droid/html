@@ -1,6 +1,7 @@
 /*
  * ui_images.c - see ui_images.h.
  */
+#include "ui_mem.h"
 #include "ui_images.h"
 
 #include "dom.h"
@@ -67,7 +68,7 @@ static void load(ui_images *m, entry *en) {
 
 static char *dup_str(const char *s) {
   size_t n = strlen(s) + 1;
-  char *d = malloc(n);
+  char *d = ui_mem_malloc(n);
   if (d != NULL)
     memcpy(d, s, n);
   return d;
@@ -94,7 +95,7 @@ static entry *find(ui_images *m, const char *src, int create) {
     return NULL;
   if (m->n == m->cap) {
     size_t cap = m->cap ? m->cap * 2 : 8;
-    entry *e = realloc(m->e, cap * sizeof *e);
+    entry *e = ui_mem_realloc(m->e, cap * sizeof *e);
     if (e == NULL)
       return NULL;
     m->e = e;
@@ -105,8 +106,8 @@ static entry *find(ui_images *m, const char *src, int create) {
   en->key = dup_str(key);
   en->src = dup_str(src);
   if (en->key == NULL || en->src == NULL) {
-    free(en->key);
-    free(en->src);
+    ui_mem_free(en->key);
+    ui_mem_free(en->src);
     return NULL;
   }
   en->id = ++m->next_id;
@@ -170,7 +171,7 @@ static void paint_cb(void *ud, const dom_node *el, dl_list *list,
     } else {
       image copy = en->img;
       size_t bytes = (size_t)copy.width * copy.height * 4;
-      copy.rgba = malloc(bytes);
+      copy.rgba = ui_mem_malloc(bytes);
       if (copy.rgba == NULL)
         return;
       memcpy(copy.rgba, en->img.rgba, bytes);
@@ -194,7 +195,7 @@ static void paint_cb(void *ud, const dom_node *el, dl_list *list,
 ui_images *ui_images_create(const char *folder, uint32_t atlas_size) {
   if (folder == NULL || atlas_size < 16)
     return NULL;
-  ui_images *m = calloc(1, sizeof *m);
+  ui_images *m = ui_mem_calloc(1, sizeof *m);
   if (m == NULL)
     return NULL;
   m->folder = dup_str(folder);
@@ -212,13 +213,13 @@ void ui_images_destroy(ui_images *m) {
     return;
   for (size_t i = 0; i < m->n; ++i) {
     image_free(&m->e[i].img);
-    free(m->e[i].key);
-    free(m->e[i].src);
+    ui_mem_free(m->e[i].key);
+    ui_mem_free(m->e[i].src);
   }
-  free(m->e);
+  ui_mem_free(m->e);
   image_atlas_destroy(m->atlas);
-  free(m->folder);
-  free(m);
+  ui_mem_free(m->folder);
+  ui_mem_free(m);
 }
 
 void ui_images_handler(ui_images *m, layout_replaced_handler *out) {

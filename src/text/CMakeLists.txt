@@ -61,6 +61,16 @@ if(MSVC)
   endforeach()
 endif()
 
+# Every allocation goes through ui_mem (the embedder's allocator): the C
+# libraries by a force-included header, HarfBuzz by its own hooks.
+foreach(t freetype sheenbidi unibreak)
+  ui_redirect_allocations(${t})
+endforeach()
+target_compile_definitions(harfbuzz PRIVATE
+  hb_malloc_impl=ui_mem_malloc hb_calloc_impl=ui_mem_calloc
+  hb_realloc_impl=ui_mem_realloc hb_free_impl=ui_mem_free)
+target_include_directories(harfbuzz PRIVATE ${CMAKE_SOURCE_DIR}/src/core/include)
+
 # --- our text library ----------------------------------------------------
 add_library(ui_text STATIC text.c text_fonts.c text_atlas.c text_unicode.c)
 ui_target_defaults(ui_text)

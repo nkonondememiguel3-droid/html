@@ -1,0 +1,67 @@
+diff --git a/source/lexbor/dom/interfaces/document.c b/source/lexbor/dom/interfaces/document.c
+index 8e7e234..f9c4121 100644
+--- a/source/lexbor/dom/interfaces/document.c
++++ b/source/lexbor/dom/interfaces/document.c
+@@ -185,12 +185,15 @@ lxb_dom_document_init(lxb_dom_document_t *document, lxb_dom_document_t *owner,
+ 
+ failed:
+ 
+-    lexbor_mraw_destroy(document->mraw, true);
+-    lexbor_mraw_destroy(document->text, true);
+-    lexbor_hash_destroy(document->tags, true);
+-    lexbor_hash_destroy(document->ns, true);
+-    lexbor_hash_destroy(document->attrs, true);
+-    lexbor_hash_destroy(document->prefix, true);
++    document->mraw = lexbor_mraw_destroy(document->mraw, true);
++    document->text = lexbor_mraw_destroy(document->text, true);
++    document->tags = lexbor_hash_destroy(document->tags, true);
++    document->ns = lexbor_hash_destroy(document->ns, true);
++    document->attrs = lexbor_hash_destroy(document->attrs, true);
++    document->prefix = lexbor_hash_destroy(document->prefix, true);
++
++    /* the caller destroys the document: it owns itself, with nothing */
++    node->owner_document = document;
+ 
+     return LXB_STATUS_ERROR;
+ }
+diff --git a/source/lexbor/html/interfaces/document.c b/source/lexbor/html/interfaces/document.c
+index 4cf4425..05b0681 100644
+--- a/source/lexbor/html/interfaces/document.c
++++ b/source/lexbor/html/interfaces/document.c
+@@ -317,7 +317,7 @@ lxb_html_document_parser_prepare(lxb_html_document_t *document)
+         status = lxb_html_parser_init(doc->parser);
+ 
+         if (status != LXB_STATUS_OK) {
+-            lxb_html_parser_destroy(doc->parser);
++            doc->parser = lxb_html_parser_destroy(doc->parser);
+             return status;
+         }
+ 
+diff --git a/source/lexbor/html/tokenizer.c b/source/lexbor/html/tokenizer.c
+index 22b88ed..551ea81 100644
+--- a/source/lexbor/html/tokenizer.c
++++ b/source/lexbor/html/tokenizer.c
+@@ -51,6 +51,9 @@ lxb_html_tokenizer_init(lxb_html_tokenizer_t *tkz)
+         return LXB_STATUS_ERROR_OBJECT_IS_NULL;
+     }
+ 
++    /* owned from the start, so a failed init is undone by unref */
++    tkz->ref_count = 1;
++
+     /* mraw for templary strings or structures */
+     tkz->mraw = lexbor_mraw_create();
+     status = lexbor_mraw_init(tkz->mraw, 1024);
+diff --git a/source/lexbor/html/tree.c b/source/lexbor/html/tree.c
+index fb3eda9..aeda244 100644
+--- a/source/lexbor/html/tree.c
++++ b/source/lexbor/html/tree.c
+@@ -61,6 +61,9 @@ lxb_html_tree_init(lxb_html_tree_t *tree, lxb_html_tokenizer_t *tkz)
+         return LXB_STATUS_ERROR_WRONG_ARGS;
+     }
+ 
++    /* owned from the start, so a failed init is undone by unref */
++    tree->ref_count = 1;
++
+     lxb_status_t status;
+ 
+     /* Stack of open elements */

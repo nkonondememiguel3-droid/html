@@ -9,6 +9,7 @@
  * freed with its element (forms_forget, from the style release
  * listener). Checked state is the `checked` attribute.
  */
+#include "ui_mem.h"
 #include "ui_internal.h"
 
 #include <math.h>
@@ -142,7 +143,7 @@ static control *find(const ui *u, const dom_node *el) {
 }
 
 static char *dup_n(const char *s, size_t n) {
-  char *d = malloc(n + 1);
+  char *d = ui_mem_malloc(n + 1);
   if (d != NULL) {
     memcpy(d, s, n);
     d[n] = '\0';
@@ -160,7 +161,7 @@ static control *get(ui *u, dom_node *el) {
     return NULL;
   if (u->ncontrols == u->capcontrols) {
     size_t cap = u->capcontrols ? u->capcontrols * 2 : 8;
-    control *n = realloc(u->controls, cap * sizeof *n);
+    control *n = ui_mem_realloc(u->controls, cap * sizeof *n);
     if (n == NULL)
       return NULL;
     u->controls = n;
@@ -182,7 +183,7 @@ static control *get(ui *u, dom_node *el) {
     size_t len = 0;
     ok = dom_text_content(el, &text, &len) == DOM_OK &&
          te_set(&c->ed, text ? text : "", text ? len : 0);
-    free(text);
+    ui_mem_free(text);
     c->ed.max_chars = (size_t)positive_attr(el, "maxlength", 0);
   } else if (k == C_CHECK || k == C_RADIO) {
     size_t len = 0;
@@ -192,7 +193,7 @@ static control *get(ui *u, dom_node *el) {
   }
   if (!ok) {
     te_free(&c->ed);
-    free(c->value);
+    ui_mem_free(c->value);
     return NULL;
   }
   ++u->ncontrols;
@@ -201,8 +202,8 @@ static control *get(ui *u, dom_node *el) {
 
 static void drop(control *c) {
   te_free(&c->ed);
-  free(c->at_focus);
-  free(c->value);
+  ui_mem_free(c->at_focus);
+  ui_mem_free(c->value);
 }
 
 void forms_forget(ui *u, const dom_node *el) {
@@ -224,10 +225,10 @@ void forms_clear(ui *u) {
 
 void forms_free(ui *u) {
   forms_clear(u);
-  free(u->controls);
+  ui_mem_free(u->controls);
   u->controls = NULL;
   u->capcontrols = 0;
-  free(u->clip);
+  ui_mem_free(u->clip);
   u->clip = NULL;
 }
 
@@ -294,7 +295,7 @@ static size_t wrap(const control *c, const metrics *mt, float width,
                    line **out) {
   const char *t = c->ed.text;
   size_t len = c->ed.len, n = 0, cap = 8;
-  line *ls = malloc(cap * sizeof *ls);
+  line *ls = ui_mem_malloc(cap * sizeof *ls);
   if (ls == NULL)
     return 0;
   size_t pos = 0;
@@ -339,9 +340,9 @@ static size_t wrap(const control *c, const metrics *mt, float width,
       }
       if (n == cap) {
         cap *= 2;
-        line *g = realloc(ls, cap * sizeof *g);
+        line *g = ui_mem_realloc(ls, cap * sizeof *g);
         if (g == NULL) {
-          free(ls);
+          ui_mem_free(ls);
           return 0;
         }
         ls = g;
@@ -358,9 +359,9 @@ static size_t wrap(const control *c, const metrics *mt, float width,
     pos = pend + 1;
     if (pos == len) { /* a final '\n': an empty last line */
       if (n == cap) {
-        line *g = realloc(ls, (cap + 1) * sizeof *g);
+        line *g = ui_mem_realloc(ls, (cap + 1) * sizeof *g);
         if (g == NULL) {
-          free(ls);
+          ui_mem_free(ls);
           return 0;
         }
         ls = g;
@@ -443,7 +444,7 @@ static void reveal(ui *u, control *c) {
     c->sy = max;
   if (c->sy < 0)
     c->sy = 0;
-  free(ls);
+  ui_mem_free(ls);
 }
 
 /* The text position under the pointer (viewport CSS px). */
@@ -463,7 +464,7 @@ static size_t position_at(ui *u, control *c, float vx, float vy) {
   float fi = floorf(y / mt.lh);
   size_t i = fi < 0 ? 0 : fi >= (float)n ? n - 1 : (size_t)fi;
   size_t p = nearest(c, &mt, ls[i].start, ls[i].end, x);
-  free(ls);
+  ui_mem_free(ls);
   return p;
 }
 
@@ -486,7 +487,7 @@ static void commit(ui *u, control *c) {
   char *now = dup_n(c->ed.text, c->ed.len);
   if (now == NULL)
     return;
-  free(c->at_focus);
+  ui_mem_free(c->at_focus);
   c->at_focus = now;
   ui__fire(u, UI_EV_CHANGE, c->el);
 }
@@ -498,14 +499,14 @@ void forms_focus_moved(ui *u, dom_node *from, dom_node *to) {
     commit(u, c);
     c = find(u, el); /* handlers may have changed the controls */
     if (c != NULL) {
-      free(c->at_focus);
+      ui_mem_free(c->at_focus);
       c->at_focus = NULL;
       c->ed.anchor = c->ed.caret;
     }
   }
   c = to ? get(u, to) : NULL;
   if (c != NULL && is_text(c->kind)) {
-    free(c->at_focus);
+    ui_mem_free(c->at_focus);
     c->at_focus = dup_n(c->ed.text, c->ed.len);
   }
 }
@@ -619,7 +620,7 @@ static void copy(ui *u, control *c) {
   }
   char *s = dup_n(c->ed.text + a, b - a);
   if (s != NULL) {
-    free(u->clip);
+    ui_mem_free(u->clip);
     u->clip = s;
   }
 }
@@ -651,7 +652,7 @@ static void vertical(ui *u, control *c, int dir, int extend) {
     to = nearest(c, &mt, ls[j].start, ls[j].end, x);
   }
   te_set_caret(&c->ed, to, extend);
-  free(ls);
+  ui_mem_free(ls);
 }
 
 /* Home / End in a textarea: the visual line's start / end. */
@@ -665,7 +666,7 @@ static void line_edge(ui *u, control *c, int end, int extend) {
     return;
   size_t i = line_of(ls, n, c->ed.caret);
   te_set_caret(&c->ed, end ? ls[i].end : ls[i].start, extend);
-  free(ls);
+  ui_mem_free(ls);
 }
 
 int forms_key(ui *u, const plat_event *e) {
@@ -743,11 +744,11 @@ int forms_key(ui *u, const plat_event *e) {
       char *s = clipboard_text(u);
       c = find(u, el); /* the clipboard's code ran */
       if (s != NULL && c != NULL && te_insert(&c->ed, s, strlen(s))) {
-        free(s);
+        ui_mem_free(s);
         input_event(u, c);
         return 1;
       }
-      free(s);
+      ui_mem_free(s);
       return 1;
     }
     break;
@@ -802,7 +803,7 @@ int forms_wheel(ui *u, dom_node *target, float dy) {
   if (!content_box(u, c->el, &r) || !metrics_of(u, c->el, &mt) ||
       (n = wrap(c, &mt, r.w, &ls)) == 0)
     return 0;
-  free(ls);
+  ui_mem_free(ls);
   float max = (float)n * mt.lh - r.h;
   float to = c->sy - dy * WHEEL_STEP;
   if (to > max)
@@ -960,13 +961,13 @@ static void draw_span(ui *u, dl_list *list, const control *c,
   size_t n = 0;
   for (size_t i = a; i < b; ++i)
     n += ((unsigned char)c->ed.text[i] & 0xC0) != 0x80;
-  char *s = malloc(n * 3 + 1);
+  char *s = ui_mem_malloc(n * 3 + 1);
   if (s == NULL)
     return;
   for (size_t i = 0; i < n; ++i)
     memcpy(s + i * 3, k_bullet, 3);
   text_run(u, list, mt, s, n * 3, x, baseline, color);
-  free(s);
+  ui_mem_free(s);
 }
 
 static void paint_text_field(ui *u, control *c, dl_list *list, dl_rect r,
@@ -1044,7 +1045,7 @@ static void paint_text_field(ui *u, control *c, dl_list *list, dl_rect r,
                                       (mt.ascent + mt.descent) * s),
                    ink);
     }
-    free(ls);
+    ui_mem_free(ls);
   }
   dl_pop_clip(list);
 }

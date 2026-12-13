@@ -6,6 +6,7 @@
  * notify and ui_app_invalidate, which only set a flag and wake the
  * window (plat_wake is thread-safe).
  */
+#include "ui_mem.h"
 #include "ui_app.h"
 
 #include "conc.h"
@@ -325,7 +326,7 @@ ui_status ui_app_create(const ui_app_options *o, ui_app **out) {
   *out = NULL;
   if (o == NULL || o->html_path == NULL)
     return UI_ERR_INVALID_ARG;
-  ui_app *a = calloc(1, sizeof *a);
+  ui_app *a = ui_mem_calloc(1, sizeof *a);
   if (a == NULL)
     return UI_ERR_NOMEM;
   a->headless = o->headless != 0;
@@ -440,5 +441,5 @@ void ui_app_destroy(ui_app *a) {
   ui_images_destroy(a->images);
   text_destroy(a->text);
   conc_pool_destroy(a->pool);
-  free(a);
+  ui_mem_free(a);
 }

@@ -1,6 +1,7 @@
 /*
  * css_props.c - property table, value grammar and shorthand expansion.
  */
+#include "ui_mem.h"
 #include "css_props.h"
 #include "style.h"
 
@@ -24,7 +25,7 @@ const char *css_arena_strdup(css_arena **arena, const char *s, size_t n) {
   css_arena *a = *arena;
   if (a == NULL || a->cap - a->used < n + 1) {
     size_t cap = n + 1 > 2048 ? n + 1 : 2048;
-    a = malloc(sizeof *a + cap);
+    a = ui_mem_malloc(sizeof *a + cap);
     if (a == NULL)
       return NULL;
     a->next = *arena;
@@ -45,7 +46,7 @@ void *css_arena_alloc(css_arena **arena, size_t n) {
   size_t off = a ? (a->used + align - 1) & ~(align - 1) : 0;
   if (a == NULL || off + n > a->cap) {
     size_t cap = n + align > 4096 ? n + align : 4096;
-    a = malloc(sizeof *a + cap);
+    a = ui_mem_malloc(sizeof *a + cap);
     if (a == NULL)
       return NULL;
     a->next = *arena;
@@ -62,13 +63,13 @@ void *css_arena_alloc(css_arena **arena, size_t n) {
 void css_arena_free(css_arena **arena) {
   while (*arena != NULL) {
     css_arena *next = (*arena)->next;
-    free(*arena);
+    ui_mem_free(*arena);
     *arena = next;
   }
 }
 
 void css_decl_list_free(css_decl_list *list) {
-  free(list->items);
+  ui_mem_free(list->items);
   memset(list, 0, sizeof *list);
 }
 
@@ -1194,7 +1195,7 @@ static void emit(emitter *em, css_prop prop, css_value v) {
     return;
   if (l->count == l->capacity) {
     size_t cap = l->capacity ? l->capacity * 2 : 16;
-    css_decl *items = realloc(l->items, cap * sizeof *items);
+    css_decl *items = ui_mem_realloc(l->items, cap * sizeof *items);
     if (items == NULL) {
       em->nomem = 1;
       return;

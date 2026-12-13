@@ -2,6 +2,7 @@
  * css_sheet.c - CSS Syntax Level 3 rule and declaration parsing on top of
  * the tokenizer, with spec-style error recovery.
  */
+#include "ui_mem.h"
 #include "css_sheet.h"
 
 #include <stdio.h>
@@ -71,7 +72,7 @@ static int add_rule(css_sheet *s, const css_selector *sel, size_t begin,
                     size_t count, uint32_t order) {
   if (s->rule_count == s->rule_cap) {
     size_t cap = s->rule_cap ? s->rule_cap * 2 : 16;
-    css_rule *r = realloc(s->rules, cap * sizeof *r);
+    css_rule *r = ui_mem_realloc(s->rules, cap * sizeof *r);
     if (r == NULL)
       return 0;
     s->rules = r;
@@ -282,7 +283,7 @@ int css_sheet_parse(const char *css, size_t len, css_sheet *out,
 }
 
 void css_sheet_free(css_sheet *sheet) {
-  free(sheet->rules);
+  ui_mem_free(sheet->rules);
   css_decl_list_free(&sheet->decls);
   css_arena_free(&sheet->arena);
   memset(sheet, 0, sizeof *sheet);

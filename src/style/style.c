@@ -2,6 +2,7 @@
  * style.c - the style engine: sheet management, the rule index, the
  * cascade, computed values and incremental restyling.
  */
+#include "ui_mem.h"
 #include "style.h"
 #include "css_sheet.h"
 #include "strmap.h"
@@ -123,7 +124,7 @@ static style_node *rec(const dom_node *n) { return dom_userdata(n); }
 /* --- record pool -------------------------------------------------------- */
 
 static void node_clear_inline(style_node *s) {
-  free(s->inline_text);
+  ui_mem_free(s->inline_text);
   s->inline_text = NULL;
   css_decl_list_free(&s->inline_decls);
   css_arena_free(&s->inline_arena);
@@ -134,7 +135,7 @@ static style_node *node_get(style_engine *e, dom_node *n) {
   if (s != NULL)
     return s;
   if (e->free_nodes == NULL) {
-    node_block *b = calloc(1, sizeof *b);
+    node_block *b = ui_mem_calloc(1, sizeof *b);
     if (b == NULL)
       return NULL;
     b->next = e->blocks;
@@ -179,12 +180,12 @@ static const char *intern(style_engine *e, const char *s) {
   void *const *v = strmap_get(&e->interned, s, len, &n);
   if (n > 0)
     return v[0];
-  char *copy = malloc(len + 1);
+  char *copy = ui_mem_malloc(len + 1);
   if (copy == NULL)
     return NULL;
   memcpy(copy, s, len + 1);
   if (!strmap_add(&e->interned, s, len, copy)) {
-    free(copy);
+    ui_mem_free(copy);
     return NULL;
   }
   return copy;
@@ -195,7 +196,7 @@ static void free_interned(style_engine *e) {
     strmap_entry *en = &e->interned.slots[i];
     if (en->key != NULL)
       for (size_t j = 0; j < en->count; ++j)
-        free(en->values[j]);
+        ui_mem_free(en->values[j]);
   }
   strmap_free(&e->interned);
 }
@@ -208,7 +209,7 @@ style_status style_engine_create(dom_document *doc, style_engine **out) {
   *out = NULL;
   if (doc == NULL)
     return STYLE_ERR_INVALID_ARG;
-  style_engine *e = calloc(1, sizeof *e);
+  style_engine *e = ui_mem_calloc(1, sizeof *e);
   if (e == NULL)
     return STYLE_ERR_NOMEM;
   e->doc = doc;
@@ -222,7 +223,7 @@ style_status style_engine_create(dom_document *doc, style_engine **out) {
   strmap_init(&e->interned);
   log_ctx lc = {"user-agent", e};
   if (!css_sheet_parse(style_ua_css, style_ua_css_len, &e->ua, log_cb, &lc)) {
-    free(e);
+    ui_mem_free(e);
     return STYLE_ERR_NOMEM;
   }
   dom_set_release_hook(doc, on_release, e);
@@ -233,19 +234,19 @@ style_status style_engine_create(dom_document *doc, style_engine **out) {
 static void free_doc_sheets(style_engine *e) {
   for (size_t i = 0; i < e->doc_sheet_count; ++i)
     css_sheet_free(&e->doc_sheets[i]);
-  free(e->doc_sheets);
+  ui_mem_free(e->doc_sheets);
   e->doc_sheets = NULL;
   e->doc_sheet_count = 0;
 }
 
 static void free_index(style_engine *e) {
-  free(e->refs);
+  ui_mem_free(e->refs);
   e->refs = NULL;
   e->ref_count = 0;
   strmap_free(&e->by_id);
   strmap_free(&e->by_class);
   strmap_free(&e->by_type);
-  free(e->universal);
+  ui_mem_free(e->universal);
   e->universal = NULL;
   e->universal_count = 0;
 }
@@ -262,20 +263,20 @@ void style_engine_destroy(style_engine *e) {
       }
   while (e->blocks != NULL) {
     node_block *next = e->blocks->next;
-    free(e->blocks);
+    ui_mem_free(e->blocks);
     e->blocks = next;
   }
   css_sheet_free(&e->ua);
   free_doc_sheets(e);
   for (size_t i = 0; i < e->api_count; ++i) {
     css_sheet_free(&e->api[i].sheet);
-    free(e->api[i].name);
+    ui_mem_free(e->api[i].name);
   }
-  free(e->api);
+  ui_mem_free(e->api);
   free_index(e);
   free_interned(e);
-  free(e->matched);
-  free(e);
+  ui_mem_free(e->matched);
+  ui_mem_free(e);
 }
 
 void style_set_log(style_engine *e, style_log_fn fn, void *userdata) {
@@ -295,7 +296,7 @@ style_status style_add_sheet(style_engine *e, const char *name,
     return STYLE_ERR_INVALID_ARG;
   if (e->api_count == e->api_cap) {
     size_t cap = e->api_cap ? e->api_cap * 2 : 4;
-    api_sheet *a = realloc(e->api, cap * sizeof *a);
+    api_sheet *a = ui_mem_realloc(e->api, cap * sizeof *a);
     if (a == NULL)
       return STYLE_ERR_NOMEM;
     e->api = a;
@@ -304,13 +305,13 @@ style_status style_add_sheet(style_engine *e, const char *name,
   const char *nm = name ? name : "sheet";
   api_sheet *s = &e->api[e->api_count];
   memset(s, 0, sizeof *s);
-  s->name = malloc(strlen(nm) + 1);
+  s->name = ui_mem_malloc(strlen(nm) + 1);
   if (s->name == NULL)
     return STYLE_ERR_NOMEM;
   strcpy(s->name, nm);
   log_ctx lc = {s->name, e};
   if (!css_sheet_parse(css ? css : "", len, &s->sheet, log_cb, &lc)) {
-    free(s->name);
+    ui_mem_free(s->name);
     return STYLE_ERR_NOMEM;
   }
   s->id = e->next_id++;
@@ -355,7 +356,7 @@ style_status style_remove_sheet(style_engine *e, int id) {
     return STYLE_ERR_NOT_FOUND;
   free_index(e);
   css_sheet_free(&s->sheet);
-  free(s->name);
+  ui_mem_free(s->name);
   size_t i = (size_t)(s - e->api);
   memmove(&e->api[i], &e->api[i + 1], (e->api_count - i - 1) * sizeof *s);
   --e->api_count;
@@ -378,7 +379,7 @@ static int collect_doc_sheets(style_engine *e) {
       return 0;
     if (e->doc_sheet_count == cap) {
       size_t c = cap ? cap * 2 : 4;
-      css_sheet *s = realloc(e->doc_sheets, c * sizeof *s);
+      css_sheet *s = ui_mem_realloc(e->doc_sheets, c * sizeof *s);
       if (s == NULL) {
         dom_free(text);
         return 0;
@@ -422,8 +423,8 @@ static int build_index(style_engine *e) {
     total += e->doc_sheets[i].rule_count;
   for (size_t i = 0; i < e->api_count; ++i)
     total += e->api[i].sheet.rule_count;
-  e->refs = malloc((total ? total : 1) * sizeof *e->refs);
-  e->universal = malloc((total ? total : 1) * sizeof *e->universal);
+  e->refs = ui_mem_malloc((total ? total : 1) * sizeof *e->refs);
+  e->universal = ui_mem_malloc((total ? total : 1) * sizeof *e->universal);
   if (e->refs == NULL || e->universal == NULL) {
     free_index(e);
     return 0;
@@ -461,7 +462,7 @@ static int build_index(style_engine *e) {
     }
   }
   if (e->ref_count > e->matched_cap) {
-    rule_ref **m = realloc(e->matched, e->ref_count * sizeof *m);
+    rule_ref **m = ui_mem_realloc(e->matched, e->ref_count * sizeof *m);
     if (m == NULL) {
       free_index(e);
       return 0;
@@ -1051,7 +1052,7 @@ static void update_inline(style_engine *e, style_node *s) {
       memcmp(s->inline_text, text, len) == 0)
     return; /* unchanged: keep the parsed declarations */
   node_clear_inline(s);
-  s->inline_text = malloc(len + 1);
+  s->inline_text = ui_mem_malloc(len + 1);
   if (s->inline_text == NULL)
     return;
   memcpy(s->inline_text, text, len);
@@ -1240,12 +1241,12 @@ style_status style_selector_parse(const char *selector, style_selector **out) {
   *out = NULL;
   if (selector == NULL)
     return STYLE_ERR_INVALID_ARG;
-  style_selector *s = calloc(1, sizeof *s);
+  style_selector *s = ui_mem_calloc(1, sizeof *s);
   css_tokens toks;
   if (s == NULL)
     return STYLE_ERR_NOMEM;
   if (!css_tokenize(selector, strlen(selector), &toks)) {
-    free(s);
+    ui_mem_free(s);
     return STYLE_ERR_NOMEM;
   }
   /* trim whitespace around the list */
@@ -1269,7 +1270,7 @@ void style_selector_free(style_selector *s) {
   if (s == NULL)
     return;
   css_arena_free(&s->arena);
-  free(s);
+  ui_mem_free(s);
 }
 
 static int sel_matches(const style_engine *e, const style_selector *s,

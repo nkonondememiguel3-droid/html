@@ -2,6 +2,7 @@
  * image.c - decoding through stb_image; box-filter fitting; a shelf
  * packer for the RGBA image atlas.
  */
+#include "ui_mem.h"
 #include "image.h"
 
 #include "stb_image.h"
@@ -30,18 +31,10 @@ image_status image_decode(const void *data, size_t size, image *out) {
   unsigned char *px = stbi_load_from_memory(data, (int)size, &w, &h, &comp, 4);
   if (px == NULL)
     return IMAGE_ERR_FORMAT;
-  /* hand back memory the caller frees with free() */
-  size_t bytes = (size_t)w * (size_t)h * 4;
-  uint8_t *copy = malloc(bytes);
-  if (copy == NULL) {
-    stbi_image_free(px);
-    return IMAGE_ERR_NOMEM;
-  }
-  memcpy(copy, px, bytes);
-  stbi_image_free(px);
+  /* stb allocates through ui_mem (see stb_impl.c): image_free frees it */
   out->width = (uint32_t)w;
   out->height = (uint32_t)h;
-  out->rgba = copy;
+  out->rgba = px;
   return IMAGE_OK;
 }
 
@@ -50,7 +43,7 @@ static wchar_t *widen(const char *utf8) {
                               0);
   if (n <= 0)
     return NULL;
-  wchar_t *w = malloc((size_t)n * sizeof *w);
+  wchar_t *w = ui_mem_malloc((size_t)n * sizeof *w);
   if (w != NULL)
     MultiByteToWideChar(CP_UTF8, 0, utf8, -1, w, n);
   return w;
@@ -67,7 +60,7 @@ image_status image_load_file(const char *path, image *out) {
   HANDLE f = CreateFileW(wpath, GENERIC_READ,
                          FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                          NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-  free(wpath);
+  ui_mem_free(wpath);
   if (f == INVALID_HANDLE_VALUE)
     return IMAGE_ERR_IO;
   LARGE_INTEGER size;
@@ -75,12 +68,12 @@ image_status image_load_file(const char *path, image *out) {
   if (GetFileSizeEx(f, &size) && size.QuadPart > 0 &&
       size.QuadPart < INT_MAX) {
     DWORD n = (DWORD)size.QuadPart, got = 0;
-    void *buf = malloc(n);
+    void *buf = ui_mem_malloc(n);
     if (buf == NULL)
       st = IMAGE_ERR_NOMEM;
     else if (ReadFile(f, buf, n, &got, NULL) && got == n)
       st = image_decode(buf, n, out);
-    free(buf);
+    ui_mem_free(buf);
   }
   CloseHandle(f);
   return st;
@@ -89,7 +82,7 @@ image_status image_load_file(const char *path, image *out) {
 void image_free(image *img) {
   if (img == NULL)
     return;
-  free(img->rgba);
+  ui_mem_free(img->rgba);
   memset(img, 0, sizeof *img);
 }
 
@@ -116,7 +109,7 @@ image_status image_fit(image *img, uint32_t max_side) {
     nw = 1;
   if (nh == 0)
     nh = 1;
-  uint8_t *dst = malloc((size_t)nw * nh * 4);
+  uint8_t *dst = ui_mem_malloc((size_t)nw * nh * 4);
   if (dst == NULL)
     return IMAGE_ERR_NOMEM;
   for (uint32_t y = 0; y < nh; ++y) {
@@ -146,7 +139,7 @@ image_status image_fit(image *img, uint32_t max_side) {
       q[3] = (uint8_t)((a + n / 2) / n);
     }
   }
-  free(img->rgba);
+  ui_mem_free(img->rgba);
   img->rgba = dst;
   img->width = nw;
   img->height = nh;
@@ -180,7 +173,7 @@ static int grow(void **p, size_t *cap, size_t need, size_t size) {
   size_t n = *cap ? *cap * 2 : 16;
   while (n < need)
     n *= 2;
-  void *q = realloc(*p, n * size);
+  void *q = ui_mem_realloc(*p, n * size);
   if (q == NULL)
     return 0;
   *p = q;
@@ -194,12 +187,12 @@ image_status image_atlas_create(uint32_t size, image_atlas **out) {
   *out = NULL;
   if (size == 0 || size > IMAGE_MAX_SIDE)
     return IMAGE_ERR_INVALID_ARG;
-  image_atlas *a = calloc(1, sizeof *a);
+  image_atlas *a = ui_mem_calloc(1, sizeof *a);
   if (a == NULL)
     return IMAGE_ERR_NOMEM;
-  a->px = calloc((size_t)size * size, 4);
+  a->px = ui_mem_calloc((size_t)size * size, 4);
   if (a->px == NULL) {
-    free(a);
+    ui_mem_free(a);
     return IMAGE_ERR_NOMEM;
   }
   a->size = size;
@@ -212,10 +205,10 @@ image_status image_atlas_create(uint32_t size, image_atlas **out) {
 void image_atlas_destroy(image_atlas *a) {
   if (a == NULL)
     return;
-  free(a->px);
-  free(a->slots);
-  free(a->shelves);
-  free(a);
+  ui_mem_free(a->px);
+  ui_mem_free(a->slots);
+  ui_mem_free(a->shelves);
+  ui_mem_free(a);
 }
 
 int image_atlas_find(const image_atlas *a, uint64_t key, image_rect *out) {

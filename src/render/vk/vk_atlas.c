@@ -17,6 +17,7 @@
  * synchronization validation found no hazard. A separate submission is
  * also simpler to reason about.
  */
+#include "ui_mem.h"
 #include "render_vk_internal.h"
 
 #include <stdlib.h>
@@ -75,10 +76,10 @@ static render_status create_image(render *r, int which, uint32_t w,
   };
   vkUpdateDescriptorSets(r->device, 1, &write, 0, NULL);
 
-  uint8_t *mirror = calloc((size_t)w * h, t->bpp);
+  uint8_t *mirror = ui_mem_calloc((size_t)w * h, t->bpp);
   if (mirror == NULL)
     return RENDER_ERR_NOMEM;
-  free(t->mirror);
+  ui_mem_free(t->mirror);
   t->mirror = mirror;
   t->w = w;
   t->h = h;
@@ -162,7 +163,7 @@ void rvk_atlas_destroy(render *r) {
     destroy_image(r, i);
     vkDestroySampler(r->device, r->tex[i].sampler, NULL);
     r->tex[i].sampler = VK_NULL_HANDLE;
-    free(r->tex[i].mirror);
+    ui_mem_free(r->tex[i].mirror);
     r->tex[i].mirror = NULL;
   }
   vkDestroyDescriptorPool(r->device, r->atlas_pool, NULL); /* frees the set */

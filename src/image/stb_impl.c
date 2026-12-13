@@ -12,6 +12,10 @@
 #define STBI_ONLY_TGA
 #define STBI_NO_FAILURE_STRINGS
 #define STBI_MAX_DIMENSIONS 16384
+#include "ui_mem.h"
+#define STBI_MALLOC(size) ui_mem_malloc(size)
+#define STBI_REALLOC(ptr, size) ui_mem_realloc(ptr, size)
+#define STBI_FREE(ptr) ui_mem_free(ptr)
 
 #ifdef _MSC_VER
 #pragma warning(push, 0)

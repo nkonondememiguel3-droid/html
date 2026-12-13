@@ -10,6 +10,7 @@
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
+#include "ui_mem.h"
 #include "watch.h"
 
 #include <windows.h>
@@ -39,13 +40,13 @@ struct watch {
 
 static void names_clear(names *s) {
   for (size_t i = 0; i < s->n; ++i)
-    free(s->v[i]);
+    ui_mem_free(s->v[i]);
   s->n = 0;
 }
 
 static void names_free(names *s) {
   names_clear(s);
-  free(s->v);
+  ui_mem_free(s->v);
   memset(s, 0, sizeof *s);
 }
 
@@ -54,15 +55,15 @@ static void names_add(names *s, char *name, int own) {
   for (size_t i = 0; i < s->n; ++i)
     if (strcmp(s->v[i], name) == 0) {
       if (own)
-        free(name);
+        ui_mem_free(name);
       return;
     }
   if (s->n == s->cap) {
     size_t cap = s->cap ? s->cap * 2 : 16;
-    char **v = realloc(s->v, cap * sizeof *v);
+    char **v = ui_mem_realloc(s->v, cap * sizeof *v);
     if (v == NULL) {
       if (own)
-        free(name);
+        ui_mem_free(name);
       return; /* dropped: a later change will report it again */
     }
     s->v = v;
@@ -70,7 +71,7 @@ static void names_add(names *s, char *name, int own) {
   }
   if (!own) {
     size_t len = strlen(name) + 1;
-    char *copy = malloc(len);
+    char *copy = ui_mem_malloc(len);
     if (copy == NULL)
       return;
     memcpy(copy, name, len);
@@ -81,7 +82,7 @@ static void names_add(names *s, char *name, int own) {
 
 static char *utf8_from_wide(const wchar_t *w, int wlen) {
   int n = WideCharToMultiByte(CP_UTF8, 0, w, wlen, NULL, 0, NULL, NULL);
-  char *s = n >= 0 ? malloc((size_t)n + 1) : NULL;
+  char *s = n >= 0 ? ui_mem_malloc((size_t)n + 1) : NULL;
   if (s == NULL)
     return NULL;
   WideCharToMultiByte(CP_UTF8, 0, w, wlen, s, n, NULL, NULL);
@@ -186,8 +187,8 @@ static void destroy(watch *w) {
   names_free(&w->pending);
   names_free(&w->ready);
   names_free(&w->taken);
-  free(w->buf);
-  free(w);
+  ui_mem_free(w->buf);
+  ui_mem_free(w);
 }
 
 watch_status watch_create(const char *dir, unsigned debounce_ms,
@@ -201,11 +202,11 @@ watch_status watch_create(const char *dir, unsigned debounce_ms,
                                  NULL, 0);
   if (wlen <= 0)
     return WATCH_ERR_INVALID_ARG;
-  watch *w = calloc(1, sizeof *w);
-  wchar_t *wdir = malloc((size_t)wlen * sizeof *wdir);
+  watch *w = ui_mem_calloc(1, sizeof *w);
+  wchar_t *wdir = ui_mem_malloc((size_t)wlen * sizeof *wdir);
   if (w == NULL || wdir == NULL) {
-    free(w);
-    free(wdir);
+    ui_mem_free(w);
+    ui_mem_free(wdir);
     return WATCH_ERR_NOMEM;
   }
   MultiByteToWideChar(CP_UTF8, 0, dir, -1, wdir, wlen);
@@ -218,12 +219,12 @@ watch_status watch_create(const char *dir, unsigned debounce_ms,
                        NULL, OPEN_EXISTING,
                        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED,
                        NULL);
-  free(wdir);
+  ui_mem_free(wdir);
   if (w->dir == INVALID_HANDLE_VALUE) {
     destroy(w);
     return WATCH_ERR_IO;
   }
-  w->buf = malloc(BUF_SIZE);
+  w->buf = ui_mem_malloc(BUF_SIZE);
   w->stop = CreateEventW(NULL, TRUE, FALSE, NULL);
   w->io_event = CreateEventW(NULL, TRUE, FALSE, NULL);
   if (w->buf == NULL || w->stop == NULL || w->io_event == NULL) {

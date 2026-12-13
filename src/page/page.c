@@ -4,6 +4,7 @@
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
+#include "ui_mem.h"
 #include "page.h"
 
 #include <windows.h>
@@ -56,7 +57,7 @@ struct page {
 /* --- helpers ------------------------------------------------------------ */
 
 static char *dup_n(const char *s, size_t n) {
-  char *d = malloc(n + 1);
+  char *d = ui_mem_malloc(n + 1);
   if (d != NULL) {
     memcpy(d, s, n);
     d[n] = '\0';
@@ -122,7 +123,7 @@ static char *read_file(const page *p, const char *rel, size_t *len) {
     char *buf = NULL;
     DWORD got = 0;
     if (GetFileSizeEx(h, &size) && size.QuadPart < 256 * 1024 * 1024 &&
-        (buf = malloc((size_t)size.QuadPart + 1)) != NULL &&
+        (buf = ui_mem_malloc((size_t)size.QuadPart + 1)) != NULL &&
         ReadFile(h, buf, (DWORD)size.QuadPart, &got, NULL) &&
         got == (DWORD)size.QuadPart) {
       CloseHandle(h);
@@ -130,7 +131,7 @@ static char *read_file(const page *p, const char *rel, size_t *len) {
       *len = got;
       return buf;
     }
-    free(buf);
+    ui_mem_free(buf);
     CloseHandle(h);
   }
   return NULL;
@@ -153,9 +154,9 @@ static void gen_free(gen *g) {
   style_engine_destroy(g->styles);
   dom_destroy(g->doc);
   for (size_t i = 0; i < g->nlinks; ++i)
-    free(g->links[i].path);
-  free(g->links);
-  free(g->extra_ids);
+    ui_mem_free(g->links[i].path);
+  ui_mem_free(g->links);
+  ui_mem_free(g->extra_ids);
   memset(g, 0, sizeof *g);
 }
 
@@ -183,7 +184,7 @@ static int load_sheet(page *p, gen *g, const char *rel) {
   }
   int id = -1;
   style_status st = style_add_sheet(g->styles, rel, css, len, &id);
-  free(css);
+  ui_mem_free(css);
   return st == STYLE_OK ? id : -1;
 }
 
@@ -216,7 +217,7 @@ static page_status gen_build(page *p, gen *g, const char *html, size_t len) {
       say(p, p->html_name, 0, 0, "only local stylesheets are loaded");
       continue;
     }
-    sheet *v = realloc(g->links, (g->nlinks + 1) * sizeof *v);
+    sheet *v = ui_mem_realloc(g->links, (g->nlinks + 1) * sizeof *v);
     if (v == NULL)
       goto nomem;
     g->links = v;
@@ -228,7 +229,7 @@ static page_status gen_build(page *p, gen *g, const char *html, size_t len) {
     s->id = load_sheet(p, g, s->path);
   }
   if (p->nextras > 0) {
-    g->extra_ids = malloc(p->nextras * sizeof *g->extra_ids);
+    g->extra_ids = ui_mem_malloc(p->nextras * sizeof *g->extra_ids);
     if (g->extra_ids == NULL)
       goto nomem;
     for (size_t i = 0; i < p->nextras; ++i)
@@ -246,13 +247,13 @@ static void run_binding(page *p, const binding *b) {
   if (style_query(p->g.styles, NULL, b->selector, NULL, 0, &n) != STYLE_OK ||
       n == 0)
     return;
-  dom_node **els = malloc(n * sizeof *els);
+  dom_node **els = ui_mem_malloc(n * sizeof *els);
   if (els == NULL)
     return;
   if (style_query(p->g.styles, NULL, b->selector, els, n, &n) == STYLE_OK)
     for (size_t i = 0; i < n; ++i)
       b->fn(p, els[i], b->userdata);
-  free(els);
+  ui_mem_free(els);
 }
 
 /* Interaction states of elements with an id, onto the new document. */
@@ -284,7 +285,7 @@ static int reload_html(page *p) {
   }
   gen g;
   page_status st = gen_build(p, &g, html, len);
-  free(html);
+  ui_mem_free(html);
   if (st != PAGE_OK) {
     say(p, p->html_name, 0, 0, "out of memory; keeping the previous page");
     return 0;
@@ -308,7 +309,7 @@ static int reload_sheet(page *p, const char *rel, int id) {
   }
   style_status st = id >= 0 ? style_replace_sheet(p->g.styles, id, css, len)
                             : STYLE_ERR_NOT_FOUND;
-  free(css);
+  ui_mem_free(css);
   return st == STYLE_OK;
 }
 
@@ -320,7 +321,7 @@ page_status page_open(const char *html_path, const page_options *o,
     *out = NULL;
   if (html_path == NULL || out == NULL || html_path[0] == '\0')
     return PAGE_ERR_INVALID_ARG;
-  page *p = calloc(1, sizeof *p);
+  page *p = ui_mem_calloc(1, sizeof *p);
   if (p == NULL)
     return PAGE_ERR_NOMEM;
   if (o != NULL) {
@@ -357,7 +358,7 @@ page_status page_open(const char *html_path, const page_options *o,
     return PAGE_ERR_IO;
   }
   page_status st = gen_build(p, &p->g, html, len);
-  free(html);
+  ui_mem_free(html);
   if (st != PAGE_OK) {
     page_close(p);
     return st;
@@ -371,14 +372,14 @@ void page_close(page *p) {
     return;
   gen_free(&p->g);
   for (size_t i = 0; i < p->nextras; ++i)
-    free(p->extras[i]);
-  free(p->extras);
+    ui_mem_free(p->extras[i]);
+  ui_mem_free(p->extras);
   for (size_t i = 0; i < p->nbinds; ++i)
-    free(p->binds[i].selector);
-  free(p->binds);
-  free(p->folder);
-  free(p->html_name);
-  free(p);
+    ui_mem_free(p->binds[i].selector);
+  ui_mem_free(p->binds);
+  ui_mem_free(p->folder);
+  ui_mem_free(p->html_name);
+  ui_mem_free(p);
 }
 
 dom_document *page_document(const page *p) { return p ? p->g.doc : NULL; }
@@ -389,11 +390,11 @@ const char *page_folder(const page *p) { return p ? p->folder : NULL; }
 page_status page_add_stylesheet(page *p, const char *path) {
   if (p == NULL || path == NULL || path[0] == '\0')
     return PAGE_ERR_INVALID_ARG;
-  char **v = realloc(p->extras, (p->nextras + 1) * sizeof *v);
+  char **v = ui_mem_realloc(p->extras, (p->nextras + 1) * sizeof *v);
   if (v == NULL)
     return PAGE_ERR_NOMEM;
   p->extras = v;
-  int *ids = realloc(p->g.extra_ids, (p->nextras + 1) * sizeof *ids);
+  int *ids = ui_mem_realloc(p->g.extra_ids, (p->nextras + 1) * sizeof *ids);
   if (ids == NULL)
     return PAGE_ERR_NOMEM;
   p->g.extra_ids = ids;
@@ -402,7 +403,7 @@ page_status page_add_stylesheet(page *p, const char *path) {
     return PAGE_ERR_NOMEM;
   int id = load_sheet(p, &p->g, copy);
   if (id < 0) {
-    free(copy);
+    ui_mem_free(copy);
     return PAGE_ERR_IO;
   }
   p->extras[p->nextras] = copy;
@@ -419,7 +420,7 @@ page_status page_bind(page *p, const char *selector, page_bind_fn fn,
   style_status qs = style_query(p->g.styles, NULL, selector, NULL, 0, &n);
   if (qs != STYLE_OK)
     return qs == STYLE_ERR_NOMEM ? PAGE_ERR_NOMEM : PAGE_ERR_INVALID_ARG;
-  binding *v = realloc(p->binds, (p->nbinds + 1) * sizeof *v);
+  binding *v = ui_mem_realloc(p->binds, (p->nbinds + 1) * sizeof *v);
   if (v == NULL)
     return PAGE_ERR_NOMEM;
   p->binds = v;

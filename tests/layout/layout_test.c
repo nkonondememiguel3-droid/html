@@ -606,6 +606,57 @@ UT_TEST(painting) {
   teardown();
 }
 
+/* Fills of one colour in the list, and where the first one is. */
+static int fills_of(dl_list *l, uint8_t r, uint8_t g, uint8_t b,
+                    dl_rect *first) {
+  int n = 0;
+  for (size_t i = 0; i < dl_count(l); ++i) {
+    const dl_cmd *c = &dl_commands(l)[i];
+    if (c->type == DL_CMD_FILL && c->color.r == r && c->color.g == g &&
+        c->color.b == b && n++ == 0 && first != NULL)
+      *first = c->rect;
+  }
+  return n;
+}
+
+/* CSS 2.1 14.2: the root's background covers the whole canvas, first;
+ * an HTML root with none takes body's. Neither is painted twice. */
+UT_TEST(the_root_background_fills_the_canvas) {
+  dl_list *l = NULL;
+  UT_ASSERT_EQ_INT(DL_OK, dl_create(&l));
+  dl_rect r;
+  setup("<p>short</p>",
+        "html { background: rgb(1, 2, 3) } body { background: rgb(4, 5, 6);"
+        " margin: 8px; height: 40px } p { margin: 0 }");
+  UT_ASSERT_EQ_INT(LAYOUT_OK, layout_paint(lay, l, 0, 2, NULL, NULL));
+  UT_ASSERT_EQ_INT(1, fills_of(l, 1, 2, 3, &r));
+  ASSERT_RECT(r, 0, 0, 1600, 1200); /* the viewport, scaled */
+  UT_ASSERT_EQ_INT(DL_CMD_FILL, dl_commands(l)[0].type);
+  UT_ASSERT_EQ_INT(1, fills_of(l, 4, 5, 6, &r)); /* body: its own box */
+  ASSERT_RECT(r, 16, 16, 1568, 80);
+  dl_reset(l);
+  /* scrolled: the canvas still covers the viewport */
+  UT_ASSERT_EQ_INT(LAYOUT_OK, layout_paint(lay, l, 30, 1, NULL, NULL));
+  UT_ASSERT_EQ_INT(1, fills_of(l, 1, 2, 3, &r));
+  ASSERT_RECT(r, 0, 0, 800, 600);
+  teardown();
+
+  setup("<p>short</p>", "body { background: rgb(4, 5, 6); height: 40px }");
+  dl_reset(l);
+  UT_ASSERT_EQ_INT(LAYOUT_OK, layout_paint(lay, l, 0, 1, NULL, NULL));
+  UT_ASSERT_EQ_INT(1, fills_of(l, 4, 5, 6, &r)); /* body's, once */
+  ASSERT_RECT(r, 0, 0, 800, 600);
+  teardown();
+
+  setup("<p>short</p>", "p { background: rgb(7, 8, 9) }");
+  dl_reset(l);
+  UT_ASSERT_EQ_INT(LAYOUT_OK, layout_paint(lay, l, 0, 1, NULL, NULL));
+  UT_ASSERT_EQ_INT(1, fills_of(l, 7, 8, 9, NULL)); /* no canvas colour */
+  UT_ASSERT_EQ_INT(1, (int)dl_count(l));
+  teardown();
+  dl_destroy(l);
+}
+
 /* --- engine behavior ---------------------------------------------------- */
 
 UT_TEST(relayout_only_when_something_changed) {
@@ -1214,6 +1265,7 @@ int main(void) {
       UT_CASE(list_markers),
       UT_CASE(hit_testing),
       UT_CASE(painting),
+      UT_CASE(the_root_background_fills_the_canvas),
       UT_CASE(relayout_only_when_something_changed),
       UT_CASE(text_edits_relayout),
       UT_CASE(custom_measurer),

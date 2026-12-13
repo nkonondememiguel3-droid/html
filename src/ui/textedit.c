@@ -1,6 +1,7 @@
 /*
  * textedit.c - see textedit.h.
  */
+#include "ui_mem.h"
 #include "textedit.h"
 
 #include <stdint.h>
@@ -182,7 +183,7 @@ void te_init(textedit *te, int multiline) {
 }
 
 void te_free(textedit *te) {
-  free(te->text);
+  ui_mem_free(te->text);
   int multiline = te->multiline;
   te_init(te, multiline);
 }
@@ -193,7 +194,7 @@ static int reserve(textedit *te, size_t need) {
   size_t cap = te->cap ? te->cap : 32;
   while (cap < need + 1)
     cap *= 2;
-  char *t = realloc(te->text, cap);
+  char *t = ui_mem_realloc(te->text, cap);
   if (t == NULL)
     return 0;
   te->text = t;
@@ -225,7 +226,7 @@ static int insert(textedit *te, const char *utf8, size_t len) {
   size_t a, b;
   te_selection(te, &a, &b);
   /* clean the input: valid UTF-8, the line breaks this model allows */
-  char *clean = malloc(len * 3 + 1); /* a bad byte grows to 3 */
+  char *clean = ui_mem_malloc(len * 3 + 1); /* a bad byte grows to 3 */
   if (clean == NULL)
     return -1;
   size_t room = (size_t)-1;
@@ -257,7 +258,7 @@ static int insert(textedit *te, const char *utf8, size_t len) {
   }
   int changed = o > 0 || a != b;
   int ok = changed ? splice(te, a, b, clean, o) : 1;
-  free(clean);
+  ui_mem_free(clean);
   return ok ? changed : -1;
 }
 
@@ -277,11 +278,11 @@ int te_set(textedit *te, const char *utf8, size_t len) {
     return 0;
   fresh.text[0] = '\0';
   if (insert(&fresh, utf8, len) < 0) {
-    free(fresh.text);
+    ui_mem_free(fresh.text);
     return 0;
   }
   fresh.max_chars = te->max_chars;
-  free(te->text);
+  ui_mem_free(te->text);
   *te = fresh;
   return 1;
 }

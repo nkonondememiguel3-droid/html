@@ -7,11 +7,17 @@
   example. This script configures the CMake preset if needed, builds only that
   example, and runs it from its own folder so it finds its HTML/CSS files.
 
+  A folder with a Main.java is a Java example: it uses htmlui.dll through
+  Java's Foreign Function & Memory API. The script builds the DLL, finds a
+  JDK 22 or newer (JAVA_HOME, then the usual install folders) and runs
+  Main.java with the source launcher.
+
 .EXAMPLE
   ./scripts/run-example.ps1 -List
   ./scripts/run-example.ps1 -Name clear_window
   ./scripts/run-example.ps1 -Name clear_window -Config Release
   ./scripts/run-example.ps1 -Name clear_window -Asan
+  ./scripts/run-example.ps1 java_notes --selftest
 #>
 [CmdletBinding()]
 param(
@@ -52,6 +58,36 @@ if ($Asan -and $Config -ne 'Debug') {
   Write-Error '-Asan is only available with -Config Debug.'
 }
 
+# The java.exe of the newest JDK >= $Min, or $null.
+function Find-Jdk([int]$Min = 22) {
+  $dirs = @()
+  if ($env:JAVA_HOME) { $dirs += $env:JAVA_HOME }
+  foreach ($root in 'C:\Program Files\Java', 'C:\Program Files\Eclipse Adoptium',
+                    'C:\Program Files\Microsoft', 'C:\Program Files\Zulu') {
+    if (Test-Path $root) {
+      $dirs += Get-ChildItem -Path $root -Directory -Filter 'jdk*' |
+        ForEach-Object { $_.FullName }
+    }
+  }
+  $best = $null; $bestMajor = 0
+  foreach ($d in $dirs) {
+    $release = Join-Path $d 'release'
+    $java = Join-Path $d 'bin\java.exe'
+    if (-not (Test-Path $release) -or -not (Test-Path $java)) { continue }
+    $line = Select-String -Path $release -Pattern '^JAVA_VERSION="(\d+)' | Select-Object -First 1
+    if ($line) {
+      $major = [int]$line.Matches[0].Groups[1].Value
+      if ($major -ge $Min -and $major -gt $bestMajor) { $best = $java; $bestMajor = $major }
+    }
+  }
+  return $best
+}
+
+$isJava = Test-Path (Join-Path $examplesDir "$Name/Main.java")
+if ($isJava -and $Asan) {
+  Write-Error 'Java examples cannot use -Asan: a JVM cannot load an ASan DLL.'
+}
+
 $configurePreset = if ($Asan) { 'msvc-asan' } else { 'msvc' }
 $buildPreset = if ($Asan) { 'asan' } else { $Config.ToLower() }
 $buildDir = Join-Path $root "build/$configurePreset"
@@ -69,12 +105,21 @@ try {
   Pop-Location
 }
 
-$exe = Join-Path $buildDir "examples/$Config/$Name.exe"
-if (-not (Test-Path $exe)) { Write-Error "Executable not found: $exe" }
-
 Push-Location (Join-Path $examplesDir $Name)
 try {
-  & $exe @ExampleArgs
+  if ($isJava) {
+    $java = Find-Jdk 22
+    if (-not $java) {
+      Write-Error 'No JDK 22 or newer found (set JAVA_HOME). The Foreign Function & Memory API is final since JDK 22.'
+    }
+    $dll = Join-Path $buildDir "bin/$Config/htmlui.dll"
+    if (-not (Test-Path $dll)) { Write-Error "Library not found: $dll" }
+    & $java --enable-native-access=ALL-UNNAMED "-Dhtmlui.dll=$dll" Main.java @ExampleArgs
+  } else {
+    $exe = Join-Path $buildDir "examples/$Config/$Name.exe"
+    if (-not (Test-Path $exe)) { Write-Error "Executable not found: $exe" }
+    & $exe @ExampleArgs
+  }
   $code = $LASTEXITCODE
 } finally {
   Pop-Location

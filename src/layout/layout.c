@@ -9,6 +9,7 @@
  * (`posref`) during layout so parents can move children freely (margin
  * collapsing, flex placement), and made absolute in one final pass.
  */
+#include "ui_mem.h"
 #include "layout.h"
 
 #include <math.h>
@@ -202,7 +203,7 @@ static void *arena_alloc(layout_engine *e, size_t n) {
   if (b == NULL || b->used + n > b->cap) {
     size_t cap = n > ARENA_MIN ? n : ARENA_MIN;
     /* Reuse a later block that is big enough (kept from earlier runs). */
-    arena_block *nb = malloc(ARENA_HDR + cap);
+    arena_block *nb = ui_mem_malloc(ARENA_HDR + cap);
     if (nb == NULL) {
       e->nomem = 1;
       return NULL;
@@ -227,7 +228,7 @@ static void arena_reset(layout_engine *e) {
   arena_block *rest = b->next;
   while (rest != NULL) {
     arena_block *n = rest->next;
-    free(rest);
+    ui_mem_free(rest);
     rest = n;
   }
   b->next = NULL;
@@ -240,7 +241,7 @@ static int grow(void **items, size_t *cap, size_t need, size_t size) {
   size_t c = *cap ? *cap * 2 : 64;
   while (c < need)
     c *= 2;
-  void *p = realloc(*items, c * size);
+  void *p = ui_mem_realloc(*items, c * size);
   if (p == NULL)
     return 0;
   *items = p;
@@ -1070,7 +1071,7 @@ static void ifc_bidi(layout_engine *e, const box *b, ivec *iv) {
         }
     }
   }
-  free(iv->v);
+  ui_mem_free(iv->v);
   *iv = ov;
 }
 
@@ -1092,7 +1093,7 @@ static ifc *ifc_get(layout_engine *e, box *b) {
       f->n = iv.n;
     }
   }
-  free(iv.v);
+  ui_mem_free(iv.v);
   b->ifc = f;
   return f;
 }
@@ -2778,7 +2779,7 @@ static void paint_context(layout_engine *e, box *b) {
   paint_flow(e, b);
   for (; i < np; ++i)
     paint_context(e, pos[i]);
-  free(pos);
+  ui_mem_free(pos);
   if (b->clips) {
     emit_scrollbars(e, b);
     pi_push(e, P_POP, b);
@@ -2796,7 +2797,7 @@ layout_status layout_create(dom_document *doc, style_engine *styles,
   *out = NULL;
   if (doc == NULL || styles == NULL)
     return LAYOUT_ERR_INVALID_ARG;
-  layout_engine *e = calloc(1, sizeof *e);
+  layout_engine *e = ui_mem_calloc(1, sizeof *e);
   if (e == NULL)
     return LAYOUT_ERR_NOMEM;
   e->doc = doc;
@@ -2810,9 +2811,9 @@ static void free_ifcs(layout_engine *e) {
   for (size_t i = 0; i < e->nbox; ++i) {
     ifc *f = e->index[i]->ifc;
     if (f != NULL) {
-      free(f->runs);
-      free(f->frags);
-      free(f->seq);
+      ui_mem_free(f->runs);
+      ui_mem_free(f->frags);
+      ui_mem_free(f->seq);
       e->index[i]->ifc = NULL;
     }
   }
@@ -2824,18 +2825,18 @@ void layout_destroy(layout_engine *e) {
   free_ifcs(e);
   while (e->arena != NULL) {
     arena_block *n = e->arena->next;
-    free(e->arena);
+    ui_mem_free(e->arena);
     e->arena = n;
   }
-  free(e->index);
-  free(e->runs);
-  free(e->items);
-  free(e->scratch);
-  free(e->ptext);
-  free(e->vx);
-  free(e->order);
-  free(e->scrolls);
-  free(e);
+  ui_mem_free(e->index);
+  ui_mem_free(e->runs);
+  ui_mem_free(e->items);
+  ui_mem_free(e->scratch);
+  ui_mem_free(e->ptext);
+  ui_mem_free(e->vx);
+  ui_mem_free(e->order);
+  ui_mem_free(e->scrolls);
+  ui_mem_free(e);
 }
 
 void layout_set_measurer(layout_engine *e, const layout_text_measurer *m) {
@@ -3083,11 +3084,35 @@ static dl_color with_opacity(style_color c, float opacity) {
   return d;
 }
 
+/* CSS 2.1 14.2: the box whose background paints the canvas: the root's,
+ * or body's when an HTML root has a transparent one. NULL: none. */
+static const box *canvas_box(const layout_engine *e) {
+  const box *r = e->root;
+  if (r == NULL || !e->laid_out)
+    return NULL;
+  if (r->cs->background_color.a > 0)
+    return r;
+  const dom_node *body = dom_body(e->doc);
+  for (const box *b = r->first; b != NULL && body != NULL; b = b->next)
+    if (b->node == body)
+      return b->cs->background_color.a > 0 ? b : NULL;
+  return NULL;
+}
+
 layout_status layout_paint(const layout_engine *e, dl_list *list,
                            float scroll_y, float scale,
                            layout_text_paint_fn paint_text, void *ud) {
   if (e == NULL || list == NULL || !(scale > 0))
     return LAYOUT_ERR_INVALID_ARG;
+  /* the canvas first, under everything, over the whole viewport; its box
+   * then skips its own background */
+  const box *canvas = canvas_box(e);
+  if (canvas != NULL) {
+    dl_color bg = with_opacity(canvas->cs->background_color, canvas->opacity);
+    dl_rect all = {0, 0, e->vw * scale, e->vh * scale};
+    if (bg.a > 0)
+      dl_fill_rect(list, all, bg);
+  }
   for (size_t i = 0; i < e->nitems; ++i) {
     const pitem *p = &e->items[i];
     float sy = p->fixed ? 0 : scroll_y;
@@ -3150,7 +3175,7 @@ layout_status layout_paint(const layout_engine *e, dl_list *list,
         rad.bl *= scale;
       }
       dl_color bg = with_opacity(cs->background_color, b->opacity);
-      if (bg.a > 0) {
+      if (bg.a > 0 && b != canvas) {
         if (rad.tl > 0 || rad.tr > 0 || rad.br > 0 || rad.bl > 0)
           dl_fill_rounded_rect(list, r, rad, bg);
         else

@@ -1,5 +1,5 @@
 add_library(ut STATIC support/ut.c)
-ui_target_defaults(ut)
+ui_target_defaults(ut NO_CORE)
 target_include_directories(ut PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/support)
 
 # ui_add_test(<name> SOURCES <files...> LIBS <targets...> [LABELS <labels...>])
@@ -148,9 +148,36 @@ ui_add_test(text_test
 target_compile_definitions(text_test PRIVATE
   UI_TEST_FONT_DIR="${UI_TEST_FONT_DIR}")
 
+ui_add_test(mem_test
+  SOURCES core/mem_test.c
+  LIBS ui_ui ui_text_layout ui_image
+  LABELS unit)
+target_compile_definitions(mem_test PRIVATE
+  UI_TEST_FONT_DIR="${UI_TEST_FONT_DIR}")
+
 ui_add_test(text_layout_test
   SOURCES text_layout/text_layout_test.c
   LIBS ui_text_layout
   LABELS unit)
 target_compile_definitions(text_layout_test PRIVATE
   UI_TEST_FONT_DIR="${UI_TEST_FONT_DIR}")
+
+# htmlui.dll seen from outside: only htmlui.h and the DLL (no static
+# library, so not even ut's allocator copy), next to the test.
+ui_add_test(abi_test
+  SOURCES embed/abi_test.c
+  LIBS htmlui
+  LABELS unit)
+set(UI_PUBLIC_HEADERS
+  ${PROJECT_SOURCE_DIR}/src/core/include/ui_mem.h
+  ${PROJECT_SOURCE_DIR}/src/dom/include/dom.h
+  ${PROJECT_SOURCE_DIR}/src/page/include/page.h
+  ${PROJECT_SOURCE_DIR}/src/ui/include/ui.h
+  ${PROJECT_SOURCE_DIR}/src/ui/include/ui_app.h
+  ${PROJECT_SOURCE_DIR}/src/embed/include/htmlui.h)
+string(REPLACE ";" "\\;" headers_arg "${UI_PUBLIC_HEADERS}")
+target_compile_definitions(abi_test PRIVATE
+  "UI_PUBLIC_HEADERS=\"${headers_arg}\"")
+add_custom_command(TARGET abi_test POST_BUILD
+  COMMAND ${CMAKE_COMMAND} -E copy_if_different
+          $<TARGET_FILE:htmlui> $<TARGET_FILE_DIR:abi_test>)

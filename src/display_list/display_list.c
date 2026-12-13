@@ -1,3 +1,4 @@
+#include "ui_mem.h"
 #include "display_list.h"
 
 #include <math.h>
@@ -16,15 +17,15 @@ struct dl_list {
 dl_status dl_create(dl_list **out) {
   if (out == NULL)
     return DL_ERR_INVALID_ARG;
-  *out = calloc(1, sizeof **out);
+  *out = ui_mem_calloc(1, sizeof **out);
   return *out ? DL_OK : DL_ERR_NOMEM;
 }
 
 void dl_destroy(dl_list *list) {
   if (list == NULL)
     return;
-  free(list->cmds);
-  free(list);
+  ui_mem_free(list->cmds);
+  ui_mem_free(list);
 }
 
 void dl_reset(dl_list *list) {
@@ -63,7 +64,7 @@ static dl_status push(dl_list *list, const dl_cmd *cmd) {
     size_t cap = list->capacity ? list->capacity * 2 : DL_INITIAL_CAPACITY;
     if (cap > SIZE_MAX / sizeof *list->cmds)
       return fail(list, DL_ERR_NOMEM);
-    dl_cmd *p = realloc(list->cmds, cap * sizeof *p);
+    dl_cmd *p = ui_mem_realloc(list->cmds, cap * sizeof *p);
     if (p == NULL)
       return fail(list, DL_ERR_NOMEM);
     list->cmds = p;

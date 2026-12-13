@@ -96,7 +96,8 @@ dom_node_type dom_type(const dom_node *node);
 const char *dom_tag(const dom_node *node, size_t *len);
 /* Character data of a text or comment node; NULL for other nodes. */
 const char *dom_data(const dom_node *node, size_t *len);
-/* All text in the subtree, concatenated (like Node.textContent). */
+/* All text in the subtree, concatenated (like Node.textContent), NUL
+ * terminated; free *out with dom_free. */
 dom_status dom_text_content(const dom_node *node, char **out, size_t *len);
 /* Replaces the element's children with one text node (or none if empty). */
 dom_status dom_set_text(dom_node *node, const char *text, size_t len);

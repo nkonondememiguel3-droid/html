@@ -10,6 +10,8 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 find_package(Vulkan REQUIRED COMPONENTS glslc)
 
+# The allocator hook (ui_mem.h) every library goes through
+add_subdirectory(src/core)
 # Document tree (lexbor wrapped, never exposed)
 add_subdirectory(src/dom)
 # CSS parsing, selectors and the cascade
@@ -28,6 +30,8 @@ add_subdirectory(src/display_list)
 # Vulkan renderer (no Vulkan types in its public header)
 add_subdirectory(src/render)
 add_subdirectory(src/ui)
+# htmlui.dll: the library behind one frozen C ABI, for embedding
+add_subdirectory(src/embed)
 
 # Command-line tool: parse an HTML file and print it back.
 add_executable(${PROJECT_NAME} main.c)
@@ -35,11 +39,14 @@ ui_target_defaults(${PROJECT_NAME})
 ui_executable_runtime(${PROJECT_NAME})
 target_link_libraries(${PROJECT_NAME} PRIVATE ui_dom)
 
+if(UI_BUILD_TESTS)
+  enable_testing() # before examples: some register their self-tests
+endif()
+
 if(UI_BUILD_EXAMPLES)
   add_subdirectory(examples)
 endif()
 
 if(UI_BUILD_TESTS)
-  enable_testing()
   add_subdirectory(tests)
 endif()

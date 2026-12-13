@@ -1,5 +1,6 @@
 /* Win32 implementation of plat.h. This file and plat_win32_vk.c are the only
  * places in the project that include <windows.h> for windowing. */
+#include "ui_mem.h"
 #include "plat.h"
 #include "plat_internal.h"
 
@@ -143,7 +144,7 @@ plat_status plat_clipboard_set_text(plat_window *w, const char *utf8,
   size_t extra = 0;
   for (size_t i = 0; i < len; ++i)
     extra += utf8[i] == '\n' && (i == 0 || utf8[i - 1] != '\r');
-  char *crlf = malloc(len + extra + 1);
+  char *crlf = ui_mem_malloc(len + extra + 1);
   if (crlf == NULL)
     return PLAT_ERR_NOMEM;
   size_t o = 0;
@@ -157,7 +158,7 @@ plat_status plat_clipboard_set_text(plat_window *w, const char *utf8,
   crlf[o] = '\0';
   size_t n = plat_utf8_to_utf16(crlf, NULL, 0);
   if (n == (size_t)-1) {
-    free(crlf);
+    ui_mem_free(crlf);
     return PLAT_ERR_INVALID_ARG;
   }
   HGLOBAL mem = NULL;
@@ -167,13 +168,13 @@ plat_status plat_clipboard_set_text(plat_window *w, const char *utf8,
     if (dst == NULL) {
       if (mem != NULL)
         GlobalFree(mem);
-      free(crlf);
+      ui_mem_free(crlf);
       return PLAT_ERR_NOMEM;
     }
     plat_utf8_to_utf16(crlf, dst, n + 1);
     GlobalUnlock(mem);
   }
-  free(crlf);
+  ui_mem_free(crlf);
   if (!open_clipboard(w->hwnd)) {
     if (mem != NULL)
       GlobalFree(mem);
@@ -198,7 +199,7 @@ char *plat_clipboard_get_text(plat_window *w) {
   const uint16_t *src = h ? GlobalLock(h) : NULL;
   if (src != NULL) {
     size_t n = plat_utf16_to_utf8(src, NULL, 0);
-    if (n != (size_t)-1 && (out = malloc(n + 1)) != NULL) {
+    if (n != (size_t)-1 && (out = ui_mem_malloc(n + 1)) != NULL) {
       plat_utf16_to_utf8(src, out, n + 1);
       size_t o = 0; /* "\r\n" -> "\n" */
       for (size_t i = 0; out[i]; ++i)
@@ -421,7 +422,7 @@ static wchar_t *to_wide(const char *utf8) {
   size_t n = plat_utf8_to_utf16(utf8, NULL, 0);
   if (n == (size_t)-1)
     return NULL;
-  wchar_t *buf = malloc((n + 1) * sizeof *buf);
+  wchar_t *buf = ui_mem_malloc((n + 1) * sizeof *buf);
   if (buf != NULL)
     plat_utf8_to_utf16(utf8, (uint16_t *)buf, n + 1);
   return buf;
@@ -454,9 +455,9 @@ plat_status plat_window_create(const plat_window_desc *desc,
   if (title == NULL)
     return PLAT_ERR_NOMEM;
 
-  plat_window *w = calloc(1, sizeof *w);
+  plat_window *w = ui_mem_calloc(1, sizeof *w);
   if (w == NULL) {
-    free(title);
+    ui_mem_free(title);
     return PLAT_ERR_NOMEM;
   }
   plat_queue_init(&w->queue);
@@ -469,17 +470,17 @@ plat_status plat_window_create(const plat_window_desc *desc,
   w->ex_style = WS_EX_APPWINDOW;
 
   if (!register_class(w->hinstance)) {
-    free(title);
-    free(w);
+    ui_mem_free(title);
+    ui_mem_free(w);
     return PLAT_ERR_OS;
   }
 
   HWND hwnd = CreateWindowExW(w->ex_style, PLAT_CLASS_NAME, title, w->style,
                               CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT,
                               CW_USEDEFAULT, NULL, NULL, w->hinstance, w);
-  free(title);
+  ui_mem_free(title);
   if (hwnd == NULL) {
-    free(w);
+    ui_mem_free(w);
     return PLAT_ERR_OS;
   }
 
@@ -488,7 +489,7 @@ plat_status plat_window_create(const plat_window_desc *desc,
   w->dpi = GetDpiForWindow(hwnd);
   if (!set_client_size(w, width, height)) {
     DestroyWindow(hwnd);
-    free(w);
+    ui_mem_free(w);
     return PLAT_ERR_OS;
   }
   RECT rc;
@@ -515,7 +516,7 @@ void plat_window_destroy(plat_window *w) {
   /* Fails with ERROR_CLASS_HAS_WINDOWS while other windows exist; the last
    * window to go unregisters it. */
   UnregisterClassW(PLAT_CLASS_NAME, w->hinstance);
-  free(w);
+  ui_mem_free(w);
 }
 
 static void pump(void) {
@@ -614,7 +615,7 @@ plat_status plat_window_set_title(plat_window *w, const char *title) {
   if (wide == NULL)
     return PLAT_ERR_NOMEM;
   BOOL ok = SetWindowTextW(w->hwnd, wide);
-  free(wide);
+  ui_mem_free(wide);
   if (!ok) {
     w->last_error = GetLastError();
     return PLAT_ERR_OS;
@@ -630,12 +631,12 @@ size_t plat_window_title(const plat_window *w, char *buf, size_t cap) {
   int len = GetWindowTextLengthW(w->hwnd);
   if (len <= 0)
     return 0;
-  wchar_t *wide = malloc(((size_t)len + 1) * sizeof *wide);
+  wchar_t *wide = ui_mem_malloc(((size_t)len + 1) * sizeof *wide);
   if (wide == NULL)
     return 0;
   GetWindowTextW(w->hwnd, wide, len + 1);
   size_t n = plat_utf16_to_utf8((const uint16_t *)wide, buf, cap);
-  free(wide);
+  ui_mem_free(wide);
   return n == (size_t)-1 ? 0 : n;
 }
 

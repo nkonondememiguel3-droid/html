@@ -12,6 +12,7 @@
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
+#include "ui_mem.h"
 #include <windows.h>
 
 #include "conc.h"
@@ -142,18 +143,18 @@ conc_status conc_pool_create(unsigned threads, conc_pool **out) {
   *out = NULL;
   if (threads == 0)
     threads = processor_count();
-  conc_pool *p = calloc(1, sizeof *p);
+  conc_pool *p = ui_mem_calloc(1, sizeof *p);
   if (p == NULL)
     return CONC_ERR_NOMEM;
   InitializeSRWLock(&p->lock);
   InitializeConditionVariable(&p->has_work);
   p->cap = 64;
-  p->q = malloc(p->cap * sizeof *p->q);
-  p->threads = calloc(threads, sizeof *p->threads);
+  p->q = ui_mem_malloc(p->cap * sizeof *p->q);
+  p->threads = ui_mem_calloc(threads, sizeof *p->threads);
   if (p->q == NULL || p->threads == NULL) {
-    free(p->q);
-    free(p->threads);
-    free(p);
+    ui_mem_free(p->q);
+    ui_mem_free(p->threads);
+    ui_mem_free(p);
     return CONC_ERR_NOMEM;
   }
   for (unsigned i = 0; i < threads; ++i) {
@@ -182,9 +183,9 @@ void conc_pool_destroy(conc_pool *p) {
   /* With no workers (creation failed), run what was queued here. */
   while (p->nthreads == 0 && try_run_one(p))
     ;
-  free(p->threads);
-  free(p->q);
-  free(p);
+  ui_mem_free(p->threads);
+  ui_mem_free(p->q);
+  ui_mem_free(p);
 }
 
 unsigned conc_pool_threads(const conc_pool *p) { return p ? p->nthreads : 0; }
@@ -197,14 +198,14 @@ conc_status conc_go(conc_pool *p, conc_fn fn, void *arg) {
   AcquireSRWLockExclusive(&p->lock);
   if (p->count == p->cap) {
     size_t cap = p->cap * 2;
-    task *q = malloc(cap * sizeof *q);
+    task *q = ui_mem_malloc(cap * sizeof *q);
     if (q == NULL) {
       ReleaseSRWLockExclusive(&p->lock);
       return CONC_ERR_NOMEM;
     }
     for (size_t i = 0; i < p->count; ++i)
       q[i] = p->q[(p->head + i) % p->cap];
-    free(p->q);
+    ui_mem_free(p->q);
     p->q = q;
     p->head = 0;
     p->cap = cap;
@@ -372,7 +373,7 @@ conc_status conc_chan_create(size_t elem, size_t cap, conc_chan **out) {
   *out = NULL;
   if (elem == 0 || cap > ((size_t)-1) / 2 / elem)
     return CONC_ERR_INVALID_ARG;
-  conc_chan *c = calloc(1, sizeof *c);
+  conc_chan *c = ui_mem_calloc(1, sizeof *c);
   if (c == NULL)
     return CONC_ERR_NOMEM;
   InitializeSRWLock(&c->lock);
@@ -380,9 +381,9 @@ conc_status conc_chan_create(size_t elem, size_t cap, conc_chan **out) {
   c->elem = elem;
   c->cap = cap;
   c->slots = cap ? cap : 1; /* unbuffered: one hand-off slot */
-  c->buf = malloc(c->slots * elem);
+  c->buf = ui_mem_malloc(c->slots * elem);
   if (c->buf == NULL) {
-    free(c);
+    ui_mem_free(c);
     return CONC_ERR_NOMEM;
   }
   *out = c;
@@ -392,8 +393,8 @@ conc_status conc_chan_create(size_t elem, size_t cap, conc_chan **out) {
 void conc_chan_destroy(conc_chan *c) {
   if (c == NULL)
     return;
-  free(c->buf);
-  free(c);
+  ui_mem_free(c->buf);
+  ui_mem_free(c);
 }
 
 static void changed(conc_chan *c) {

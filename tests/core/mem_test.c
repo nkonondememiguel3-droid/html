@@ -1,0 +1,310 @@
+/*
+ * mem_test.c - the allocator hook.
+ *
+ * main installs a counting allocator (on the process heap, so the debug
+ * CRT never sees its blocks) before anything else allocates. The
+ * pipeline below touches every module and every third-party library:
+ * lexbor (HTML, CSS, selectors), FreeType, HarfBuzz, SheenBidi,
+ * libunibreak and stb_image. It must allocate only through the hook,
+ * give everything back, and survive any allocation failing.
+ */
+#include "dom.h"
+#include "display_list.h"
+#include "image.h"
+#include "layout.h"
+#include "page.h"
+#include "text.h"
+#include "text_layout.h"
+#include "ui.h"
+#include "ui_mem.h"
+#include "ut.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#if defined(_DEBUG) && !defined(__SANITIZE_ADDRESS__)
+#include <crtdbg.h>
+#define CRT_HOOK 1
+#else
+#define CRT_HOOK 0
+#endif
+
+/* --- the counting allocator --------------------------------------------- */
+
+static struct {
+  long long calls;  /* allocations and reallocations asked for */
+  long long live;   /* blocks not freed */
+  long long fail_at; /* the call that fails (1-based); 0: none */
+  long long failed;
+} g;
+
+static void *count_alloc(void *ud, size_t size) {
+  (void)ud;
+  if (++g.calls == g.fail_at) {
+    ++g.failed;
+    return NULL;
+  }
+  void *p = HeapAlloc(GetProcessHeap(), 0, size);
+  if (p != NULL)
+    ++g.live;
+  return p;
+}
+
+static void *count_realloc(void *ud, void *p, size_t size) {
+  (void)ud;
+  if (++g.calls == g.fail_at) {
+    ++g.failed;
+    return NULL;
+  }
+  return HeapReAlloc(GetProcessHeap(), 0, p, size);
+}
+
+static void count_free(void *ud, void *p) {
+  (void)ud;
+  --g.live;
+  HeapFree(GetProcessHeap(), 0, p);
+}
+
+static const ui_allocator counting = {count_alloc, count_realloc,
+                                      count_free, NULL};
+
+/* --- the CRT must see nothing ------------------------------------------- */
+
+#if CRT_HOOK
+static long g_crt;
+static int crt_hook(int type, void *data, size_t size, int use, long req,
+                    const unsigned char *file, int line) {
+  (void)data, (void)size, (void)req, (void)file, (void)line;
+  if (use == _NORMAL_BLOCK && type != _HOOK_FREE)
+    ++g_crt;
+  return 1;
+}
+#endif
+
+/* --- the pipeline -------------------------------------------------------- */
+
+static char dir[MAX_PATH], page_path[MAX_PATH];
+
+static void write_file(const char *name, const char *text) {
+  char path[MAX_PATH];
+  snprintf(path, sizeof path, "%s\\%s", dir, name);
+  FILE *f = fopen(path, "wb");
+  if (f != NULL) {
+    fputs(text, f);
+    fclose(f);
+  }
+}
+
+static void quiet(const char *file, unsigned line, unsigned col,
+                  const char *message, void *ud) {
+  (void)file, (void)line, (void)col, (void)message, (void)ud;
+}
+
+/* A 2x2 24-bit BMP, bottom-up. */
+static const unsigned char bmp[] = {
+    'B', 'M', 70, 0, 0, 0, 0, 0, 0, 0, 54, 0, 0, 0, /* file header */
+    40, 0, 0, 0, 2, 0, 0, 0, 2, 0, 0, 0, 1, 0, 24, 0, 0, 0, 0, 0,
+    16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 255, 0, 255, 0, 0, 0, /* red, green, padding */
+    255, 0, 0, 255, 255, 255, 0, 0}; /* blue, white, padding */
+
+static void inject(ui *u, plat_event_type type, int x, int y, uint32_t cp) {
+  plat_event e;
+  memset(&e, 0, sizeof e);
+  e.type = type;
+  e.x = x;
+  e.y = y;
+  e.codepoint = cp;
+  e.button = PLAT_BUTTON_LEFT;
+  ui_handle(u, &e);
+}
+
+/* Runs everything once; 1 if every step worked. Frees all it made either
+ * way. `text` adds the real text stack (FreeType, HarfBuzz). */
+static int pipeline(int text) {
+  int ok = 0;
+  text_system *ts = NULL;
+  ui *u = NULL;
+  dl_list *dl = NULL;
+  image img = {0};
+  char *content = NULL;
+  text_layout tl;
+  layout_text_measurer m;
+  page_options po = {0};
+  po.log = quiet;
+  if (text) {
+    if (text_create(NULL, &ts) != TEXT_OK ||
+        text_add_font_file(ts, UI_TEST_FONT_DIR "/DejaVuSans.ttf") !=
+            TEXT_OK)
+      goto done;
+    text_layout_init(&tl, ts);
+    text_layout_measurer(&tl, &m);
+    po.measurer = &m;
+  }
+  if (ui_create(page_path, &po, &u) != UI_OK ||
+      ui_update(u, 400, 300, NULL) != UI_OK)
+    goto done;
+  if (text && text_layout_prepare(&tl, page_layout(ui_page(u))) != TEXT_OK)
+    goto done;
+  if (dl_create(&dl) != DL_OK ||
+      ui_paint(u, dl, text ? text_layout_paint : NULL, text ? &tl : NULL) !=
+          UI_OK)
+    goto done;
+  /* click the field, type, check the value */
+  inject(u, PLAT_EV_MOUSE_MOVE, 50, 70, 0);
+  inject(u, PLAT_EV_MOUSE_DOWN, 50, 70, 0);
+  inject(u, PLAT_EV_MOUSE_UP, 50, 70, 0);
+  inject(u, PLAT_EV_TEXT, 0, 0, 'h');
+  inject(u, PLAT_EV_TEXT, 0, 0, 'i');
+  dom_node *field = dom_get_by_id(ui_document(u), "f");
+  const char *v = field ? ui_value(u, field) : NULL;
+  if (v == NULL || strcmp(v, "hi") != 0)
+    goto done;
+  size_t len = 0;
+  if (dom_text_content(dom_get_by_id(ui_document(u), "t"), &content,
+                       &len) != DOM_OK)
+    goto done;
+  if (ui_file_changed(u, "app.css") == 0) /* a CSS reload */
+    goto done;
+  if (ui_update(u, 300, 300, NULL) != UI_OK)
+    goto done;
+  if (image_decode(bmp, sizeof bmp, &img) != IMAGE_OK || img.width != 2)
+    goto done;
+  const char mixed[] = "abc \xD7\xA9\xD7\x9C\xD7\x95\xD7\x9D def";
+  uint8_t levels[sizeof mixed], brk[sizeof mixed];
+  if (text_bidi_levels(mixed, sizeof mixed - 1, -1, levels, NULL) !=
+          TEXT_OK ||
+      text_line_breaks(mixed, sizeof mixed - 1, brk) != TEXT_OK)
+    goto done;
+  ok = 1;
+done:
+  ui_mem_free(content);
+  image_free(&img);
+  dl_destroy(dl);
+  ui_destroy(u);
+  text_destroy(ts);
+  return ok;
+}
+
+/* --- tests ----------------------------------------------------------------- */
+
+UT_TEST(everything_allocates_through_the_hook) {
+  long long calls = g.calls, live = g.live;
+#if CRT_HOOK
+  g_crt = 0;
+  _CRT_ALLOC_HOOK old = _CrtSetAllocHook(crt_hook);
+#endif
+  int ok = pipeline(1);
+#if CRT_HOOK
+  _CrtSetAllocHook(old);
+  UT_ASSERT_EQ_INT(0, g_crt); /* nothing went around the hook */
+#endif
+  UT_ASSERT(ok);
+  UT_ASSERT(g.calls - calls > 100);
+  UT_ASSERT_EQ_INT(live, g.live); /* and all of it came back */
+}
+
+UT_TEST(the_allocator_is_fixed_once_used) {
+  UT_ASSERT_EQ_INT(UI_MEM_IN_USE, ui_set_allocator(&counting));
+  UT_ASSERT_EQ_INT(UI_MEM_IN_USE, ui_set_allocator(NULL));
+}
+
+UT_TEST(the_helpers_follow_c) {
+  char *s = ui_mem_strdup("hello");
+  UT_ASSERT_EQ_STR("hello", s);
+  s = ui_mem_realloc(s, 64);
+  UT_ASSERT_EQ_STR("hello", s);
+  ui_mem_free(s);
+  ui_mem_free(NULL);
+  UT_ASSERT(ui_mem_calloc((size_t)-1 / 2, 4) == NULL); /* overflow */
+  int *z = ui_mem_calloc(8, sizeof *z);
+  UT_ASSERT_NOT_NULL(z);
+  for (int i = 0; i < 8; ++i)
+    UT_ASSERT_EQ_INT(0, z[i]);
+  ui_mem_free(z);
+  void *p = ui_mem_malloc(0); /* a real block, freed like any other */
+  UT_ASSERT_NOT_NULL(p);
+  ui_mem_free(p);
+  UT_ASSERT(ui_mem_strdup(NULL) == NULL);
+}
+
+/* Fails allocation 1, 2, 3, ... of the pipeline in turn: each run must
+ * end without a crash and without a leak. */
+static void sweep(int text) {
+  long long base_live = g.live, start = g.calls;
+  g.fail_at = 0;
+  UT_ASSERT(pipeline(text));
+  long long total = g.calls - start, runs = 0, failures = 0;
+  UT_ASSERT_EQ_INT(base_live, g.live);
+  for (long long n = 1; n <= total; ++n) {
+    g.failed = 0;
+    if (getenv("MEM_TRACE"))
+      fprintf(stderr, "fail %lld/%lld\n", n, total);
+    g.fail_at = g.calls + n;
+    int ok = pipeline(text);
+    g.fail_at = 0;
+    ++runs;
+    failures += !ok;
+    if (g.live != base_live) {
+      fprintf(stderr, "  leak of %lld block(s) when allocation %lld of %lld "
+                      "failed\n", g.live - base_live, n, total);
+      UT_ASSERT_EQ_INT(base_live, g.live);
+    }
+  }
+  printf("  %lld allocations, %lld runs, %lld reported the failure\n", total,
+         runs, failures);
+  UT_ASSERT(failures > runs / 2); /* most failures are reported, not hidden */
+}
+
+UT_TEST(out_of_memory_fails_cleanly) { sweep(0); }
+
+UT_TEST(out_of_memory_fails_cleanly_with_real_text) { sweep(1); }
+
+static void remove_dir(void) {
+  const char *names[] = {"index.html", "app.css"};
+  for (size_t i = 0; i < 2; ++i) {
+    char path[MAX_PATH];
+    snprintf(path, sizeof path, "%s\\%s", dir, names[i]);
+    DeleteFileA(path);
+  }
+  RemoveDirectoryA(dir);
+}
+
+int main(void) {
+  /* first, before anything can allocate */
+  if (ui_set_allocator(&counting) != UI_MEM_OK) {
+    fprintf(stderr, "mem_test: the allocator could not be set\n");
+    return 1;
+  }
+  text_global_init(); /* HarfBuzz's tables, freed at exit */
+  char tmp[MAX_PATH];
+  GetTempPathA(sizeof tmp, tmp);
+  snprintf(dir, sizeof dir, "%sui_mem_%lu", tmp, GetCurrentProcessId());
+  CreateDirectoryA(dir, NULL);
+  snprintf(page_path, sizeof page_path, "%s\\index.html", dir);
+  write_file("index.html",
+             "<!doctype html><link rel=stylesheet href=app.css>"
+             "<h1 id=t>Hello <b>world</b> \xD7\xA9\xD7\x9C\xD7\x95\xD7\x9D</h1>"
+             "<form><input id=f><input type=checkbox checked>"
+             "<button>Go</button></form><ul><li class=a>one<li>two</ul>"
+             "<img src=missing.png>");
+  write_file("app.css",
+             "body{margin:0;font:16px DejaVu Sans}h1{margin:0;height:50px}"
+             "#f{display:block;width:200px;height:30px}"
+             ".a:hover,li:nth-child(2){color:red}"
+             "ul{display:flex;gap:4px}");
+  static const ut_case cases[] = {
+      UT_CASE(everything_allocates_through_the_hook),
+      UT_CASE(the_allocator_is_fixed_once_used),
+      UT_CASE(the_helpers_follow_c),
+      UT_CASE(out_of_memory_fails_cleanly),
+      UT_CASE(out_of_memory_fails_cleanly_with_real_text),
+  };
+  int rc = ut_run("mem", cases, UT_COUNT(cases));
+  remove_dir();
+  return rc;
+}

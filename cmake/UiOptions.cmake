@@ -30,7 +30,10 @@ if(UI_ENABLE_ASAN)
   endif()
 endif()
 
+# ui_target_defaults(<target> [NO_CORE]): NO_CORE leaves out ui_core (for
+# code that must not carry its own copy, like a DLL's tests).
 function(ui_target_defaults target)
+  cmake_parse_arguments(D "NO_CORE" "" "" ${ARGN})
   set_target_properties(${target} PROPERTIES
     C_STANDARD 11
     C_STANDARD_REQUIRED ON
@@ -50,6 +53,16 @@ function(ui_target_defaults target)
     if(UI_WARNINGS_AS_ERRORS)
       target_compile_options(${target} PRIVATE -Werror)
     endif()
+  endif()
+  # Every library allocates through ui_core (ui_mem.h).
+  get_target_property(type ${target} TYPE)
+  # A DLL keeps it private: its users call the DLL's copy (ui_mem_free),
+  # never a static one of their own.
+  if(D_NO_CORE)
+  elseif(type STREQUAL "SHARED_LIBRARY")
+    target_link_libraries(${target} PRIVATE ui_core)
+  elseif(NOT target STREQUAL "ui_core" AND NOT type STREQUAL "EXECUTABLE")
+    target_link_libraries(${target} PUBLIC ui_core)
   endif()
 endfunction()
 

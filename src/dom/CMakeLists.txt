@@ -11,6 +11,11 @@ FetchContent_Declare(
   GIT_REPOSITORY https://github.com/lexbor/lexbor.git
   GIT_TAG        v3.0.1
   GIT_SHALLOW    TRUE
+  # Out-of-memory fixes found by tests/core/mem_test.c: failed document,
+  # parser, tokenizer and tree setups crashed or leaked.
+  PATCH_COMMAND ${CMAKE_COMMAND}
+    -DPATCH=${PROJECT_SOURCE_DIR}/cmake/patches/lexbor-3.0.1-oom.patch
+    -P ${PROJECT_SOURCE_DIR}/cmake/ApplyPatch.cmake
   SYSTEM)
 FetchContent_MakeAvailable(lexbor)
 
@@ -19,6 +24,7 @@ FetchContent_MakeAvailable(lexbor)
 if(MSVC)
   target_compile_options(lexbor_static PRIVATE /utf-8)
 endif()
+ui_redirect_allocations(lexbor_static)
 
 # The document tree. lexbor is private: nothing in include/ exposes it.
 add_library(ui_dom STATIC dom.c strmap.c)

@@ -1,3 +1,4 @@
+#include "ui_mem.h"
 #include "dl_encode.h"
 
 #include <stdlib.h>
@@ -89,7 +90,7 @@ static int reserve(dl_instances *v, size_t extra) {
       return 0;
     cap *= 2;
   }
-  dl_instance *p = realloc(v->data, cap * sizeof *p);
+  dl_instance *p = ui_mem_realloc(v->data, cap * sizeof *p);
   if (p == NULL)
     return 0;
   v->data = p;
@@ -203,7 +204,7 @@ void dl_instances_clear(dl_instances *v) {
 void dl_instances_free(dl_instances *v) {
   if (v == NULL)
     return;
-  free(v->data);
+  ui_mem_free(v->data);
   v->data = NULL;
   v->count = v->capacity = 0;
 }

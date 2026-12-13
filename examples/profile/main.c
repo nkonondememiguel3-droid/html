@@ -340,7 +340,7 @@ static int text_is(profile *p, const char *id, const char *want) {
   dom_node *n = by_id(p, id);
   int same = n != NULL && dom_text_content(n, &t, &len) == DOM_OK && t &&
              strcmp(t, want) == 0;
-  free(t);
+  dom_free(t);
   return same;
 }
 

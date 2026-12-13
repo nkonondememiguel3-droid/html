@@ -2,6 +2,7 @@
  * text_unicode.c - bidi levels (SheenBidi, UAX #9), visual reordering
  * (rule L2) and line break opportunities (libunibreak, UAX #14).
  */
+#include "ui_mem.h"
 #include "text_internal.h"
 
 #include <SheenBidi.h>
@@ -89,7 +90,7 @@ text_status text_line_breaks(const char *utf8, size_t len, uint8_t *brk) {
   if (len == 0)
     return TEXT_OK;
   char small[256];
-  char *b = len <= sizeof small ? small : malloc(len);
+  char *b = len <= sizeof small ? small : ui_mem_malloc(len);
   if (b == NULL)
     return TEXT_ERR_NOMEM;
   /* libunibreak marks the opportunity after each code unit; we mark the
@@ -101,6 +102,6 @@ text_status text_line_breaks(const char *utf8, size_t len, uint8_t *brk) {
                  : b[i] == LINEBREAK_MUSTBREAK ? 2
                                                : 0;
   if (b != small)
-    free(b);
+    ui_mem_free(b);
   return TEXT_OK;
 }

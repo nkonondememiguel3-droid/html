@@ -1,6 +1,7 @@
 /* Integration tests for the Win32 window backend. Windows are created hidden
  * unless a test needs a visible state change. */
 #include "plat.h"
+#include "ui_mem.h"
 #include "ut.h"
 
 #include <stdlib.h>
@@ -291,7 +292,7 @@ UT_TEST(clipboard_text_round_trips) {
   UT_ASSERT_EQ_INT(PLAT_OK, plat_clipboard_set_text(w, text, strlen(text)));
   char *got = plat_clipboard_get_text(w);
   int same = got != NULL && strcmp(got, text) == 0;
-  free(got);
+  ui_mem_free(got);
   /* on the clipboard itself, lines end in CRLF */
   int crlf = 0;
   if (OpenClipboard(NULL)) {
@@ -306,11 +307,11 @@ UT_TEST(clipboard_text_round_trips) {
   char *empty = plat_clipboard_get_text(w);
   if (saved != NULL)
     plat_clipboard_set_text(w, saved, strlen(saved));
-  free(saved);
+  ui_mem_free(saved);
   UT_ASSERT(same);
   UT_ASSERT(crlf);
   UT_ASSERT(empty == NULL);
-  free(empty);
+  ui_mem_free(empty);
   UT_ASSERT_EQ_INT(PLAT_ERR_INVALID_ARG, plat_clipboard_set_text(NULL, "x", 1));
   UT_ASSERT(plat_clipboard_get_text(NULL) == NULL);
   plat_window_destroy(w);
