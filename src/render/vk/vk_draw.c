@@ -33,6 +33,8 @@ static render_status create_pipeline(render *r) {
                                  sizeof(push_constants)};
     VkPipelineLayoutCreateInfo layout = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+        .setLayoutCount = 1,
+        .pSetLayouts = &r->atlas_set_layout,
         .pushConstantRangeCount = 1,
         .pPushConstantRanges = &range,
     };
@@ -62,7 +64,7 @@ static render_status create_pipeline(render *r) {
   };
   VkVertexInputBindingDescription binding = {0, sizeof(dl_instance),
                                              VK_VERTEX_INPUT_RATE_INSTANCE};
-  VkVertexInputAttributeDescription attrs[6] = {
+  VkVertexInputAttributeDescription attrs[7] = {
       {0, 0, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(dl_instance, rect)},
       {1, 0, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(dl_instance, radii)},
       {2, 0, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(dl_instance, widths)},
@@ -70,12 +72,13 @@ static render_status create_pipeline(render *r) {
       {4, 0, VK_FORMAT_R32G32B32A32_SFLOAT,
        offsetof(dl_instance, clip_radii)},
       {5, 0, VK_FORMAT_R8G8B8A8_UNORM, offsetof(dl_instance, color)},
+      {6, 0, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(dl_instance, uv)},
   };
   VkPipelineVertexInputStateCreateInfo vertex_input = {
       .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
       .vertexBindingDescriptionCount = 1,
       .pVertexBindingDescriptions = &binding,
-      .vertexAttributeDescriptionCount = 6,
+      .vertexAttributeDescriptionCount = 7,
       .pVertexAttributeDescriptions = attrs,
   };
   VkPipelineInputAssemblyStateCreateInfo assembly = {
@@ -200,6 +203,8 @@ render_status rvk_draw_pending(render *r, frame_slot *f) {
   vkCmdSetScissor(f->cmd, 0, 1, &scissor);
   vkCmdPushConstants(f->cmd, r->pipeline_layout, VK_SHADER_STAGE_VERTEX_BIT,
                      0, sizeof pc, &pc);
+  vkCmdBindDescriptorSets(f->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                          r->pipeline_layout, 0, 1, &r->atlas_set, 0, NULL);
   vkCmdBindVertexBuffers(f->cmd, 0, 1, &f->instances.buffer, &offset);
   vkCmdDraw(f->cmd, 6, (uint32_t)count, 0, 0);
   return RENDER_OK;

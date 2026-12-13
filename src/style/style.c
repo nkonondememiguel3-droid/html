@@ -827,6 +827,7 @@ static void copy_prop(style_computed *to, const style_computed *from,
   case CSS_PROP_FONT_STYLE: to->font_style = from->font_style; break;
   case CSS_PROP_TEXT_ALIGN: to->text_align = from->text_align; break;
   case CSS_PROP_WHITE_SPACE: to->white_space = from->white_space; break;
+  case CSS_PROP_DIRECTION: to->direction = from->direction; break;
   case CSS_PROP_TEXT_DECORATION_LINE: to->text_decoration = from->text_decoration; break;
   case CSS_PROP_LINE_HEIGHT: to->line_height = from->line_height; break;
   case CSS_PROP_LETTER_SPACING: to->letter_spacing = from->letter_spacing; break;
@@ -964,6 +965,7 @@ static void apply_value(style_engine *e, style_computed *c,
   case CSS_PROP_FONT_STYLE: c->font_style = (uint8_t)v->ident; break;
   case CSS_PROP_TEXT_ALIGN: c->text_align = (uint8_t)v->ident; break;
   case CSS_PROP_WHITE_SPACE: c->white_space = (uint8_t)v->ident; break;
+  case CSS_PROP_DIRECTION: c->direction = (uint8_t)v->ident; break;
   case CSS_PROP_TEXT_DECORATION_LINE:
     c->text_decoration = (uint8_t)v->ident;
     break;

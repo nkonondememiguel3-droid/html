@@ -666,6 +666,183 @@ UT_TEST(custom_measurer) {
   teardown();
 }
 
+/* --- bidi and line breaks ------------------------------------------------
+ * A toy bidi algorithm keeps these tests free of fonts and Unicode data:
+ * upper-case letters are right-to-left, lower-case left-to-right, and
+ * anything else takes the direction of the strong letters around it when
+ * they agree, else the paragraph's. */
+
+static int toy_class(unsigned char c) {
+  if (c >= 'A' && c <= 'Z')
+    return 1;
+  if (c >= 'a' && c <= 'z')
+    return 0;
+  return -1;
+}
+
+static void toy_bidi(const char *s, size_t len, int base, uint8_t *levels,
+                     void *ud) {
+  (void)ud;
+  for (size_t i = 0; i < len; ++i) {
+    int k = toy_class((unsigned char)s[i]);
+    if (k < 0) {
+      int before = base, after = base;
+      for (size_t j = i; j-- > 0;)
+        if (toy_class((unsigned char)s[j]) >= 0) {
+          before = toy_class((unsigned char)s[j]);
+          break;
+        }
+      for (size_t j = i + 1; j < len; ++j)
+        if (toy_class((unsigned char)s[j]) >= 0) {
+          after = toy_class((unsigned char)s[j]);
+          break;
+        }
+      k = before == after ? before : base;
+    }
+    /* level: the lowest of the right parity at or above the base */
+    levels[i] = (uint8_t)(k == base ? base : base + 1);
+  }
+}
+
+static void toy_breaks(const char *s, size_t len, uint8_t *out, void *ud) {
+  (void)ud;
+  for (size_t i = 0; i < len; ++i)
+    out[i] = (uint8_t)(i > 0 && s[i - 1] == '-');
+}
+
+static void use_toy_unicode(void) {
+  layout_text_measurer m = {0};
+  m.advance = fixed_advance;
+  m.metrics = fixed_metrics;
+  m.bidi = toy_bidi;
+  m.breaks = toy_breaks;
+  layout_set_measurer(lay, &m);
+  UT_ASSERT_EQ_INT(LAYOUT_OK, layout_run(lay, 800, 600, 1, NULL));
+}
+
+/* fixed metrics: 10px per byte, ascent 10, descent 5: baseline 10 */
+
+UT_TEST(rtl_paragraph_starts_at_the_right) {
+  setup("<div dir=rtl>AB CD</div>", NULL);
+  use_toy_unicode();
+  const layout_text_run *r;
+  UT_ASSERT_EQ_UINT(1, runs(&r));
+  ASSERT_RUN(r[0], "AB CD", 750, 10, 50);
+  UT_ASSERT_EQ_UINT(1, r[0].level);
+  teardown();
+}
+
+UT_TEST(rtl_text_inside_ltr_keeps_its_block_together) {
+  setup("<div>ab CD EF gh</div>", NULL);
+  use_toy_unicode();
+  const layout_text_run *r;
+  UT_ASSERT_EQ_UINT(3, runs(&r));
+  ASSERT_RUN(r[0], "ab ", 0, 10, 30);
+  ASSERT_RUN(r[1], "CD EF", 30, 10, 50);
+  ASSERT_RUN(r[2], " gh", 80, 10, 30);
+  UT_ASSERT_EQ_UINT(0, r[0].level);
+  UT_ASSERT_EQ_UINT(1, r[1].level);
+  UT_ASSERT_EQ_UINT(0, r[2].level);
+  teardown();
+}
+
+UT_TEST(ltr_text_inside_rtl_is_reordered) {
+  setup("<div dir=rtl>AB cd ef GH</div>", NULL);
+  use_toy_unicode();
+  const layout_text_run *r;
+  UT_ASSERT_EQ_UINT(3, runs(&r)); /* logical order */
+  ASSERT_RUN(r[0], "AB ", 770, 10, 30);
+  ASSERT_RUN(r[1], "cd ef", 720, 10, 50);
+  ASSERT_RUN(r[2], " GH", 690, 10, 30);
+  UT_ASSERT_EQ_UINT(1, r[0].level);
+  UT_ASSERT_EQ_UINT(2, r[1].level);
+  UT_ASSERT_EQ_UINT(1, r[2].level);
+  teardown();
+}
+
+UT_TEST(rtl_lines_break_in_logical_order) {
+  setup("<div dir=rtl style='width:50px'>AB CD EF</div>", NULL);
+  use_toy_unicode();
+  const layout_text_run *r;
+  UT_ASSERT_EQ_UINT(2, runs(&r));
+  ASSERT_RUN(r[0], "AB CD", 0, 10, 50);
+  ASSERT_RUN(r[1], "EF", 30, 25, 20);
+  teardown();
+}
+
+UT_TEST(atomic_inlines_take_part_in_reordering) {
+  setup("<div dir=rtl>AB<span id=ib style='display:inline-block;"
+        "width:10px;height:10px'></span>CD</div>",
+        NULL);
+  use_toy_unicode();
+  const layout_text_run *r;
+  UT_ASSERT_EQ_UINT(2, runs(&r));
+  ASSERT_RUN(r[0], "AB", 780, 10, 20);
+  ASSERT_RUN(r[1], "CD", 750, 10, 20);
+  ASSERT_NEAR(770, box("ib").border_box.x);
+  teardown();
+}
+
+UT_TEST(inline_boxes_follow_their_text_in_rtl) {
+  setup("<div dir=rtl>AB <b id=b>CD</b> EF</div>", NULL);
+  use_toy_unicode();
+  ASSERT_NEAR(750, box("b").border_box.x);
+  ASSERT_NEAR(20, box("b").border_box.w);
+  teardown();
+}
+
+UT_TEST(inline_box_edges_stay_on_their_physical_side_in_rtl) {
+  /* margin-left stays on the left, padding-right on the right */
+  setup("<div dir=rtl>AB<b id=b style='margin-left:10px;padding-right:5px'>"
+        "CD</b></div>",
+        NULL);
+  use_toy_unicode();
+  ASSERT_NEAR(755, box("b").border_box.x);
+  ASSERT_NEAR(25, box("b").border_box.w);
+  const layout_text_run *r;
+  UT_ASSERT_EQ_UINT(2, runs(&r));
+  ASSERT_RUN(r[1], "CD", 755, 10, 20);
+  teardown();
+}
+
+UT_TEST(start_and_end_follow_the_direction) {
+  setup("<div id=s dir=rtl>AB</div><div dir=rtl style='text-align:end'>AB"
+        "</div><div dir=rtl style='text-align:left'>AB</div>"
+        "<div style='text-align:end'>ab</div>",
+        NULL);
+  use_toy_unicode();
+  const layout_text_run *r;
+  UT_ASSERT_EQ_UINT(4, runs(&r));
+  ASSERT_NEAR(780, r[0].x);
+  ASSERT_NEAR(0, r[1].x);
+  ASSERT_NEAR(0, r[2].x);
+  ASSERT_NEAR(780, r[3].x);
+  teardown();
+}
+
+UT_TEST(measurer_breaks_split_words) {
+  setup("<div style='width:50px'>aaa-bbb</div>", NULL);
+  use_toy_unicode();
+  const layout_text_run *r;
+  UT_ASSERT_EQ_UINT(2, runs(&r));
+  ASSERT_RUN(r[0], "aaa-", 0, 10, 40);
+  ASSERT_RUN(r[1], "bbb", 0, 25, 30);
+  /* no break callback: one unbreakable word */
+  layout_text_measurer m = {fixed_advance, fixed_metrics, NULL};
+  layout_set_measurer(lay, &m);
+  UT_ASSERT_EQ_INT(LAYOUT_OK, layout_run(lay, 800, 600, 1, NULL));
+  UT_ASSERT_EQ_UINT(1, runs(&r));
+  teardown();
+}
+
+UT_TEST(nowrap_ignores_measurer_breaks) {
+  setup("<div style='width:50px;white-space:nowrap'>aaa-bbb</div>", NULL);
+  use_toy_unicode();
+  const layout_text_run *r;
+  UT_ASSERT_EQ_UINT(1, runs(&r));
+  teardown();
+}
+
 UT_TEST(destroy_order_does_not_matter) {
   setup("<div id=a>x</div>", NULL);
   style_engine_destroy(styles);
@@ -727,6 +904,16 @@ int main(void) {
       UT_CASE(relayout_only_when_something_changed),
       UT_CASE(text_edits_relayout),
       UT_CASE(custom_measurer),
+      UT_CASE(rtl_paragraph_starts_at_the_right),
+      UT_CASE(rtl_text_inside_ltr_keeps_its_block_together),
+      UT_CASE(ltr_text_inside_rtl_is_reordered),
+      UT_CASE(rtl_lines_break_in_logical_order),
+      UT_CASE(atomic_inlines_take_part_in_reordering),
+      UT_CASE(inline_boxes_follow_their_text_in_rtl),
+      UT_CASE(inline_box_edges_stay_on_their_physical_side_in_rtl),
+      UT_CASE(start_and_end_follow_the_direction),
+      UT_CASE(measurer_breaks_split_words),
+      UT_CASE(nowrap_ignores_measurer_breaks),
       UT_CASE(destroy_order_does_not_matter),
       UT_CASE(large_document),
   };

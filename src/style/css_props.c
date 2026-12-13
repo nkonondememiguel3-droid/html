@@ -692,6 +692,9 @@ static const kwmap k_list_type[] = {
 static const kwmap k_list_position[] = {{"outside", STYLE_LIST_OUTSIDE},
                                         {"inside", STYLE_LIST_INSIDE},
                                         {NULL, 0}};
+static const kwmap k_direction[] = {{"ltr", STYLE_DIR_LTR},
+                                    {"rtl", STYLE_DIR_RTL},
+                                    {NULL, 0}};
 static const kwmap k_white_space[] = {{"normal", STYLE_WS_NORMAL},
                                       {"nowrap", STYLE_WS_NOWRAP},
                                       {"pre", STYLE_WS_PRE},
@@ -821,6 +824,7 @@ static const prop_info k_props[CSS_PROP_COUNT] = {
                                   k_list_type},
     [CSS_PROP_LIST_STYLE_POSITION] = {"list-style-position", K_KEYWORD, 1,
                                       k_list_position},
+    [CSS_PROP_DIRECTION] = {"direction", K_KEYWORD, 1, k_direction},
 };
 
 int css_prop_inherited(css_prop prop) {

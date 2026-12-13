@@ -7,7 +7,7 @@
 
 /* --- memory ------------------------------------------------------------- */
 
-static uint32_t find_memory(const render *r, uint32_t type_bits,
+uint32_t rvk_find_memory(const render *r, uint32_t type_bits,
                             VkMemoryPropertyFlags want) {
   for (uint32_t i = 0; i < r->mem_props.memoryTypeCount; ++i)
     if ((type_bits & (1u << i)) &&
@@ -29,7 +29,7 @@ render_status rvk_buffer_create(render *r, VkDeviceSize size,
   VkMemoryRequirements req;
   vkGetBufferMemoryRequirements(r->device, out->buffer, &req);
   /* Coherent: no explicit flush/invalidate needed for writes or readback. */
-  uint32_t type = find_memory(r, req.memoryTypeBits,
+  uint32_t type = rvk_find_memory(r, req.memoryTypeBits,
                               VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
                                   VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
   if (type == UINT32_MAX) {
@@ -152,10 +152,10 @@ render_status rvk_offscreen_create(render *r, uint32_t width,
   RVK_TRY(r, vkCreateImage(r->device, &info, NULL, &r->images[0]));
   VkMemoryRequirements req;
   vkGetImageMemoryRequirements(r->device, r->images[0], &req);
-  uint32_t type = find_memory(r, req.memoryTypeBits,
+  uint32_t type = rvk_find_memory(r, req.memoryTypeBits,
                               VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
   if (type == UINT32_MAX)
-    type = find_memory(r, req.memoryTypeBits, 0);
+    type = rvk_find_memory(r, req.memoryTypeBits, 0);
   VkMemoryAllocateInfo alloc = {
       .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
       .allocationSize = req.size,

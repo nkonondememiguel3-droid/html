@@ -254,6 +254,63 @@ UT_TEST(submit_and_readback_check_state) {
   teardown(f);
 }
 
+/* An 8x8 atlas: left half full coverage, right half empty, one
+ * half-coverage texel at (2, 6). */
+static void fill_atlas(uint8_t *a) {
+  for (int y = 0; y < 8; ++y)
+    for (int x = 0; x < 8; ++x)
+      a[y * 8 + x] = x < 4 ? 255 : 0;
+  a[6 * 8 + 2] = 128;
+}
+
+UT_TEST(glyphs_sample_the_atlas) {
+  fixture *f = setup();
+  uint8_t atlas[64];
+  fill_atlas(atlas);
+  UT_ASSERT_EQ_INT(RENDER_ERR_INVALID_ARG,
+                   render_update_atlas(f->r, atlas, 8, 8, 4, 2));
+  UT_ASSERT_EQ_INT(RENDER_OK, render_update_atlas(f->r, atlas, 8, 8, 0, 8));
+  /* a glyph at (10, 10) from the whole atlas, one clipped at x = 44 */
+  dl_glyph(f->list, dl_make_rect(10, 10, 8, 8), dl_make_rect(0, 0, 8, 8),
+           red);
+  dl_push_clip(f->list, dl_make_rect(0, 0, 44, H), dl_uniform_radii(0));
+  dl_glyph(f->list, dl_make_rect(40, 10, 8, 8), dl_make_rect(0, 0, 8, 8),
+           red);
+  dl_pop_clip(f->list);
+  draw(f, (render_color){0, 0, 0, 1});
+  ASSERT_PIXEL(f, 10, 10, 255, 0, 0, 255); /* covered texel */
+  ASSERT_PIXEL(f, 13, 17, 255, 0, 0, 255);
+  ASSERT_PIXEL(f, 14, 10, 0, 0, 0, 255);   /* empty texel */
+  ASSERT_PIXEL(f, 17, 17, 0, 0, 0, 255);
+  ASSERT_PIXEL(f, 9, 12, 0, 0, 0, 255);    /* outside the glyph */
+  ASSERT_PIXEL(f, 18, 12, 0, 0, 0, 255);
+  const uint8_t *half = at(f, 12, 16);
+  UT_ASSERT_MSG(half[0] > 100 && half[0] < 160, "half coverage: %d", half[0]);
+  ASSERT_PIXEL(f, 43, 12, 255, 0, 0, 255); /* inside the clip */
+  ASSERT_PIXEL(f, 40, 12, 255, 0, 0, 255);
+  /* Update only rows 0..2 to full coverage: they change, the rest keep
+   * the old contents. */
+  memset(atlas, 255, 16);
+  UT_ASSERT_EQ_INT(RENDER_OK, render_update_atlas(f->r, atlas, 8, 8, 0, 2));
+  draw(f, (render_color){0, 0, 0, 1});
+  ASSERT_PIXEL(f, 16, 11, 255, 0, 0, 255); /* row 1, right half: now set */
+  ASSERT_PIXEL(f, 16, 14, 0, 0, 0, 255);   /* row 4: unchanged */
+  ASSERT_PIXEL(f, 43, 11, 255, 0, 0, 255); /* clipped glyph: inside */
+  ASSERT_PIXEL(f, 45, 11, 0, 0, 0, 255);   /* and cut at x = 44 */
+  /* A new size replaces the atlas. */
+  uint8_t big[16 * 16];
+  memset(big, 255, sizeof big);
+  UT_ASSERT_EQ_INT(RENDER_OK, render_update_atlas(f->r, big, 16, 16, 0, 16));
+  draw(f, (render_color){0, 0, 0, 1});
+  ASSERT_PIXEL(f, 17, 17, 255, 0, 0, 255);
+  /* Not inside a frame. */
+  UT_ASSERT_EQ_INT(RENDER_OK, render_begin_frame(f->r, white));
+  UT_ASSERT_EQ_INT(RENDER_ERR_STATE,
+                   render_update_atlas(f->r, big, 16, 16, 0, 16));
+  UT_ASSERT_EQ_INT(RENDER_OK, render_end_frame(f->r));
+  teardown(f);
+}
+
 int main(void) {
   static const ut_case cases[] = {
       UT_CASE(headless_requires_size),
@@ -268,6 +325,7 @@ int main(void) {
       UT_CASE(many_instances_grow_the_buffer),
       UT_CASE(several_submits_per_frame_accumulate),
       UT_CASE(submit_and_readback_check_state),
+      UT_CASE(glyphs_sample_the_atlas),
   };
   return ut_run("render_draw", cases, UT_COUNT(cases));
 }

@@ -23,6 +23,10 @@ typedef struct frame_slot {
   VkSemaphore image_acquired; /* window mode only */
   VkFence in_flight;
   vk_buffer instances; /* this frame's instance data */
+  vk_buffer atlas_staging; /* glyph atlas rows uploaded by this frame */
+  VkCommandPool upload_pool; /* atlas uploads: their own submission */
+  VkCommandBuffer upload_cmd;
+  VkFence upload_done;
 } frame_slot;
 
 struct render {
@@ -64,6 +68,19 @@ struct render {
   VkFormat pipeline_format;
   dl_instances pending; /* instances submitted this frame */
 
+  /* glyph atlas: R8 image sampled 1:1 by glyph instances */
+  VkDescriptorSetLayout atlas_set_layout;
+  VkDescriptorPool atlas_pool;
+  VkDescriptorSet atlas_set;
+  VkSampler atlas_sampler;
+  VkImage atlas_image;
+  VkDeviceMemory atlas_memory;
+  VkImageView atlas_view;
+  uint32_t atlas_w, atlas_h;
+  uint8_t *atlas_mirror;      /* CPU copy; dirty rows are uploaded */
+  uint32_t atlas_y0, atlas_y1; /* dirty rows, empty when y0 == y1 */
+  int atlas_initialized;      /* image has been written once */
+
   /* frame state */
   frame_slot frames[FRAMES_IN_FLIGHT];
   uint32_t frame_index;
@@ -93,6 +110,22 @@ void rvk_buffer_destroy(render *r, vk_buffer *b);
 render_status rvk_swapchain_create(render *r);
 render_status rvk_offscreen_create(render *r, uint32_t width, uint32_t height);
 void rvk_target_destroy(render *r);
+
+uint32_t rvk_find_memory(const render *r, uint32_t type_bits,
+                         VkMemoryPropertyFlags flags);
+void rvk_image_barrier(VkCommandBuffer cmd, VkImage image,
+                       VkPipelineStageFlags2 src_stage,
+                       VkAccessFlags2 src_access,
+                       VkPipelineStageFlags2 dst_stage,
+                       VkAccessFlags2 dst_access, VkImageLayout from,
+                       VkImageLayout to);
+
+/* vk_atlas.c */
+render_status rvk_atlas_init(render *r);
+void rvk_atlas_destroy(render *r);
+/* Uploads the dirty rows in a submission of their own, ahead of the
+ * frame's: queue order and its barriers make the frame see them. */
+render_status rvk_atlas_upload(render *r, frame_slot *f);
 
 /* vk_draw.c */
 render_status rvk_pipeline_ensure(render *r);

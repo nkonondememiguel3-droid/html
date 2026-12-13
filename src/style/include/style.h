@@ -91,6 +91,7 @@ typedef enum { STYLE_BORDER_NONE = 0, STYLE_BORDER_HIDDEN, STYLE_BORDER_SOLID,
                STYLE_BORDER_DASHED, STYLE_BORDER_DOTTED, STYLE_BORDER_DOUBLE,
                STYLE_BORDER_GROOVE, STYLE_BORDER_RIDGE, STYLE_BORDER_INSET,
                STYLE_BORDER_OUTSET } style_border_style;
+typedef enum { STYLE_DIR_LTR = 0, STYLE_DIR_RTL } style_direction;
 typedef enum { STYLE_FONT_NORMAL = 0, STYLE_FONT_ITALIC,
                STYLE_FONT_OBLIQUE } style_font_style;
 typedef enum { STYLE_FLEX_ROW = 0, STYLE_FLEX_ROW_REVERSE, STYLE_FLEX_COLUMN,
@@ -146,6 +147,7 @@ typedef struct style_computed {
   float font_size;         /* px */
   uint16_t font_weight;    /* 1..1000 */
   uint8_t font_style, text_align, white_space, text_decoration;
+  uint8_t direction;          /* inline base direction: STYLE_DIR_* */
   style_length line_height;   /* NORMAL, NUMBER or PX */
   float letter_spacing;       /* px */
 

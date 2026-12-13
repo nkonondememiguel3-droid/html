@@ -5,6 +5,10 @@ layout(location = 2) flat in vec4 v_widths;
 layout(location = 3) flat in vec4 v_clip;
 layout(location = 4) flat in vec4 v_clip_radii;
 layout(location = 5) flat in vec4 v_color;
+layout(location = 6) flat in vec4 v_uv;
+
+// Glyph coverage, drawn 1:1: texel = uv origin + pixel offset in the rect.
+layout(set = 0, binding = 0) uniform sampler2D u_atlas;
 
 layout(location = 0) out vec4 o_color;
 
@@ -24,10 +28,18 @@ float coverage(float dist) { return clamp(0.5 - dist, 0.0, 1.0); }
 
 void main() {
   vec2 p = gl_FragCoord.xy; // pixel centre
-  float cov = coverage(sd_rounded_box(p, v_rect, v_radii));
-
+  float cov;
   vec4 w = v_widths; // top, right, bottom, left
-  if (any(greaterThan(w, vec4(0.0)))) {
+  if (v_uv.z > 0.0) {
+    vec2 t = floor(p - v_rect.xy);
+    bool inside = all(greaterThanEqual(t, vec2(0.0))) &&
+                  all(lessThan(t, v_rect.zw));
+    cov = inside ? texelFetch(u_atlas, ivec2(v_uv.xy + t), 0).r : 0.0;
+  } else {
+    cov = coverage(sd_rounded_box(p, v_rect, v_radii));
+  }
+
+  if (v_uv.z <= 0.0 && any(greaterThan(w, vec4(0.0)))) {
     vec4 inner = vec4(v_rect.x + w.w, v_rect.y + w.x,
                       v_rect.z - w.w - w.y, v_rect.w - w.x - w.z);
     // Inner corner radius = outer radius minus the wider adjacent border.

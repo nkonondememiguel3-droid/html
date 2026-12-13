@@ -524,11 +524,24 @@ UT_TEST(large_document_performance) {
   teardown();
 }
 
+UT_TEST(direction_from_dir_attribute_and_css) {
+  setup("<div id=r dir=rtl><p id=p>t</p><p id=l dir=ltr>l</p>"
+        "<p id=c class=c>c</p></div><p id=n>n</p>");
+  sheet(".c { direction: ltr }");
+  compute();
+  UT_ASSERT_EQ_INT(STYLE_DIR_RTL, cs("r")->direction);
+  UT_ASSERT_EQ_INT(STYLE_DIR_RTL, cs("p")->direction); /* inherited */
+  UT_ASSERT_EQ_INT(STYLE_DIR_LTR, cs("l")->direction);
+  UT_ASSERT_EQ_INT(STYLE_DIR_LTR, cs("c")->direction);
+  UT_ASSERT_EQ_INT(STYLE_DIR_LTR, cs("n")->direction); /* initial */
+}
+
 int main(void) {
   static const ut_case cases[] = {
       UT_CASE(engine_rejects_bad_arguments),
       UT_CASE(nothing_before_first_compute),
       UT_CASE(user_agent_defaults),
+      UT_CASE(direction_from_dir_attribute_and_css),
       UT_CASE(specificity_and_source_order),
       UT_CASE(later_sheets_win_ties),
       UT_CASE(important_and_inline_ordering),

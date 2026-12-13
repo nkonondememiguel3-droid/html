@@ -26,7 +26,8 @@
 extern "C" {
 #endif
 
-/* Vertex-input layout used by the renderer (84 bytes, tightly packed). */
+/* Vertex-input layout used by the renderer (100 bytes, tightly packed).
+ * Glyph instances have uv[2] > 0 and sample the glyph atlas. */
 typedef struct dl_instance {
   float rect[4];       /* x, y, w, h */
   float radii[4];      /* tl, tr, br, bl (normalized) */
@@ -34,6 +35,7 @@ typedef struct dl_instance {
   float clip[4];       /* x, y, w, h */
   float clip_radii[4]; /* tl, tr, br, bl */
   uint32_t color;      /* R | G << 8 | B << 16 | A << 24 (sRGB, straight) */
+  float uv[4];         /* glyphs: atlas x, y, w, h in texels; else 0 */
 } dl_instance;
 
 typedef struct dl_instances {

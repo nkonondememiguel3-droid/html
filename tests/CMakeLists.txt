@@ -94,3 +94,27 @@ ui_add_test(conc_test
   SOURCES conc/conc_test.c
   LIBS ui_conc
   LABELS unit)
+
+# DejaVu fonts for the text tests: fixed fonts, so results do not depend on
+# what is installed. Covers Latin, Hebrew and Arabic (Sans).
+ui_fetch_archive(dejavu
+  URL https://github.com/dejavu-fonts/dejavu-fonts/releases/download/version_2_37/dejavu-fonts-ttf-2.37.zip
+  FILE dejavu-fonts-ttf-2.37.zip
+  SHA256 7576310b219e04159d35ff61dd4a4ec4cdba4f35c00e002a136f00e96a908b0a
+  SOURCE_SUBDIR none)
+FetchContent_MakeAvailable(dejavu)
+set(UI_TEST_FONT_DIR "${dejavu_SOURCE_DIR}/ttf" CACHE INTERNAL "")
+
+ui_add_test(text_test
+  SOURCES text/text_test.c
+  LIBS ui_text
+  LABELS unit)
+target_compile_definitions(text_test PRIVATE
+  UI_TEST_FONT_DIR="${UI_TEST_FONT_DIR}")
+
+ui_add_test(text_layout_test
+  SOURCES text_layout/text_layout_test.c
+  LIBS ui_text_layout
+  LABELS unit)
+target_compile_definitions(text_layout_test PRIVATE
+  UI_TEST_FONT_DIR="${UI_TEST_FONT_DIR}")

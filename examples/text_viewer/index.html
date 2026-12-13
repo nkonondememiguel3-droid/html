@@ -1,0 +1,51 @@
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>text_viewer</title></head>
+<body>
+<h1>Text in many scripts</h1>
+<p class=sub>FreeType + HarfBuzz shaping, SheenBidi reordering, libunibreak
+line breaking, Windows font fallback. Resize the window to reflow.</p>
+<div class=grid>
+  <div class="card ltr-accent">
+    <h2>Latin, Greek, Cyrillic</h2>
+    <p class=big>AVATAR Wave To &mdash; office affine</p>
+    <p>Ça déjà vu: naïve façade, <em>Übergrößenträger</em>, <b>bold
+    weight</b> and <i>italic style</i>.</p>
+    <p>Καλημέρα κόσμε &middot; Привет, мир &middot; Xin chào thế giới</p>
+    <p class=serif>Georgia serif, with kerning: Yo, LT, AV.</p>
+    <p class=mono>monospace: if (x != 0) { return 1; }</p>
+  </div>
+  <div class="card rtl" dir=rtl>
+    <h2>العربية</h2>
+    <p class=big>مرحبا بالعالم</p>
+    <p>هذه صفحة تجريبية لعرض النص العربي من اليمين إلى اليسار. يدعم المحرك
+    الحروف المتصلة، والأرقام مثل 2026 و 3.14، وكلمات إنجليزية مثل Vulkan
+    و HarfBuzz داخل الجملة.</p>
+    <p><span class=tag>الخطوط</span><span class=tag>التشكيل</span><span
+    class=tag>الاتجاه</span></p>
+  </div>
+  <div class="card rtl" dir=rtl>
+    <h2>עברית</h2>
+    <p class=big>שלום עולם</p>
+    <p>זהו דף בדיקה להצגת טקסט בעברית מימין לשמאל. המנוע תומך במספרים כמו
+    2026 ו־3.14, ובמילים באנגלית כמו <b>Vulkan</b> בתוך המשפט.</p>
+    <ul><li>גופנים</li><li>עיצוב אותיות</li><li>כיווניות</li></ul>
+  </div>
+  <div class="card ltr-accent">
+    <h2>Mixed directions</h2>
+    <p>The word שלום means peace, and مرحبا بكم means welcome. Numbers
+    stay left to right: עמוד 12 מתוך 40.</p>
+    <p>An English line with an Arabic phrase: <em>النص العربي</em> in the
+    middle, then English again.</p>
+  </div>
+  <div class="card ltr-accent">
+    <h2>CJK line breaking</h2>
+    <p>日本語のテキストは単語の間に空白がなくても、文字ごとに改行できます。</p>
+    <p>中文文本可以在任意汉字之间换行，标点符号不会出现在行首。</p>
+    <p>한국어는 띄어쓰기 단위로 줄을 바꿉니다.</p>
+    <div class=narrow>well-known hyphen-separated words break after
+    hyphens; URLs like example.com/a/b/c break after slashes.</div>
+  </div>
+</div>
+</body>
+</html>

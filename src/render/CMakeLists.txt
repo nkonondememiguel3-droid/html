@@ -20,6 +20,7 @@ add_library(ui_render STATIC
   vk/vk_choose.c
   vk/vk_target.c
   vk/vk_draw.c
+  vk/vk_atlas.c
   ${UI_SHADER_INCS})
 ui_target_defaults(ui_render)
 target_include_directories(ui_render

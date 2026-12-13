@@ -47,6 +47,15 @@ typedef struct layout_text_measurer {
                    void *userdata);
   layout_font_metrics (*metrics)(const style_computed *style, void *userdata);
   void *userdata;
+  /* Optional: line break opportunities inside a word (UAX #14). Sets
+   * out[i] nonzero where a line may break before byte i. Without it,
+   * lines break at spaces only. */
+  void (*breaks)(const char *utf8, size_t len, uint8_t *out, void *userdata);
+  /* Optional: bidi embedding levels (UAX #9), one per byte, of one or
+   * more paragraphs (split at '\n') with base direction `base` (0 ltr,
+   * 1 rtl). Without it, all text takes the paragraph's direction. */
+  void (*bidi)(const char *utf8, size_t len, int base, uint8_t *levels,
+               void *userdata);
 } layout_text_measurer;
 
 typedef struct layout_box_info {
@@ -63,6 +72,7 @@ typedef struct layout_text_run {
   float x, baseline, width;
   float ascent, descent;
   float opacity; /* product of ancestors' opacity */
+  uint8_t level; /* bidi level: odd = right-to-left; text is logical */
 } layout_text_run;
 
 typedef struct layout_engine layout_engine;

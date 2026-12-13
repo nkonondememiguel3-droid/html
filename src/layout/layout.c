@@ -13,6 +13,7 @@
 
 #include <math.h>
 #include <stdio.h>
+#include <float.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -49,6 +50,7 @@ typedef struct item {
   uint8_t space; /* text: whitespace segment */
   uint8_t wrap;  /* a soft wrap opportunity follows */
   uint8_t hang;  /* trailing at a line end: invisible and not measured */
+  uint8_t level; /* bidi embedding level (odd: right-to-left) */
   struct box *b;
   uint32_t start, len;
   float w;
@@ -57,13 +59,15 @@ typedef struct item {
 typedef struct frag {
   struct box *b;
   float x, y, w, h;
-  uint8_t first, last;
+  uint8_t first, last; /* holds the box's start / end edge */
+  uint8_t rtl;         /* start is on the right */
 } frag;
 
 typedef struct run_rec {
   struct box *b; /* text box */
   uint32_t start, len;
   float x, baseline, w, ascent, descent;
+  uint8_t level;
 } run_rec;
 
 enum { SEQ_FRAG, SEQ_RUN, SEQ_ATOMIC };
@@ -124,7 +128,7 @@ typedef struct box {
 enum { P_BOX, P_FRAG, P_TEXT, P_PUSH, P_POP };
 
 typedef struct pitem {
-  uint8_t type, fixed, first, last, has_clip;
+  uint8_t type, fixed, first, last, has_clip, rtl;
   const box *b;
   layout_rect r;
   layout_rect clip;
@@ -149,6 +153,16 @@ struct layout_engine {
   float vw, vh;
   int laid_out;
   uint32_t style_gen;
+
+  /* scratch for line breaking and bidi */
+  uint8_t *scratch;
+  size_t cap_scratch;
+  char *ptext;
+  size_t cap_ptext;
+  float *vx;
+  size_t cap_vx;
+  uint32_t *order;
+  size_t cap_order;
 
   layout_text_run *runs;
   size_t nruns, cap_runs;
@@ -700,6 +714,46 @@ static item *ipush(layout_engine *e, ivec *iv) {
   return it;
 }
 
+static int push_text(layout_engine *e, ivec *iv, box *t, const char *out,
+                     size_t a, size_t b, int space, int wrap, int hang) {
+  item *it = ipush(e, iv);
+  if (it == NULL)
+    return 0;
+  it->type = IT_TEXT;
+  it->b = t;
+  it->start = (uint32_t)a;
+  it->len = (uint32_t)(b - a);
+  it->space = (uint8_t)space;
+  it->wrap = (uint8_t)wrap;
+  it->hang = (uint8_t)hang;
+  it->w = advance(e, out + a, b - a, t->cs);
+  return 1;
+}
+
+/* One segment of out[a, b): a run of spaces, or a word that the
+ * measurer's break callback may split at its line break opportunities. */
+static int push_segment(layout_engine *e, ivec *iv, box *t, const char *out,
+                        size_t a, size_t b, int space, int wrap, int hang) {
+  size_t len = b - a;
+  if (space || !wrap || e->meas.breaks == NULL || len < 2)
+    return push_text(e, iv, t, out, a, b, space, space && wrap,
+                     space && hang);
+  if (!grow((void **)&e->scratch, &e->cap_scratch, len, 1)) {
+    e->nomem = 1;
+    return 0;
+  }
+  memset(e->scratch, 0, len);
+  e->meas.breaks(out + a, len, e->scratch, e->meas.userdata);
+  size_t from = a;
+  for (size_t k = 1; k < len; ++k)
+    if (e->scratch[k]) {
+      if (!push_text(e, iv, t, out, from, a + k, 0, 1, 0))
+        return 0;
+      from = a + k;
+    }
+  return push_text(e, iv, t, out, from, b, 0, 0, 0);
+}
+
 static void segment_text(layout_engine *e, box *t, ivec *iv, int *prev_space) {
   uint8_t ws = t->cs->white_space;
   int collapse = ws == STYLE_WS_NORMAL || ws == STYLE_WS_NOWRAP ||
@@ -717,19 +771,9 @@ static void segment_text(layout_engine *e, box *t, ivec *iv, int *prev_space) {
 
 #define CLOSE_SEG()                                                            \
   do {                                                                         \
-    if (seg_space >= 0 && o > seg) {                                           \
-      item *it = ipush(e, iv);                                                 \
-      if (it == NULL)                                                          \
-        return;                                                                \
-      it->type = IT_TEXT;                                                      \
-      it->b = t;                                                               \
-      it->start = (uint32_t)seg;                                               \
-      it->len = (uint32_t)(o - seg);                                           \
-      it->space = (uint8_t)seg_space;                                          \
-      it->wrap = (uint8_t)(seg_space && wrap);                                 \
-      it->hang = (uint8_t)(seg_space && hang);                                 \
-      it->w = advance(e, out + seg, o - seg, t->cs);                           \
-    }                                                                          \
+    if (seg_space >= 0 && o > seg &&                                           \
+        !push_segment(e, iv, t, out, seg, o, seg_space, wrap, hang))           \
+      return;                                                                  \
     seg = o;                                                                   \
     seg_space = -1;                                                            \
   } while (0)
@@ -805,6 +849,106 @@ static void segment(layout_engine *e, box *p, ivec *iv, int *prev_space) {
   }
 }
 
+/* Bidi levels of an inline formatting context's items. The paragraph text
+ * is the items' text in order, with U+FFFC for atomic inlines and '\n'
+ * for forced breaks; text items are split where the level changes. Inline
+ * box edges take the level of the content next to them. */
+static void ifc_bidi(layout_engine *e, const box *b, ivec *iv) {
+  uint8_t base = b->cs->direction == STYLE_DIR_RTL;
+  size_t total = 0;
+  for (size_t k = 0; k < iv->n; ++k) {
+    const item *it = &iv->v[k];
+    total += it->type == IT_TEXT     ? it->len
+             : it->type == IT_ATOMIC ? 3
+             : it->type == IT_BREAK  ? 1
+                                     : 0;
+  }
+  if (e->meas.bidi == NULL || total == 0) {
+    for (size_t k = 0; k < iv->n; ++k)
+      iv->v[k].level = base;
+    return;
+  }
+  if (!grow((void **)&e->ptext, &e->cap_ptext, total, 1) ||
+      !grow((void **)&e->scratch, &e->cap_scratch, total, 1)) {
+    e->nomem = 1;
+    return;
+  }
+  size_t pos = 0;
+  for (size_t k = 0; k < iv->n; ++k) {
+    const item *it = &iv->v[k];
+    if (it->type == IT_TEXT) {
+      memcpy(e->ptext + pos, it->b->text + it->start, it->len);
+      pos += it->len;
+    } else if (it->type == IT_ATOMIC) {
+      memcpy(e->ptext + pos, "\xEF\xBF\xBC", 3);
+      pos += 3;
+    } else if (it->type == IT_BREAK) {
+      e->ptext[pos++] = '\n';
+    }
+  }
+  memset(e->scratch, base, total);
+  e->meas.bidi(e->ptext, total, base, e->scratch, e->meas.userdata);
+  const uint8_t *lv = e->scratch;
+
+  ivec ov = {0};
+  pos = 0;
+  for (size_t k = 0; k < iv->n && !e->nomem; ++k) {
+    item src = iv->v[k];
+    if (src.type == IT_TEXT) {
+      size_t from = 0;
+      for (size_t c = 1; c <= src.len; ++c) {
+        if (c < src.len && lv[pos + c] == lv[pos + from])
+          continue;
+        item *it = ipush(e, &ov);
+        if (it == NULL)
+          break;
+        *it = src;
+        it->start = src.start + (uint32_t)from;
+        it->len = (uint32_t)(c - from);
+        it->level = lv[pos + from];
+        if (it->len != src.len) {
+          it->w = advance(e, src.b->text + it->start, it->len, src.b->cs);
+          if (c < src.len && !src.space)
+            it->wrap = 0; /* no break inside a word */
+        }
+        from = c;
+      }
+      pos += src.len;
+      continue;
+    }
+    item *it = ipush(e, &ov);
+    if (it == NULL)
+      break;
+    *it = src;
+    it->level = base;
+    if (src.type == IT_ATOMIC) {
+      it->level = lv[pos];
+      pos += 3;
+    } else if (src.type == IT_BREAK) {
+      pos += 1;
+    }
+  }
+  /* inline box edges: the level of the content they touch */
+  for (size_t k = 0; k < ov.n; ++k) {
+    item *it = &ov.v[k];
+    if (it->type == IT_OPEN) {
+      for (size_t q = k + 1; q < ov.n; ++q)
+        if (ov.v[q].type == IT_TEXT || ov.v[q].type == IT_ATOMIC) {
+          it->level = ov.v[q].level;
+          break;
+        }
+    } else if (it->type == IT_CLOSE) {
+      for (size_t q = k; q-- > 0;)
+        if (ov.v[q].type == IT_TEXT || ov.v[q].type == IT_ATOMIC) {
+          it->level = ov.v[q].level;
+          break;
+        }
+    }
+  }
+  free(iv->v);
+  *iv = ov;
+}
+
 static ifc *ifc_get(layout_engine *e, box *b) {
   if (b->ifc != NULL)
     return b->ifc;
@@ -814,7 +958,9 @@ static ifc *ifc_get(layout_engine *e, box *b) {
   ivec iv = {0};
   int prev_space = 1;
   segment(e, b, &iv, &prev_space);
-  if (iv.n > 0) {
+  if (!e->nomem)
+    ifc_bidi(e, b, &iv);
+  if (iv.n > 0 && !e->nomem) {
     f->items = arena_alloc(e, iv.n * sizeof *f->items);
     if (f->items != NULL) {
       memcpy(f->items, iv.v, iv.n * sizeof *f->items);
@@ -1166,6 +1312,67 @@ static size_t chunk_end(const ifc *f, size_t k, float *w, float *trim,
   return e;
 }
 
+/* Visual left x (relative to the content box) of each item of the line
+ * [i, j) into e->vx: logical order unless some item is right-to-left, then
+ * reordered by rule L2 of UAX #9 (reverse every maximal sequence at or
+ * above each level, from the highest down to the lowest odd one). Hidden
+ * trailing spaces take no room. */
+static int line_visual_x(layout_engine *e, const ifc *f, size_t i, size_t j,
+                         size_t vis_end, float off) {
+  size_t n = j - i;
+  if (!grow((void **)&e->vx, &e->cap_vx, n, sizeof *e->vx) ||
+      !grow((void **)&e->order, &e->cap_order, n, sizeof *e->order)) {
+    e->nomem = 1;
+    return 0;
+  }
+  size_t m = 0;
+  uint8_t top = 0, low_odd = UINT8_MAX;
+  for (size_t q = i; q < j; ++q) {
+    const item *it = &f->items[q];
+    e->vx[q - i] = off;
+    if (q >= vis_end && it->type == IT_TEXT)
+      continue;
+    e->order[m++] = (uint32_t)q;
+    if (it->level > top)
+      top = it->level;
+    if ((it->level & 1) && it->level < low_odd)
+      low_odd = it->level;
+  }
+  if (low_odd != UINT8_MAX)
+    for (unsigned lvl = top; lvl >= low_odd; --lvl)
+      for (size_t k = 0; k < m;) {
+        if (f->items[e->order[k]].level < lvl) {
+          ++k;
+          continue;
+        }
+        size_t end = k;
+        while (end < m && f->items[e->order[end]].level >= lvl)
+          ++end;
+        for (size_t a = k, z = end - 1; a < z; ++a, --z) {
+          uint32_t t = e->order[a];
+          e->order[a] = e->order[z];
+          e->order[z] = t;
+        }
+        k = end;
+      }
+  float x = off;
+  for (size_t k = 0; k < m; ++k) {
+    e->vx[e->order[k] - i] = x;
+    x += f->items[e->order[k]].w;
+  }
+  return 1;
+}
+
+/* A fragment from the visual extent [lo, hi] of its items, less the
+ * margins at its left and right edges. */
+static void set_frag_x(frag *fr, float cx, float off, float lo, float hi,
+                       float lt, float rt) {
+  if (lo > hi)
+    lo = hi = off; /* nothing of it on this line */
+  fr->x = cx + lo + lt;
+  fr->w = maxf(0, hi - rt - lo - lt);
+}
+
 static float ifc_layout(layout_engine *e, box *b, float cw) {
   ifc *f = ifc_get(e, b);
   if (f == NULL)
@@ -1186,21 +1393,31 @@ static float ifc_layout(layout_engine *e, box *b, float cw) {
       c->posref = b;
       it->w = c->m[L] + c->w + c->m[R];
     } else if (it->type == IT_OPEN) {
+      /* An inline box's start edge: its left side in ltr, its right side
+       * in rtl (which reordering then puts on the right). */
       resolve_edges(c, cw);
-      it->w = c->m[L] + c->bd[L] + c->pd[L];
+      int s = it->level & 1 ? R : L;
+      it->w = c->m[s] + c->bd[s] + c->pd[s];
     } else if (it->type == IT_CLOSE) {
-      it->w = c->m[R] + c->bd[R] + c->pd[R];
+      int s = it->level & 1 ? L : R;
+      it->w = c->m[s] + c->bd[s] + c->pd[s];
     }
   }
 
   vmetrics strut = line_metrics(e, b->cs);
   box *stack[64];
+  uint8_t stack_rtl[64];
   size_t frag_of[64];
   int depth = 0;
   float y = 0;
   size_t i = 0;
   int lines = 0;
   uint8_t align = b->cs->text_align;
+  int rtl = b->cs->direction == STYLE_DIR_RTL;
+  if (align == STYLE_TEXT_ALIGN_START || align == STYLE_TEXT_ALIGN_JUSTIFY)
+    align = rtl ? STYLE_TEXT_ALIGN_RIGHT : STYLE_TEXT_ALIGN_LEFT;
+  else if (align == STYLE_TEXT_ALIGN_END)
+    align = rtl ? STYLE_TEXT_ALIGN_LEFT : STYLE_TEXT_ALIGN_RIGHT;
 
   while (i < f->n && !e->nomem) {
     /* 1. pick the items of this line */
@@ -1282,69 +1499,93 @@ static float ifc_layout(layout_engine *e, box *b, float cw) {
     }
     float baseline = y + above;
 
-    /* 4. horizontal placement */
+    /* 4. horizontal placement, in visual order */
     float off = 0;
     if (lw < cw) {
       if (align == STYLE_TEXT_ALIGN_CENTER)
         off = (cw - lw) / 2;
-      else if (align == STYLE_TEXT_ALIGN_RIGHT ||
-               align == STYLE_TEXT_ALIGN_END)
+      else if (align == STYLE_TEXT_ALIGN_RIGHT)
         off = cw - lw;
     }
+    if (!line_visual_x(e, f, i, j, vis_end, off))
+      break;
+    const float *vx = e->vx;
     size_t line_frags = f->nfrags;
+      /* Each open inline box's fragment spans the visual extent of the items
+     * placed while it is open; margins are trimmed at the edge items. */
+    float lo[64], hi[64], lt[64], rt[64];
     /* boxes continuing from the previous line */
     for (int s = 0; s < depth; ++s) {
       frag *fr = content ? add_frag(e, f, stack[s]) : NULL;
-      if (fr != NULL) {
-        fr->x = cx + off;
-        frag_of[s] = (size_t)(fr - f->frags);
-      } else {
-        frag_of[s] = SIZE_MAX;
-      }
+      if (fr != NULL)
+        fr->rtl = stack_rtl[s];
+      frag_of[s] = fr != NULL ? (size_t)(fr - f->frags) : SIZE_MAX;
+      lo[s] = FLT_MAX;
+      hi[s] = -FLT_MAX;
+      lt[s] = rt[s] = 0;
     }
-    float px = off;
     run_rec *run = NULL;
     for (size_t q = i; q < j && !e->nomem; ++q) {
       item *it = &f->items[q];
       box *c = it->b;
-      switch (it->type) {
-      case IT_OPEN: {
-        if (depth < 64) {
-          frag *fr = add_frag(e, f, c);
-          if (fr != NULL) {
-            fr->x = cx + px + c->m[L];
-            fr->first = 1;
-          }
-          stack[depth] = c;
-          frag_of[depth] = fr ? (size_t)(fr - f->frags) : SIZE_MAX;
-          ++depth;
+      float ix = vx[q - i];
+      int hidden = q >= vis_end && it->type == IT_TEXT;
+      if (it->type == IT_OPEN && depth < 64) {
+        frag *fr = add_frag(e, f, c);
+        if (fr != NULL) {
+          fr->first = 1;
+          fr->rtl = it->level & 1;
         }
-        px += it->w;
+        stack[depth] = c;
+        stack_rtl[depth] = it->level & 1;
+        frag_of[depth] = fr ? (size_t)(fr - f->frags) : SIZE_MAX;
+        lo[depth] = FLT_MAX;
+        hi[depth] = -FLT_MAX;
+        lt[depth] = rt[depth] = 0;
+        ++depth;
+      }
+      if (!hidden && it->type != IT_ABS && it->type != IT_BREAK)
+        for (int s = 0; s < depth; ++s) {
+          lo[s] = minf(lo[s], ix);
+          hi[s] = maxf(hi[s], ix + it->w);
+        }
+      switch (it->type) {
+      case IT_OPEN:
+        /* the start margin: left in ltr, right in rtl */
+        if (depth > 0 && stack[depth - 1] == c) {
+          if (it->level & 1)
+            rt[depth - 1] += c->m[R];
+          else
+            lt[depth - 1] += c->m[L];
+        }
         run = NULL;
         break;
-      }
-      case IT_CLOSE: {
-        px += it->w;
+      case IT_CLOSE:
         if (depth > 0 && stack[depth - 1] == c) {
           --depth;
+          if (it->level & 1)
+            lt[depth] += c->m[L];
+          else
+            rt[depth] += c->m[R];
           if (frag_of[depth] != SIZE_MAX) {
             frag *fr = &f->frags[frag_of[depth]];
-            fr->w = cx + px - c->m[R] - fr->x;
+            set_frag_x(fr, cx, off, lo[depth], hi[depth], lt[depth],
+                       rt[depth]);
             fr->last = 1;
           }
         }
         run = NULL;
         break;
-      }
       case IT_TEXT: {
-        if (q >= vis_end) {
+        if (hidden) {
           run = NULL;
           break;
         }
-        if (run != NULL && run->b == c &&
+        if (run != NULL && run->b == c && run->level == it->level &&
             run->start + run->len == it->start) {
           run->len += it->len;
           run->w += it->w;
+          run->x = minf(run->x, cx + ix);
         } else {
           run = add_run(e, f);
           if (run == NULL)
@@ -1353,28 +1594,27 @@ static float ifc_layout(layout_engine *e, box *b, float cw) {
           run->b = c;
           run->start = it->start;
           run->len = it->len;
-          run->x = cx + px;
+          run->x = cx + ix;
           run->baseline = cy + baseline;
           run->w = it->w;
           run->ascent = v.ascent;
           run->descent = v.descent;
+          run->level = it->level;
         }
-        px += it->w;
         break;
       }
       case IT_ATOMIC: {
         float a, z;
         atomic_vm(c, &a, &z);
-        c->x = cx + px + c->m[L];
+        c->x = cx + ix + c->m[L];
         c->y = cy + baseline - a + c->m[T];
         add_atomic_seq(e, f, c);
-        px += it->w;
         run = NULL;
         break;
       }
       case IT_ABS:
         c->sref = b;
-        c->sx = cx + px;
+        c->sx = cx + ix;
         c->sy = cy + y;
         break;
       default:
@@ -1383,10 +1623,9 @@ static float ifc_layout(layout_engine *e, box *b, float cw) {
     }
     /* boxes still open at the end of the line */
     for (int s = 0; s < depth; ++s)
-      if (frag_of[s] != SIZE_MAX) {
-        frag *fr = &f->frags[frag_of[s]];
-        fr->w = maxf(0, cx + off + lw - fr->x);
-      }
+      if (frag_of[s] != SIZE_MAX)
+        set_frag_x(&f->frags[frag_of[s]], cx, off, lo[s], hi[s], lt[s],
+                   rt[s]);
     /* vertical extent of this line's fragments */
     for (size_t q = line_frags; q < f->nfrags; ++q) {
       frag *fr = &f->frags[q];
@@ -2086,7 +2325,7 @@ static void emit_box(layout_engine *e, const box *b) {
 
 static void push_run(layout_engine *e, const box *owner, const box *tb,
                      const char *text, size_t len, float x, float baseline,
-                     float w, float ascent, float descent) {
+                     float w, float ascent, float descent, uint8_t level) {
   if (!grow((void **)&e->runs, &e->cap_runs, e->nruns + 1, sizeof *e->runs)) {
     e->nomem = 1;
     return;
@@ -2101,6 +2340,7 @@ static void push_run(layout_engine *e, const box *owner, const box *tb,
   r->width = w;
   r->ascent = ascent;
   r->descent = descent;
+  r->level = level;
   r->opacity = tb->parent ? tb->parent->opacity : owner->opacity;
   pitem *p = pi_push(e, P_TEXT, tb->parent ? tb->parent : owner);
   if (p == NULL)
@@ -2122,11 +2362,15 @@ static void emit_marker(layout_engine *e, const box *b) {
   vmetrics v = line_metrics(e, b->cs);
   float base = b->has_fb ? b->ay + b->fb
                          : b->ay + b->bd[T] + b->pd[T] + v.above;
-  float x = b->ax + b->bd[L] + b->pd[L] - w - gap;
+  int rtl = b->cs->direction == STYLE_DIR_RTL;
+  /* outside the start edge: left in ltr, right in rtl */
+  float x = rtl ? b->ax + b->w - b->bd[R] - b->pd[R] + gap
+                : b->ax + b->bd[L] + b->pd[L] - w - gap;
   box tmp = *b;
   tmp.node = NULL;
   tmp.parent = (box *)b;
-  push_run(e, b, &tmp, b->marker, len, x, base, w, v.ascent, v.descent);
+  push_run(e, b, &tmp, b->marker, len, x, base, w, v.ascent, v.descent,
+           (uint8_t)rtl);
 }
 
 static void paint_context(layout_engine *e, box *b);
@@ -2148,6 +2392,7 @@ static void paint_ifc(layout_engine *e, box *b) {
       p->r = r;
       p->first = fr->first;
       p->last = fr->last;
+      p->rtl = fr->rtl;
       p->fixed = b->in_fixed;
       p->has_clip = b->has_cclip;
       p->clip = b->cclip;
@@ -2156,7 +2401,7 @@ static void paint_ifc(layout_engine *e, box *b) {
       if (!visible(r->b))
         continue;
       push_run(e, b, r->b, r->b->text + r->start, r->len, b->ax + r->x,
-               b->ay + r->baseline, r->w, r->ascent, r->descent);
+               b->ay + r->baseline, r->w, r->ascent, r->descent, r->level);
     } else if (!positioned(s->b)) {
       paint_context(e, s->b);
     }
@@ -2295,6 +2540,10 @@ void layout_destroy(layout_engine *e) {
   free(e->index);
   free(e->runs);
   free(e->items);
+  free(e->scratch);
+  free(e->ptext);
+  free(e->vx);
+  free(e->order);
   free(e);
 }
 
@@ -2509,10 +2758,12 @@ layout_status layout_paint(const layout_engine *e, dl_list *list,
                    ? 0
                    : b->bd[s] * scale;
       if (p->type == P_FRAG) {
+        /* a box split over lines has its start border on its first
+         * fragment only: the left in ltr, the right in rtl */
         if (!p->first)
-          w[L] = 0;
+          w[p->rtl ? R : L] = 0;
         if (!p->last)
-          w[R] = 0;
+          w[p->rtl ? L : R] = 0;
       }
       int same = 1;
       for (int s = 1; s < 4; ++s)

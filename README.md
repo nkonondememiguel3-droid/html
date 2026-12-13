@@ -7,7 +7,10 @@ and a Vulkan 1.3 renderer draws it in a native window. Windows only for v1.
 
 - Visual Studio 2026 (MSVC) with the C++ desktop workload, CMake 3.28+
 - Vulkan SDK (validation layers are used in debug builds)
-- Third-party libraries are fetched by CMake and pinned (lexbor v3.0.1)
+- Third-party libraries are fetched by CMake and pinned: lexbor v3.0.1,
+  and for text FreeType 2.13.3, HarfBuzz 10.1.0, SheenBidi 2.8, libunibreak
+  6.1 (archives checked by SHA-256 and cached in `.deps/`; the tests also
+  fetch the DejaVu 2.37 fonts)
 
 ## Build, test, run
 
@@ -24,6 +27,9 @@ and a Vulkan 1.3 renderer draws it in a native window. Windows only for v1.
 ./scripts/run-example.ps1 layout_viewer                  # HTML/CSS drawn with Vulkan
 ./scripts/run-example.ps1 layout_viewer --dump 800       # element boxes at 800px
 ./scripts/run-example.ps1 layout_viewer --screenshot out.ppm 1100 720
+./scripts/run-example.ps1 text_viewer                    # Latin, Arabic, Hebrew, CJK
+./scripts/run-example.ps1 text_viewer arabic.html        # an all right-to-left page
+./scripts/run-example.ps1 text_viewer --screenshot t.ppm 1200 900 hebrew.html
 ./scripts/run-example.ps1 conc_pages -Config Release     # parallel layout of 400 pages
 ./scripts/run-example.ps1 conc_pages --pages 1000 --threads 4
 ```
@@ -38,6 +44,8 @@ Or with CMake directly: `cmake --preset msvc`, `cmake --build --preset debug`,
 | `src/dom/` | document tree over lexbor (`dom.h`, no lexbor types exposed): parsing, navigation, attributes, classes, id/class lookup, edits, dirty flags |
 | `src/style/` | CSS tokenizer, properties and shorthands, selectors, stylesheet parser, and the cascade engine (`style.h`): computed styles with incremental restyling |
 | `src/layout/` | box tree, block flow with margin collapsing, line breaking, inline-block, flexbox, positioning, paint order, hit testing (`layout.h`) |
+| `src/text/` | fonts (files and the Windows font folder, CSS weight matching, per-character fallback), HarfBuzz shaping, bidi and line breaks, glyph atlas (`text.h`) |
+| `src/text_layout/` | plugs the text system into layout (measurer, bidi, UAX #14) and painting (`text_layout.h`) |
 | `src/conc/` | Go-style concurrency: thread pool (`conc_go`), `conc_parallel_for`, wait groups, mutexes, channels, `conc_select` (`conc.h`) |
 | `src/platform/` | Win32 window, events, Vulkan surface hook (`plat.h`) |
 | `src/display_list/` | drawing commands (`display_list.h`) and their GPU encoding |
@@ -132,11 +140,71 @@ collapsing), inline formatting (line breaking, `white-space`,
 inline-block), flexbox (direction, wrap, grow/shrink/basis with min/max
 clamping, content-based minimum sizes, `justify-content`, `align-*`,
 `gap`, `order`, auto margins), `position` relative/absolute/fixed, overflow
-clipping, `z-index`, opacity, list markers. Text is measured through a
-callback (`layout_set_measurer`); module 6 plugs in real fonts. Not yet:
+clipping, `z-index`, opacity, list markers, `direction` with bidi
+reordering per line. Text is measured through a callback
+(`layout_set_measurer`); `text_layout.h` provides one with real fonts. Not yet:
 floats, tables, grid, baseline alignment in flex, `vertical-align`,
 scrolling containers, incremental relayout (each change relays out the
 whole page: 2000 cards take about 23 ms in Release).
+
+## Text
+
+```c
+text_global_init();                           /* once, at startup */
+text_options o = {0};
+o.use_system_fonts = 1;                       /* C:\Windows\Fonts */
+o.pool = pool;                                /* optional: parallel rasterizing */
+text_system *ts;
+text_create(&o, &ts);
+text_add_font_file(ts, "fonts/Inter.ttf");    /* app fonts come first */
+
+text_layout tl;
+text_layout_init(&tl, ts);
+layout_text_measurer m;
+text_layout_measurer(&tl, &m);
+layout_set_measurer(layout, &m);
+
+/* each frame, before render_begin_frame: */
+tl.scale = dpi_scale;
+text_layout_prepare(&tl, layout);             /* rasterize new glyphs */
+layout_paint(layout, list, scroll_y, dpi_scale, text_layout_paint, &tl);
+if (text_atlas_dirty(ts, &px, &w, &h, &y0, &y1)) {
+  render_update_atlas(renderer, px, w, h, y0, y1);
+  text_atlas_mark_clean(ts);
+}
+```
+
+- **Fonts.** `font-family` lists are matched against fonts added with
+  `text_add_font_file`, then the Windows font folder (read from the
+  registry, opened on first use). Weight and style follow the CSS Fonts 4
+  matching rules. Generic families map to Times New Roman, Arial, Consolas
+  and Segoe UI. A character missing from the chosen font comes from the
+  next font in the list that has it, then from a fallback list (Segoe UI,
+  Arial, Segoe UI Symbol, Segoe UI Emoji, Microsoft YaHei, Yu Gothic,
+  Malgun Gothic, Nirmala UI, ...). Combining marks stay with their base character's font.
+- **Shaping.** HarfBuzz, per run of one font and one script, so Arabic
+  joins, Indic scripts reorder, and kerning and ligatures apply. Shaped
+  runs are cached.
+- **Bidi.** The `direction` property (and `dir=rtl`/`dir=ltr`) sets the
+  paragraph direction. Each inline formatting context gets embedding
+  levels from SheenBidi (UAX #9); runs are split where the level changes,
+  lines are broken in logical order and then reordered (rule L2). Atomic
+  inlines and inline boxes take part in the reordering; `text-align:
+  start`/`end` and outside list markers follow the direction.
+- **Line breaking.** libunibreak (UAX #14) finds break opportunities
+  inside words: after hyphens and slashes, between CJK characters.
+- **Glyphs.** FreeType rasterizes glyphs at quarter-pixel horizontal
+  positions into one 8-bit atlas (2048x2048 by default), packed in
+  shelves. `text_prepare` rasterizes a frame's new glyphs in parallel on a
+  `conc` pool, with one FreeType library per worker. A full atlas is
+  cleared and rebuilt with the glyphs of the current frame. Only the
+  changed rows are uploaded, in a submission ahead of the frame.
+
+Not yet: colour emoji (drawn as outlines), `unicode-bidi` and `dir=auto`,
+hyphenation, `text-transform`, `word-break`/`overflow-wrap`, vertical
+text, `font-variant` and OpenType feature settings, sub-pixel (LCD)
+antialiasing, justification. An inline box that bidi reordering splits
+into pieces within one line is drawn as one fragment spanning them.
 
 ## Concurrency
 

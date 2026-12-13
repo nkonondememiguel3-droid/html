@@ -7,6 +7,7 @@ layout(location = 2) in vec4 i_widths;     // top, right, bottom, left
 layout(location = 3) in vec4 i_clip;       // x, y, w, h
 layout(location = 4) in vec4 i_clip_radii; // tl, tr, br, bl
 layout(location = 5) in vec4 i_color;      // R8G8B8A8_UNORM, straight alpha
+layout(location = 6) in vec4 i_uv;         // glyphs: atlas texels x, y, w, h
 
 layout(push_constant) uniform Push { vec2 viewport; } pc;
 
@@ -16,6 +17,7 @@ layout(location = 2) flat out vec4 v_widths;
 layout(location = 3) flat out vec4 v_clip;
 layout(location = 4) flat out vec4 v_clip_radii;
 layout(location = 5) flat out vec4 v_color;
+layout(location = 6) flat out vec4 v_uv;
 
 const vec2 corners[6] = vec2[](vec2(0, 0), vec2(1, 0), vec2(0, 1),
                                vec2(0, 1), vec2(1, 0), vec2(1, 1));
@@ -34,4 +36,5 @@ void main() {
   v_clip = i_clip;
   v_clip_radii = i_clip_radii;
   v_color = i_color;
+  v_uv = i_uv;
 }

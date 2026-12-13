@@ -364,6 +364,10 @@ static render_status create_frames(render *r) {
     VkFenceCreateInfo fence = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
                                .flags = VK_FENCE_CREATE_SIGNALED_BIT};
     RVK_TRY(r, vkCreateFence(r->device, &fence, NULL, &f->in_flight));
+    RVK_TRY(r, vkCreateFence(r->device, &fence, NULL, &f->upload_done));
+    RVK_TRY(r, vkCreateCommandPool(r->device, &pool, NULL, &f->upload_pool));
+    alloc.commandPool = f->upload_pool;
+    RVK_TRY(r, vkAllocateCommandBuffers(r->device, &alloc, &f->upload_cmd));
   }
   return RENDER_OK;
 }
@@ -408,6 +412,8 @@ render_status render_create(const render_desc *desc, render **out) {
     st = create_device(r);
   if (st == RENDER_OK)
     st = create_frames(r);
+  if (st == RENDER_OK)
+    st = rvk_atlas_init(r);
   if (st == RENDER_OK) {
     if (headless) {
       st = rvk_offscreen_create(r, desc->headless_width,
@@ -438,11 +444,15 @@ void render_destroy(render *r) {
   if (r->device != VK_NULL_HANDLE) {
     vkDeviceWaitIdle(r->device);
     rvk_pipeline_destroy(r);
+    rvk_atlas_destroy(r);
     rvk_target_destroy(r);
     for (int i = 0; i < FRAMES_IN_FLIGHT; ++i) {
       frame_slot *f = &r->frames[i];
       rvk_buffer_destroy(r, &f->instances);
+      rvk_buffer_destroy(r, &f->atlas_staging);
       vkDestroyFence(r->device, f->in_flight, NULL);
+      vkDestroyFence(r->device, f->upload_done, NULL);
+      vkDestroyCommandPool(r->device, f->upload_pool, NULL);
       vkDestroySemaphore(r->device, f->image_acquired, NULL);
       vkDestroyCommandPool(r->device, f->pool, NULL); /* frees f->cmd */
     }
@@ -467,12 +477,12 @@ void render_notify_resize(render *r) {
 
 /* --- frame loop --------------------------------------------------------- */
 
-static void image_barrier(VkCommandBuffer cmd, VkImage image,
-                          VkPipelineStageFlags2 src_stage,
-                          VkAccessFlags2 src_access,
-                          VkPipelineStageFlags2 dst_stage,
-                          VkAccessFlags2 dst_access, VkImageLayout from,
-                          VkImageLayout to) {
+void rvk_image_barrier(VkCommandBuffer cmd, VkImage image,
+                       VkPipelineStageFlags2 src_stage,
+                       VkAccessFlags2 src_access,
+                       VkPipelineStageFlags2 dst_stage,
+                       VkAccessFlags2 dst_access, VkImageLayout from,
+                       VkImageLayout to) {
   VkImageMemoryBarrier2 barrier = {
       .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
       .srcStageMask = src_stage,
@@ -537,6 +547,9 @@ render_status render_begin_frame(render *r, render_color clear) {
    * both need this slot's previous frame to be finished. */
   RVK_TRY(r, vkWaitForFences(r->device, 1, &f->in_flight, VK_TRUE,
                              UINT64_MAX));
+  render_status ast = rvk_atlas_upload(r, f);
+  if (ast != RENDER_OK)
+    return ast;
   if (r->headless) {
     r->image_index = 0;
   } else {
@@ -562,7 +575,7 @@ render_status render_begin_frame(render *r, render_color clear) {
   /* Previous contents are irrelevant (we clear), so UNDEFINED. The stage
    * matches the acquire semaphore's wait stage in window mode; in headless
    * mode it also orders us after the previous frame's attachment writes. */
-  image_barrier(f->cmd, r->images[r->image_index],
+  rvk_image_barrier(f->cmd, r->images[r->image_index],
                 VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
                 VK_ACCESS_2_NONE,
                 VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
@@ -608,7 +621,7 @@ render_status render_submit(render *r, const dl_list *list) {
 /* Headless: copies the image into the readback buffer, visible to the host
  * once the frame's fence has signalled. */
 static void record_readback(render *r, VkCommandBuffer cmd) {
-  image_barrier(cmd, r->images[0],
+  rvk_image_barrier(cmd, r->images[0],
                 VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
                 VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
                 VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT,
@@ -653,7 +666,7 @@ render_status render_end_frame(render *r) {
   if (r->headless)
     record_readback(r, f->cmd);
   else
-    image_barrier(f->cmd, r->images[r->image_index],
+    rvk_image_barrier(f->cmd, r->images[r->image_index],
                   VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
                   VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
                   VK_PIPELINE_STAGE_2_NONE, VK_ACCESS_2_NONE,

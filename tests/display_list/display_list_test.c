@@ -289,6 +289,41 @@ UT_TEST(encode_appends_and_clear_keeps_capacity) {
   dl_destroy(l);
 }
 
+UT_TEST(glyphs_are_recorded_and_encoded_with_uv) {
+  dl_list *l = new_list();
+  dl_instances v = {0};
+  UT_ASSERT_EQ_INT(DL_OK, dl_glyph(l, dl_make_rect(10, 20, 7, 9),
+                                   dl_make_rect(32, 64, 7, 9), red));
+  /* zero-size uv: nothing to sample, dropped; negative uv: invalid */
+  UT_ASSERT_EQ_INT(DL_OK, dl_glyph(l, dl_make_rect(0, 0, 4, 4),
+                                   dl_make_rect(0, 0, 0, 0), red));
+  UT_ASSERT_EQ_INT(DL_OK, dl_push_clip(l, dl_make_rect(0, 0, 12, 100),
+                                       dl_uniform_radii(0)));
+  UT_ASSERT_EQ_INT(DL_OK, dl_glyph(l, dl_make_rect(10, 20, 7, 9),
+                                   dl_make_rect(1, 2, 7, 9), red));
+  UT_ASSERT_EQ_INT(DL_OK, dl_glyph(l, dl_make_rect(50, 20, 7, 9),
+                                   dl_make_rect(1, 2, 7, 9), red)); /* clipped */
+  UT_ASSERT_EQ_INT(DL_OK, dl_pop_clip(l));
+  UT_ASSERT_EQ_INT(DL_CMD_GLYPH, dl_commands(l)[0].type);
+  UT_ASSERT(dl_commands(l)[0].uv.x == 32 && dl_commands(l)[0].uv.h == 9);
+  UT_ASSERT_EQ_INT(DL_OK, dl_encode(l, 800, 600, &v));
+  UT_ASSERT_EQ_UINT(2, v.count);
+  UT_ASSERT(v.data[0].uv[0] == 32 && v.data[0].uv[1] == 64 &&
+            v.data[0].uv[2] == 7 && v.data[0].uv[3] == 9);
+  UT_ASSERT(v.data[1].clip[2] == 12); /* partially clipped glyph keeps clip */
+  /* boxes carry no uv */
+  dl_reset(l);
+  dl_instances_clear(&v);
+  dl_fill_rect(l, dl_make_rect(0, 0, 5, 5), red);
+  UT_ASSERT_EQ_INT(DL_OK, dl_encode(l, 800, 600, &v));
+  UT_ASSERT(v.data[0].uv[2] == 0);
+  UT_ASSERT_EQ_INT(DL_ERR_INVALID_ARG,
+                   dl_glyph(l, dl_make_rect(0, 0, 1, 1),
+                            dl_make_rect(-1, 0, 1, 1), red));
+  dl_instances_free(&v);
+  dl_destroy(l);
+}
+
 int main(void) {
   static const ut_case cases[] = {
       UT_CASE(create_rejects_null),
@@ -311,6 +346,7 @@ int main(void) {
       UT_CASE(encode_turns_thick_border_into_fill),
       UT_CASE(encode_rejects_invalid_list_and_keeps_output),
       UT_CASE(encode_appends_and_clear_keeps_capacity),
+      UT_CASE(glyphs_are_recorded_and_encoded_with_uv),
   };
   return ut_run("display_list", cases, UT_COUNT(cases));
 }
