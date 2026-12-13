@@ -56,7 +56,8 @@ typedef enum dl_cmd_type {
   DL_CMD_BORDER,    /* rect (outer edge), widths, radii, color */
   DL_CMD_PUSH_CLIP, /* rect, radii */
   DL_CMD_POP_CLIP,
-  DL_CMD_GLYPH /* rect (destination), uv (atlas texels), color */
+  DL_CMD_GLYPH, /* rect (destination), uv (atlas texels), color */
+  DL_CMD_IMAGE  /* rect, radii, uv (image atlas texels), color (tint) */
 } dl_cmd_type;
 
 typedef struct dl_cmd {
@@ -65,7 +66,7 @@ typedef struct dl_cmd {
   dl_radii radii;
   dl_edges widths;
   dl_color color;
-  dl_rect uv; /* glyphs: source rect in the atlas, in texels */
+  dl_rect uv; /* glyphs, images: source rect in their atlas, in texels */
 } dl_cmd;
 
 typedef struct dl_list dl_list;
@@ -88,6 +89,11 @@ dl_status dl_pop_clip(dl_list *list);
 /* A glyph: atlas texels `uv` tinted with `color`, drawn 1:1 at `rect`
  * (same size as uv), so positions should be whole pixels. */
 dl_status dl_glyph(dl_list *list, dl_rect rect, dl_rect uv, dl_color color);
+/* An image from the RGBA image atlas, its `uv` texels stretched over
+ * `rect` (bilinear), rounded by `radii`, multiplied by `color` (white at
+ * alpha a: opacity a / 255). */
+dl_status dl_image(dl_list *list, dl_rect rect, dl_radii radii, dl_rect uv,
+                   dl_color color);
 
 /* First error since create/reset, or DL_ERR_CLIP_UNBALANCED if clips are
  * still open; DL_OK if the list is complete and valid. */

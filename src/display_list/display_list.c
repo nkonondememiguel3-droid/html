@@ -144,6 +144,22 @@ dl_status dl_glyph(dl_list *list, dl_rect rect, dl_rect uv, dl_color color) {
   return push(list, &c);
 }
 
+dl_status dl_image(dl_list *list, dl_rect rect, dl_radii radii, dl_rect uv,
+                   dl_color color) {
+  DL_ENTER(list);
+  if (!valid_rect(rect) || !valid_rect(uv) || uv.x < 0 || uv.y < 0 ||
+      !valid_radii(radii))
+    return fail(list, DL_ERR_INVALID_ARG);
+  dl_cmd c;
+  memset(&c, 0, sizeof c);
+  c.type = DL_CMD_IMAGE;
+  c.rect = rect;
+  c.radii = radii;
+  c.uv = uv;
+  c.color = color;
+  return push(list, &c);
+}
+
 dl_status dl_error(const dl_list *list) {
   if (list == NULL)
     return DL_ERR_INVALID_ARG;

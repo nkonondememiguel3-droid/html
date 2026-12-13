@@ -135,6 +135,7 @@ dl_status dl_encode(const dl_list *list, float viewport_w, float viewport_h,
     case DL_CMD_FILL:
     case DL_CMD_BORDER:
     case DL_CMD_GLYPH:
+    case DL_CMD_IMAGE:
       break;
     }
 
@@ -143,7 +144,8 @@ dl_status dl_encode(const dl_list *list, float viewport_w, float viewport_h,
     if (c->color.a == 0 || is_empty(b) || is_empty(intersect(b, clip->b)))
       continue;
 
-    if (c->type == DL_CMD_GLYPH && (c->uv.w <= 0 || c->uv.h <= 0))
+    if ((c->type == DL_CMD_GLYPH || c->type == DL_CMD_IMAGE) &&
+        (c->uv.w <= 0 || c->uv.h <= 0))
       continue;
     dl_edges w = c->widths;
     if (c->type == DL_CMD_BORDER) {
@@ -180,6 +182,11 @@ dl_status dl_encode(const dl_list *list, float viewport_w, float viewport_h,
       inst->uv[0] = c->uv.x;
       inst->uv[1] = c->uv.y;
       inst->uv[2] = c->uv.w;
+      inst->uv[3] = c->uv.h;
+    } else if (c->type == DL_CMD_IMAGE) {
+      inst->uv[0] = c->uv.x; /* a negative width marks an image */
+      inst->uv[1] = c->uv.y;
+      inst->uv[2] = -c->uv.w;
       inst->uv[3] = c->uv.h;
     } else {
       memset(inst->uv, 0, sizeof inst->uv);

@@ -67,7 +67,45 @@ static const char k_css[] =
     "#g { height: 100px; background: rgb(0, 255, 0) }\n"
     "#k { height: 200px; background: rgb(0, 0, 0) }\n";
 
-static void setup(int hot_reload) {
+static const char k_html[] =
+    "<!doctype html><link rel=stylesheet href=app.css>"
+    "<div id=box></div><div id=s><div id=g></div><div id=k></div></div>";
+
+/* A 24-bit BMP of w x h whose left half is `left` and right half `right`
+ * (0xRRGGBB). */
+static void write_bmp(const char *name, int w, int h, uint32_t left,
+                      uint32_t right) {
+  int stride = (w * 3 + 3) & ~3;
+  size_t size = 54 + (size_t)stride * (size_t)h;
+  uint8_t *b = calloc(1, size);
+  UT_ASSERT_NOT_NULL(b);
+  uint32_t fields[] = {(uint32_t)size, 0, 54, 40, (uint32_t)w, (uint32_t)h};
+  b[0] = 'B';
+  b[1] = 'M';
+  memcpy(b + 2, fields, sizeof fields);
+  b[26] = 1;  /* planes */
+  b[28] = 24; /* bits per pixel */
+  for (int y = 0; y < h; ++y)
+    for (int x = 0; x < w; ++x) {
+      uint32_t c = x < w / 2 ? left : right;
+      uint8_t *p = b + 54 + (size_t)y * (size_t)stride + (size_t)x * 3;
+      p[0] = (uint8_t)c;
+      p[1] = (uint8_t)(c >> 8);
+      p[2] = (uint8_t)(c >> 16);
+    }
+  char path[MAX_PATH];
+  snprintf(path, sizeof path, "%s\\%s", dir, name);
+  FILE *f = fopen(path, "wb");
+  UT_ASSERT_NOT_NULL(f);
+  fwrite(b, 1, size, f);
+  fclose(f);
+  free(b);
+}
+
+static int atlas_size; /* for the next setup; 0: the default */
+
+static void setup_page(int hot_reload, const char *html,
+                       void (*files)(void)) {
   teardown();
   char tmp[MAX_PATH];
   GetTempPathA(sizeof tmp, tmp);
@@ -76,10 +114,9 @@ static void setup(int hot_reload) {
            ++serial);
   UT_ASSERT(CreateDirectoryA(dir, NULL));
   write_file("app.css", k_css);
-  write_file("index.html",
-             "<!doctype html><link rel=stylesheet href=app.css>"
-             "<div id=box></div><div id=s><div id=g></div><div id=k></div>"
-             "</div>");
+  write_file("index.html", html);
+  if (files != NULL)
+    files();
   char path[MAX_PATH];
   snprintf(path, sizeof path, "%s\\index.html", dir);
   ui_app_options o = {0};
@@ -88,8 +125,12 @@ static void setup(int hot_reload) {
   o.width = W;
   o.height = H;
   o.hot_reload = hot_reload;
+  o.image_atlas_size = atlas_size;
+  atlas_size = 0;
   UT_ASSERT_EQ_INT(UI_OK, ui_app_create(&o, &app));
 }
+
+static void setup(int hot_reload) { setup_page(hot_reload, k_html, NULL); }
 
 /* Draws if needed and reads the frame. */
 static void frame(void) {
@@ -207,12 +248,84 @@ UT_TEST(bad_arguments) {
   teardown();
 }
 
+static void picture_files(void) {
+  write_bmp("pic.bmp", 4, 2, 0xFF0000, 0x0000FF);
+  write_file("bad.png", "not a png");
+}
+
+static const char k_img_html[] =
+    "<!doctype html><link rel=stylesheet href=app.css><div id=box></div>"
+    "<img id=a src=pic.bmp style='display:block;width:40px;height:40px'>"
+    "<img id=b src=pic.bmp style='display:block'>"
+    "<img id=c src=missing.png width=10 height=10 style='display:block'>"
+    "<img id=d src=bad.png style='display:block'>"
+    "<div id=after style='height:10px;background:rgb(0,255,0)'></div>";
+
+UT_TEST(images_are_drawn_at_their_size) {
+  setup_page(0, k_img_html, picture_files);
+  frame();
+  UT_ASSERT_EQ_UINT(0xFF0000, rgb(5, 120)); /* #a: 4x2 stretched to 40x40 */
+  UT_ASSERT_EQ_UINT(0x0000FF, rgb(35, 120));
+  UT_ASSERT_EQ_UINT(0xFF0000, rgb(0, 140)); /* #b: natural, 1:1 */
+  UT_ASSERT_EQ_UINT(0xFF0000, rgb(1, 141));
+  UT_ASSERT_EQ_UINT(0x0000FF, rgb(2, 140));
+  UT_ASSERT_EQ_UINT(0x0000FF, rgb(3, 141));
+  UT_ASSERT_EQ_UINT(0xFFFFFF, rgb(4, 140));
+  /* #c (missing) keeps its 10px, #d (undecodable) has no size */
+  UT_ASSERT_EQ_UINT(0xFFFFFF, rgb(5, 147));
+  UT_ASSERT_EQ_UINT(0x00FF00, rgb(5, 152));
+  teardown();
+}
+
+UT_TEST(saved_images_reload) {
+  setup_page(1, k_img_html, picture_files);
+  frame();
+  UT_ASSERT_EQ_UINT(0xFF0000, rgb(5, 120));
+  Sleep(50);
+  write_bmp("pic.bmp", 2, 4, 0x00FF00, 0x00FF00); /* a new size too */
+  int seen = 0;
+  for (int i = 0; i < 200 && !seen; ++i) {
+    Sleep(10);
+    frame();
+    seen = rgb(5, 120) == 0x00FF00;
+  }
+  UT_ASSERT(seen);
+  UT_ASSERT_EQ_UINT(0x00FF00, rgb(1, 140)); /* #b is 2x4 now */
+  UT_ASSERT_EQ_UINT(0x00FF00, rgb(1, 143));
+  UT_ASSERT_EQ_UINT(0xFFFFFF, rgb(3, 140));
+  teardown();
+}
+
+static void two_pictures(void) {
+  write_bmp("red.bmp", 40, 40, 0xFF0000, 0xFF0000);
+  write_bmp("blue.bmp", 40, 40, 0x0000FF, 0x0000FF);
+}
+
+UT_TEST(a_full_image_atlas_is_cleared_for_the_frame) {
+  atlas_size = 64; /* room for one 40x40 image */
+  setup_page(0,
+             "<!doctype html><link rel=stylesheet href=app.css>"
+             "<img id=i src=red.bmp style='display:block'>",
+             two_pictures);
+  frame();
+  UT_ASSERT_EQ_UINT(0xFF0000, rgb(20, 20));
+  dom_node *i = dom_get_by_id(ui_document(ui_app_ui(app)), "i");
+  UT_ASSERT_EQ_INT(DOM_OK, dom_set_attr(i, "src", "blue.bmp"));
+  ui_app_invalidate(app);
+  frame();
+  UT_ASSERT_EQ_UINT(0x0000FF, rgb(20, 20));
+  teardown();
+}
+
 int main(void) {
   static const ut_case cases[] = {
       UT_CASE(input_changes_what_is_drawn),
       UT_CASE(saved_files_reload_and_redraw),
       UT_CASE(invalidate_from_another_thread_draws_a_frame),
       UT_CASE(bad_arguments),
+      UT_CASE(images_are_drawn_at_their_size),
+      UT_CASE(saved_images_reload),
+      UT_CASE(a_full_image_atlas_is_cleared_for_the_frame),
   };
   text_global_init(); /* HarfBuzz's process-wide tables, freed at exit */
   ut_set_teardown(teardown);

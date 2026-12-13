@@ -40,6 +40,9 @@ struct page {
   void *log_userdata;
   layout_text_measurer measurer;
   int has_measurer;
+  layout_replaced_handler replaced;
+  int has_replaced;
+  int force_layout;
   page_reload_fn on_reload;
   void *reload_userdata;
   gen g;
@@ -194,6 +197,8 @@ static page_status gen_build(page *p, gen *g, const char *html, size_t len) {
   style_set_log(g->styles, on_style_log, p);
   if (p->has_measurer)
     layout_set_measurer(g->layout, &p->measurer);
+  if (p->has_replaced)
+    layout_set_replaced(g->layout, &p->replaced);
 
   /* <link rel=stylesheet href=...> in document order */
   dom_node *root = dom_root(g->doc);
@@ -327,6 +332,10 @@ page_status page_open(const char *html_path, const page_options *o,
       p->measurer = *o->measurer;
       p->has_measurer = 1;
     }
+    if (o->replaced != NULL) {
+      p->replaced = *o->replaced;
+      p->has_replaced = 1;
+    }
   }
   p->vw = 800;
   p->vh = 600;
@@ -454,6 +463,11 @@ unsigned page_file_changed(page *p, const char *path) {
   return done;
 }
 
+void page_invalidate_layout(page *p) {
+  if (p != NULL)
+    p->force_layout = 1;
+}
+
 page_status page_update(page *p, float w, float h, int *changed) {
   if (changed != NULL)
     *changed = 0;
@@ -465,7 +479,9 @@ page_status page_update(page *p, float w, float h, int *changed) {
   style_status ss = style_compute(p->g.styles, NULL);
   if (ss != STYLE_OK)
     return ss == STYLE_ERR_NOMEM ? PAGE_ERR_NOMEM : PAGE_ERR_INVALID_ARG;
-  layout_status ls = layout_run(p->g.layout, w, h, 0, changed);
+  layout_status ls = layout_run(p->g.layout, w, h, p->force_layout, changed);
+  if (ls == LAYOUT_OK)
+    p->force_layout = 0;
   dom_clear_dirty_subtree(dom_root(p->g.doc));
   return ls == LAYOUT_OK ? PAGE_OK
          : ls == LAYOUT_ERR_NOMEM ? PAGE_ERR_NOMEM

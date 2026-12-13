@@ -9,6 +9,10 @@ layout(location = 6) flat in vec4 v_uv;
 
 // Glyph coverage, drawn 1:1: texel = uv origin + pixel offset in the rect.
 layout(set = 0, binding = 0) uniform sampler2D u_atlas;
+// Images: RGBA (straight alpha), stretched over the rect with bilinear
+// filtering; each image has a 1-texel border copied from its edges, so
+// samples near an edge blend with copies of it, never a neighbour.
+layout(set = 0, binding = 1) uniform sampler2D u_images;
 
 layout(location = 0) out vec4 o_color;
 
@@ -30,7 +34,14 @@ void main() {
   vec2 p = gl_FragCoord.xy; // pixel centre
   float cov;
   vec4 w = v_widths; // top, right, bottom, left
-  if (v_uv.z > 0.0) {
+  vec4 color = v_color;
+  if (v_uv.z < 0.0) {
+    vec2 size = vec2(-v_uv.z, v_uv.w);
+    vec2 t = (p - v_rect.xy) / v_rect.zw * size; // texels into the image
+    vec4 texel = texture(u_images, (v_uv.xy + t) / vec2(textureSize(u_images, 0)));
+    color = vec4(texel.rgb * v_color.rgb, texel.a * v_color.a);
+    cov = coverage(sd_rounded_box(p, v_rect, v_radii));
+  } else if (v_uv.z > 0.0) {
     vec2 t = floor(p - v_rect.xy);
     bool inside = all(greaterThanEqual(t, vec2(0.0))) &&
                   all(lessThan(t, v_rect.zw));
@@ -39,7 +50,7 @@ void main() {
     cov = coverage(sd_rounded_box(p, v_rect, v_radii));
   }
 
-  if (v_uv.z <= 0.0 && any(greaterThan(w, vec4(0.0)))) {
+  if (v_uv.z == 0.0 && any(greaterThan(w, vec4(0.0)))) {
     vec4 inner = vec4(v_rect.x + w.w, v_rect.y + w.x,
                       v_rect.z - w.w - w.y, v_rect.w - w.x - w.z);
     // Inner corner radius = outer radius minus the wider adjacent border.
@@ -50,5 +61,5 @@ void main() {
 
   cov *= coverage(sd_rounded_box(p, v_clip, v_clip_radii));
   // Premultiplied output, blended with ONE / ONE_MINUS_SRC_ALPHA.
-  o_color = vec4(v_color.rgb * v_color.a, v_color.a) * cov;
+  o_color = vec4(color.rgb * color.a, color.a) * cov;
 }

@@ -324,6 +324,30 @@ UT_TEST(glyphs_are_recorded_and_encoded_with_uv) {
   dl_destroy(l);
 }
 
+UT_TEST(images_are_encoded_with_a_negative_uv_width) {
+  dl_list *l = new_list();
+  dl_instances v = {0};
+  dl_color tint = {255, 255, 255, 128};
+  UT_ASSERT_EQ_INT(DL_OK, dl_image(l, dl_make_rect(10, 20, 40, 30),
+                                   dl_uniform_radii(4),
+                                   dl_make_rect(5, 6, 8, 7), tint));
+  UT_ASSERT_EQ_INT(DL_OK, dl_image(l, dl_make_rect(0, 0, 4, 4),
+                                   dl_uniform_radii(0),
+                                   dl_make_rect(0, 0, 0, 2), tint));
+  UT_ASSERT_EQ_INT(DL_CMD_IMAGE, dl_commands(l)[0].type);
+  UT_ASSERT_EQ_INT(DL_OK, dl_encode(l, 800, 600, &v));
+  UT_ASSERT_EQ_UINT(1, v.count); /* the empty uv is dropped */
+  UT_ASSERT(v.data[0].uv[0] == 5 && v.data[0].uv[1] == 6 &&
+            v.data[0].uv[2] == -8 && v.data[0].uv[3] == 7);
+  UT_ASSERT(v.data[0].radii[0] == 4);
+  UT_ASSERT_EQ_UINT(0x80FFFFFFu, v.data[0].color);
+  UT_ASSERT_EQ_INT(DL_ERR_INVALID_ARG,
+                   dl_image(l, dl_make_rect(0, 0, 1, 1), dl_uniform_radii(0),
+                            dl_make_rect(-1, 0, 1, 1), tint));
+  dl_instances_free(&v);
+  dl_destroy(l);
+}
+
 int main(void) {
   static const ut_case cases[] = {
       UT_CASE(create_rejects_null),
@@ -347,6 +371,7 @@ int main(void) {
       UT_CASE(encode_rejects_invalid_list_and_keeps_output),
       UT_CASE(encode_appends_and_clear_keeps_capacity),
       UT_CASE(glyphs_are_recorded_and_encoded_with_uv),
+      UT_CASE(images_are_encoded_with_a_negative_uv_width),
   };
   return ut_run("display_list", cases, UT_COUNT(cases));
 }

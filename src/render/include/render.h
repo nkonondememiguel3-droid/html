@@ -122,6 +122,13 @@ render_status render_update_atlas(render *r, const uint8_t *pixels,
                                   uint32_t width, uint32_t height,
                                   uint32_t y0, uint32_t y1);
 
+/* Image atlas for DL_CMD_IMAGE: RGBA8 (straight alpha), 4 bytes per
+ * texel, otherwise like render_update_atlas. Until called, images sample
+ * an empty 1x1 atlas. */
+render_status render_update_image_atlas(render *r, const uint8_t *rgba,
+                                        uint32_t width, uint32_t height,
+                                        uint32_t y0, uint32_t y1);
+
 /* Headless mode only: copies the last finished frame as tightly packed
  * RGBA8 rows (width * height * 4 bytes) into `rgba`. */
 render_status render_read_pixels(render *r, uint8_t *rgba, size_t size);

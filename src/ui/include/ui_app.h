@@ -45,6 +45,7 @@ typedef struct ui_app_options {
   void *log_userdata;
   page_reload_fn on_reload; /* after an HTML reload, before bindings */
   void *reload_userdata;
+  int image_atlas_size; /* side of the <img> atlas in pixels; 0: 2048 */
 } ui_app_options;
 
 typedef struct ui_app ui_app;

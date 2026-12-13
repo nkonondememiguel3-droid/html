@@ -311,6 +311,61 @@ UT_TEST(glyphs_sample_the_atlas) {
   teardown(f);
 }
 
+/* An 8x8 RGBA image atlas: a 2x2 image at (1,1) (red, green / blue,
+ * white) with its edge border, the rest transparent. */
+static void fill_image_atlas(uint8_t *a) {
+  static const uint8_t c[4][4] = {
+      {255, 0, 0, 255}, {0, 255, 0, 255}, {0, 0, 255, 255},
+      {255, 255, 255, 255}};
+  memset(a, 0, 8 * 8 * 4);
+  for (int y = 0; y < 4; ++y)
+    for (int x = 0; x < 4; ++x) {
+      int sx = x == 0 ? 0 : x > 2 ? 1 : x - 1;
+      int sy = y == 0 ? 0 : y > 2 ? 1 : y - 1;
+      memcpy(&a[(y * 8 + x) * 4], c[sy * 2 + sx], 4);
+    }
+}
+
+UT_TEST(images_sample_the_image_atlas) {
+  fixture *f = setup();
+  uint8_t atlas[8 * 8 * 4];
+  fill_image_atlas(atlas);
+  UT_ASSERT_EQ_INT(RENDER_ERR_INVALID_ARG,
+                   render_update_image_atlas(f->r, atlas, 8, 8, 5, 2));
+  UT_ASSERT_EQ_INT(RENDER_OK,
+                   render_update_image_atlas(f->r, atlas, 8, 8, 0, 8));
+  dl_color opaque = {255, 255, 255, 255}, half = {255, 255, 255, 128};
+  /* the 2x2 image scaled to 20x20 at (10, 10) */
+  dl_image(f->list, dl_make_rect(10, 10, 20, 20), square,
+           dl_make_rect(1, 1, 2, 2), opaque);
+  /* at half opacity over the clear colour */
+  dl_image(f->list, dl_make_rect(40, 10, 20, 20), square,
+           dl_make_rect(1, 1, 2, 2), half);
+  /* with rounded corners */
+  dl_image(f->list, dl_make_rect(70, 10, 20, 20), dl_uniform_radii(10),
+           dl_make_rect(1, 1, 2, 2), opaque);
+  draw(f, (render_color){0, 0, 0, 1});
+  ASSERT_PIXEL(f, 11, 11, 255, 0, 0, 255); /* each quarter: its texel */
+  ASSERT_PIXEL(f, 28, 11, 0, 255, 0, 255);
+  ASSERT_PIXEL(f, 11, 28, 0, 0, 255, 255);
+  ASSERT_PIXEL(f, 28, 28, 255, 255, 255, 255);
+  const uint8_t *mid = at(f, 19, 11); /* bilinear between red and green */
+  UT_ASSERT_MSG(mid[0] > 60 && mid[1] > 60, "filtered: %d %d", mid[0],
+                mid[1]);
+  ASSERT_PIXEL(f, 9, 11, 0, 0, 0, 255); /* outside */
+  const uint8_t *h = at(f, 41, 11);
+  UT_ASSERT_MSG(h[0] > 120 && h[0] < 136 && h[1] == 0, "half: %d", h[0]);
+  ASSERT_PIXEL(f, 70, 10, 0, 0, 0, 255); /* cut corner */
+  ASSERT_PIXEL(f, 85, 12, 0, 255, 0, 255);
+  /* an image atlas update between frames is seen by the next */
+  memset(atlas, 255, sizeof atlas);
+  UT_ASSERT_EQ_INT(RENDER_OK,
+                   render_update_image_atlas(f->r, atlas, 8, 8, 0, 8));
+  draw(f, (render_color){0, 0, 0, 1});
+  ASSERT_PIXEL(f, 11, 11, 255, 255, 255, 255);
+  teardown(f);
+}
+
 int main(void) {
   static const ut_case cases[] = {
       UT_CASE(headless_requires_size),
@@ -326,6 +381,7 @@ int main(void) {
       UT_CASE(several_submits_per_frame_accumulate),
       UT_CASE(submit_and_readback_check_state),
       UT_CASE(glyphs_sample_the_atlas),
+      UT_CASE(images_sample_the_image_atlas),
   };
   return ut_run("render_draw", cases, UT_COUNT(cases));
 }

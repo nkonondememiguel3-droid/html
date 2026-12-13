@@ -35,7 +35,8 @@ typedef struct dl_instance {
   float clip[4];       /* x, y, w, h */
   float clip_radii[4]; /* tl, tr, br, bl */
   uint32_t color;      /* R | G << 8 | B << 16 | A << 24 (sRGB, straight) */
-  float uv[4];         /* glyphs: atlas x, y, w, h in texels; else 0 */
+  float uv[4];         /* glyphs: atlas x, y, w, h in texels; images: the
+                          same in the image atlas with w negated; else 0 */
 } dl_instance;
 
 typedef struct dl_instances {

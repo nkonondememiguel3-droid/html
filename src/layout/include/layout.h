@@ -87,6 +87,27 @@ void layout_destroy(layout_engine *engine); /* accepts NULL */
 void layout_set_measurer(layout_engine *engine,
                          const layout_text_measurer *measurer);
 
+/* Replaced elements: img, input, textarea, select, button, canvas and
+ * video are offered to `size`. Returning 1 makes the element replaced: it
+ * gets no child boxes, is sized from its natural size (*w, *h in CSS px;
+ * a negative value: none), the width/height attributes and CSS, and its
+ * content box is drawn by `paint`. Returning 0 lays it out as usual.
+ * Without a handler, img is replaced with a natural size of 0 x 0 (so
+ * only its attributes and CSS size it) and the rest lay out as usual. */
+typedef struct layout_replaced_handler {
+  int (*size)(void *userdata, const dom_node *element, float *w, float *h);
+  /* `rect`: the content box in list coordinates (scrolled and scaled),
+   * `radii`: its rounding, `opacity`: the element's. May be NULL. */
+  void (*paint)(void *userdata, const dom_node *element, dl_list *list,
+                dl_rect rect, dl_radii radii, float opacity);
+  void *userdata;
+} layout_replaced_handler;
+
+/* NULL removes the handler. The struct is copied. Takes effect at the
+ * next full layout (pass force to layout_run). */
+void layout_set_replaced(layout_engine *engine,
+                         const layout_replaced_handler *handler);
+
 /* Lays the document out in a viewport of the given size. Call after
  * style_compute and before clearing the DOM dirty flags: when nothing is
  * dirty and the viewport is unchanged, no work is done and *changed is

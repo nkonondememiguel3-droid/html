@@ -17,13 +17,29 @@ typedef struct vk_buffer {
   VkDeviceSize size;
 } vk_buffer;
 
+/* A texture mirrored on the CPU; dirty rows are uploaded before frames. */
+typedef struct rvk_texture {
+  VkFormat format;
+  uint32_t bpp; /* bytes per texel */
+  VkSampler sampler;
+  VkImage image;
+  VkDeviceMemory memory;
+  VkImageView view;
+  uint32_t w, h;
+  uint8_t *mirror;
+  uint32_t y0, y1;  /* dirty rows, empty when y0 == y1 */
+  int initialized;  /* the image has been written once */
+} rvk_texture;
+
+enum { RVK_TEX_GLYPHS = 0, RVK_TEX_IMAGES = 1 };
+
 typedef struct frame_slot {
   VkCommandPool pool;
   VkCommandBuffer cmd;
   VkSemaphore image_acquired; /* window mode only */
   VkFence in_flight;
   vk_buffer instances; /* this frame's instance data */
-  vk_buffer atlas_staging; /* glyph atlas rows uploaded by this frame */
+  vk_buffer atlas_staging[2]; /* atlas rows uploaded by this frame */
   VkCommandPool upload_pool; /* atlas uploads: their own submission */
   VkCommandBuffer upload_cmd;
   VkFence upload_done;
@@ -68,18 +84,12 @@ struct render {
   VkFormat pipeline_format;
   dl_instances pending; /* instances submitted this frame */
 
-  /* glyph atlas: R8 image sampled 1:1 by glyph instances */
+  /* atlases, one descriptor set: binding 0 the R8 glyph atlas (sampled
+   * 1:1), binding 1 the RGBA image atlas (bilinear) */
   VkDescriptorSetLayout atlas_set_layout;
   VkDescriptorPool atlas_pool;
   VkDescriptorSet atlas_set;
-  VkSampler atlas_sampler;
-  VkImage atlas_image;
-  VkDeviceMemory atlas_memory;
-  VkImageView atlas_view;
-  uint32_t atlas_w, atlas_h;
-  uint8_t *atlas_mirror;      /* CPU copy; dirty rows are uploaded */
-  uint32_t atlas_y0, atlas_y1; /* dirty rows, empty when y0 == y1 */
-  int atlas_initialized;      /* image has been written once */
+  rvk_texture tex[2];
 
   /* frame state */
   frame_slot frames[FRAMES_IN_FLIGHT];

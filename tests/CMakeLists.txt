@@ -100,6 +100,11 @@ ui_add_test(page_test
   LIBS ui_page
   LABELS unit)
 
+ui_add_test(image_test
+  SOURCES image/image_test.c
+  LIBS ui_image
+  LABELS unit)
+
 ui_add_test(ui_test
   SOURCES ui/ui_test.c
   LIBS ui_ui

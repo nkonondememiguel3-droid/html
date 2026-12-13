@@ -102,6 +102,8 @@ typedef struct box {
   float cbw, cbh; /* abspos: containing block padding box size */
 
   uint8_t kind, atomic, inline_kids, is_abs, flex_item, through, clips;
+  uint8_t replaced;
+  float nat_w, nat_h; /* replaced: natural size, negative when none */
   uint8_t has_fb, has_lb, intr_ready, has_geom, in_fixed, has_clip;
   uint8_t mauto[4];
   float x, y, w, h;
@@ -130,7 +132,7 @@ typedef struct box {
 
 /* --- paint list --------------------------------------------------------- */
 
-enum { P_BOX, P_FRAG, P_TEXT, P_PUSH, P_POP, P_THUMB };
+enum { P_BOX, P_FRAG, P_TEXT, P_PUSH, P_POP, P_THUMB, P_REPLACED };
 
 typedef struct scroll_rec {
   const dom_node *node;
@@ -151,6 +153,8 @@ struct layout_engine {
   dom_document *doc;
   style_engine *styles;
   layout_text_measurer meas;
+  layout_replaced_handler repl;
+  int has_repl;
 
   arena_block *arena;
   int nomem;
@@ -312,6 +316,69 @@ static float clamp_h(const box *b, float h, float cbh) {
   if (spec(b->cs->min_height, cbh, &v))
     h = maxf(h, to_border_h(b, v));
   return maxf(h, pb_v(b));
+}
+
+/* A non-negative integer width/height attribute in CSS px. */
+static int attr_px(const box *b, const char *name, float *out) {
+  size_t len = 0;
+  const char *v = dom_attr(b->node, name, &len);
+  if (v == NULL)
+    return 0;
+  size_t i = 0;
+  while (i < len && (v[i] == ' ' || v[i] == '\t' || v[i] == '\n'))
+    ++i;
+  if (i == len || v[i] < '0' || v[i] > '9')
+    return 0;
+  float n = 0;
+  for (; i < len && v[i] >= '0' && v[i] <= '9' && n < 1e6f; ++i)
+    n = n * 10 + (float)(v[i] - '0');
+  *out = n;
+  return 1;
+}
+
+/* A specified content-box size of a replaced element: CSS, else the
+ * attribute. */
+static int repl_spec(const box *b, style_length l, float base, const char *attr,
+                     float pb, float *out) {
+  float v = 0;
+  if (spec(l, base, &v)) {
+    *out = b->cs->box_sizing == STYLE_BOX_BORDER ? maxf(0, v - pb) : v;
+    return 1;
+  }
+  return attr_px(b, attr, out);
+}
+
+/* Border-box size of a replaced element (CSS 2.1 10.3.2, 10.6.2, and the
+ * min/max rules keeping the ratio when one side is auto). `fixed_w`: a
+ * border-box width already decided (flex, atomic inline), or negative. */
+static void replaced_size(const box *b, float cbw, float cbh, float fixed_w,
+                          float *bw, float *bh) {
+  float pbh = pb_h(b), pbv = pb_v(b);
+  float nw = b->nat_w, nh = b->nat_h;
+  float ratio = nw > 0 && nh > 0 ? nw / nh : 0;
+  float w = 0, h = 0;
+  int ws = repl_spec(b, b->cs->width, cbw, "width", pbh, &w);
+  int hs = repl_spec(b, b->cs->height, cbh, "height", pbv, &h);
+  if (fixed_w >= 0) {
+    w = maxf(0, fixed_w - pbh);
+    ws = 1;
+  }
+  if (!ws && !hs) {
+    w = nw >= 0 ? nw : 300;
+    h = nh >= 0 ? nh : 150;
+  } else if (!ws) {
+    w = ratio > 0 ? h * ratio : nw >= 0 ? nw : 300;
+  } else if (!hs) {
+    h = ratio > 0 ? w / ratio : nh >= 0 ? nh : 150;
+  }
+  float cw = fixed_w >= 0 ? fixed_w : clamp_w(b, w + pbh, cbw);
+  if (ratio > 0 && !hs && cw - pbh != w)
+    h = (cw - pbh) / ratio;
+  float ch = clamp_h(b, h + pbv, cbh);
+  if (ratio > 0 && !ws && ch - pbv != h)
+    cw = clamp_w(b, (ch - pbv) * ratio + pbh, cbw);
+  *bw = cw;
+  *bh = ch;
 }
 
 static void resolve_edges(box *b, float cbw) {
@@ -574,10 +641,40 @@ static void build_children(layout_engine *e, box *p, dom_node *el,
   fixup(e, p);
 }
 
+static int tag_is(const char *tag, size_t len, const char *name) {
+  return strlen(name) == len && memcmp(tag, name, len) == 0;
+}
+
+/* Whether `el` is a replaced element, and its natural size. */
+static int is_replaced(layout_engine *e, const dom_node *el, float *w,
+                       float *h) {
+  static const char *const k_candidates[] = {
+      "img", "input", "textarea", "select", "button", "canvas", "video"};
+  size_t len = 0;
+  const char *tag = dom_tag(el, &len);
+  if (tag == NULL)
+    return 0;
+  int candidate = 0;
+  for (size_t i = 0; i < sizeof k_candidates / sizeof *k_candidates; ++i)
+    candidate |= tag_is(tag, len, k_candidates[i]);
+  if (!candidate)
+    return 0;
+  *w = *h = -1;
+  if (!e->has_repl) {
+    if (!tag_is(tag, len, "img"))
+      return 0;
+    *w = *h = 0;
+    return 1;
+  }
+  return e->repl.size != NULL && e->repl.size(e->repl.userdata, el, w, h);
+}
+
 static box *build_element(layout_engine *e, dom_node *el, box *pos_anc) {
   const style_computed *cs = style_get(e->styles, el);
   if (cs == NULL || cs->display == STYLE_DISPLAY_NONE)
     return NULL;
+  float nat_w = -1, nat_h = -1;
+  int replaced = is_replaced(e, el, &nat_w, &nat_h);
   int kind = K_BLOCK, atomic = 0;
   switch (cs->display) {
   case STYLE_DISPLAY_INLINE:
@@ -600,6 +697,15 @@ static box *build_element(layout_engine *e, dom_node *el, box *pos_anc) {
   if (b == NULL)
     return NULL;
   b->atomic = (uint8_t)atomic;
+  if (replaced) {
+    b->replaced = 1;
+    b->nat_w = nat_w;
+    b->nat_h = nat_h;
+    if (b->kind != K_BLOCK) { /* inline or flex: an atomic inline or a box */
+      b->atomic = b->kind == K_INLINE || atomic;
+      b->kind = K_BLOCK;
+    }
+  }
   if (cs->position == STYLE_POSITION_ABSOLUTE ||
       cs->position == STYLE_POSITION_FIXED) {
     b->is_abs = 1;
@@ -626,7 +732,8 @@ static box *build_element(layout_engine *e, dom_node *el, box *pos_anc) {
       b->marker = m;
     }
   }
-  build_children(e, b, el, pos_anc);
+  if (!replaced)
+    build_children(e, b, el, pos_anc);
   return b;
 }
 
@@ -1081,7 +1188,13 @@ static void intrinsic_impl(layout_engine *e, box *b, int use_width,
   int border_sizing = cs->box_sizing == STYLE_BOX_BORDER;
 #define TO_BORDER(v) (border_sizing ? maxf((v), pbh) : (v) + pbh)
   float lo = 0, hi = 0;
-  if (use_width && cs->width.unit == STYLE_UNIT_PX) {
+  if (b->replaced) {
+    /* edges are resolved again when the box is laid out */
+    resolve_edges(b, 0);
+    float bw = 0, bh = 0;
+    replaced_size(b, -1, -1, -1, &bw, &bh);
+    lo = hi = bw;
+  } else if (use_width && cs->width.unit == STYLE_UNIT_PX) {
     lo = hi = TO_BORDER(cs->width.value);
   } else {
     if (b->kind == K_FLEX) {
@@ -1164,6 +1277,11 @@ static void layout_abs(layout_engine *e, box *a);
  * stretched: specified, else shrink-to-fit. Border box. */
 static float fit_width(layout_engine *e, box *b, float cbw, float avail) {
   float v = 0;
+  if (b->replaced) {
+    float bh = 0;
+    replaced_size(b, cbw, -1, -1, &v, &bh);
+    return v;
+  }
   if (spec(b->cs->width, cbw, &v))
     return clamp_w(b, to_border_w(b, v), cbw);
   return clamp_w(b, shrink_to_fit(e, b, maxf(0, avail)), cbw);
@@ -2121,6 +2239,28 @@ static void lay_box(layout_engine *e, box *b, float cbw, float cbh,
   b->through = 0;
   float v = 0;
 
+  if (b->replaced) {
+    float rw = 0, rh = 0;
+    replaced_size(b, cbw, cbh, fw, &rw, &rh);
+    b->w = rw;
+    b->h = fh >= 0 ? fh : rh;
+    if (fw < 0) {
+      float free_space = cbw - b->w - b->m[L] - b->m[R];
+      if (b->mauto[L] && b->mauto[R])
+        b->m[L] = b->m[R] = maxf(0, free_space / 2);
+      else if (b->mauto[L])
+        b->m[L] = maxf(0, free_space);
+      else if (b->mauto[R])
+        b->m[R] = maxf(0, free_space);
+    }
+    b->mt = mc_of(b->m[T]);
+    b->mb = mc_of(b->m[B]);
+    if (positioned(b))
+      for (box *a = b->abs_list; a; a = a->abs_next)
+        layout_abs(e, a);
+    return;
+  }
+
   /* width */
   if (fw >= 0) {
     b->w = fw;
@@ -2418,6 +2558,16 @@ static void emit_box(layout_engine *e, const box *b) {
   p->r = r;
   p->has_clip = b->has_clip;
   p->clip = b->clip;
+  if (b->replaced && e->has_repl && e->repl.paint != NULL) {
+    pitem *q = pi_push(e, P_REPLACED, b);
+    if (q == NULL)
+      return;
+    layout_rect c = {b->ax + b->bd[L] + b->pd[L], b->ay + b->bd[T] + b->pd[T],
+                     maxf(0, b->w - pb_h(b)), maxf(0, b->h - pb_v(b))};
+    q->r = c;
+    q->has_clip = b->has_clip;
+    q->clip = b->clip;
+  }
 }
 
 static void push_run(layout_engine *e, const box *owner, const box *tb,
@@ -2698,6 +2848,16 @@ void layout_set_measurer(layout_engine *e, const layout_text_measurer *m) {
   }
 }
 
+void layout_set_replaced(layout_engine *e, const layout_replaced_handler *h) {
+  if (e == NULL)
+    return;
+  e->has_repl = h != NULL;
+  if (h != NULL)
+    e->repl = *h;
+  else
+    memset(&e->repl, 0, sizeof e->repl);
+}
+
 static void set_slots(layout_engine *e) {
   for (size_t i = 0; i < e->nbox; ++i) {
     box *b = e->index[i];
@@ -2949,6 +3109,20 @@ layout_status layout_paint(const layout_engine *e, dl_list *list,
           paint_text(list, &run, c, ud);
       }
       break;
+    case P_REPLACED: {
+      /* the inner radii: the outer ones less the borders and padding */
+      const box *b = p->b;
+      dl_radii o = box_radii(b, b->w, b->h);
+      float dx0 = b->bd[L] + b->pd[L], dx1 = b->bd[R] + b->pd[R];
+      float dy0 = b->bd[T] + b->pd[T], dy1 = b->bd[B] + b->pd[B];
+      dl_radii in = {maxf(0, o.tl - minf(dx0, dy0)) * scale,
+                     maxf(0, o.tr - minf(dx1, dy0)) * scale,
+                     maxf(0, o.br - minf(dx1, dy1)) * scale,
+                     maxf(0, o.bl - minf(dx0, dy1)) * scale};
+      if (r.w > 0 && r.h > 0 && b->opacity > 0)
+        e->repl.paint(e->repl.userdata, b->node, list, r, in, b->opacity);
+      break;
+    }
     case P_THUMB: {
       dl_color c = with_opacity(k_thumb, p->b->opacity);
       dl_fill_rounded_rect(list, r, dl_uniform_radii(3 * scale), c);

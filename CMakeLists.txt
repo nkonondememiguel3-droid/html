@@ -20,6 +20,7 @@ add_subdirectory(src/conc)
 add_subdirectory(src/text_layout)
 add_subdirectory(src/watch)
 add_subdirectory(src/page)
+add_subdirectory(src/image)
 # Window, input and the Vulkan surface hook
 add_subdirectory(src/platform)
 # Drawing commands shared by layout and the renderer

@@ -983,6 +983,165 @@ UT_TEST(scrollbars_are_drawn_for_auto_and_scroll_only) {
   teardown();
 }
 
+/* --- replaced elements ------------------------------------------------------ */
+
+static int size_calls;
+static char painted[256];
+
+/* Natural sizes from "w<W>h<H>" in the alt attribute. */
+static int fake_size(void *ud, const dom_node *el, float *w, float *h) {
+  (void)ud;
+  ++size_calls;
+  size_t len = 0;
+  const char *tag = dom_tag(el, &len);
+  if (len == 6 && memcmp(tag, "button", 6) == 0)
+    return 0; /* not replaced: lays out its children */
+  int img = len == 3 && memcmp(tag, "img", 3) == 0;
+  const char *alt = dom_attr(el, "alt", &len);
+  int iw = img ? 0 : -1, ih = iw; /* broken image: 0 x 0; others: none */
+  if (alt != NULL)
+    sscanf(alt, "w%dh%d", &iw, &ih);
+  *w = (float)iw;
+  *h = (float)ih;
+  return 1;
+}
+
+static void fake_paint(void *ud, const dom_node *el, dl_list *list,
+                       dl_rect rect, dl_radii radii, float opacity) {
+  (void)ud;
+  (void)radii;
+  size_t len = 0;
+  const char *id = dom_attr(el, "id", &len);
+  size_t used = strlen(painted);
+  snprintf(painted + used, sizeof painted - used, "%.*s@%g,%g,%gx%g/%g ",
+           (int)len, id ? id : "?", (double)rect.x, (double)rect.y,
+           (double)rect.w, (double)rect.h, (double)opacity);
+  dl_color c = {1, 2, 3, 255};
+  dl_fill_rect(list, rect, c);
+}
+
+static void use_replaced(void) {
+  layout_replaced_handler h = {fake_size, fake_paint, NULL};
+  layout_set_replaced(lay, &h);
+  size_calls = 0;
+  painted[0] = '\0';
+  UT_ASSERT_EQ_INT(LAYOUT_OK, layout_run(lay, 800, 600, 1, NULL));
+}
+
+UT_TEST(replaced_elements_take_their_natural_size) {
+  setup("<p id=p><img id=a alt=w40h20><img id=b alt=w40h20 width=80>"
+        "<img id=c alt=w40h20 style='height:10px'>"
+        "<img id=d alt=w40h20 style='width:10px;height:30px'></p>",
+        NULL);
+  use_replaced();
+  ASSERT_NEAR(40, box("a").border_box.w);
+  ASSERT_NEAR(20, box("a").border_box.h);
+  ASSERT_NEAR(80, box("b").border_box.w); /* attribute: ratio kept */
+  ASSERT_NEAR(40, box("b").border_box.h);
+  ASSERT_NEAR(20, box("c").border_box.w); /* from the height */
+  ASSERT_NEAR(10, box("d").border_box.w); /* both given */
+  ASSERT_NEAR(30, box("d").border_box.h);
+  /* inline: side by side on one line, bottoms on the baseline */
+  ASSERT_NEAR(0, box("a").border_box.x);
+  ASSERT_NEAR(40, box("b").border_box.x);
+  ASSERT_NEAR(box("a").border_box.y + 20, box("b").border_box.y + 40);
+  teardown();
+}
+
+UT_TEST(replaced_sizes_respect_min_max_padding_and_borders) {
+  setup("<img id=a alt=w200h100 style='max-width:50px'>"
+        "<img id=b alt=w20h10 style='min-height:30px'>"
+        "<img id=c alt=w40h20 style='padding:5px;border:2px solid'>"
+        "<img id=d alt=w40h20 style='width:50%'>"
+        "<img id=e alt=w200h100 style='display:block;max-width:50px'>"
+        "<img id=f alt=w20h10 style='display:block;min-height:30px'>",
+        NULL);
+  use_replaced();
+  ASSERT_NEAR(60, box("b").border_box.w); /* widened with the ratio */
+  ASSERT_NEAR(25, box("e").border_box.h); /* blocks too */
+  ASSERT_NEAR(60, box("f").border_box.w);
+  ASSERT_NEAR(50, box("a").border_box.w);
+  ASSERT_NEAR(25, box("a").border_box.h); /* the ratio follows */
+  ASSERT_NEAR(30, box("b").border_box.h);
+  ASSERT_NEAR(54, box("c").border_box.w);
+  ASSERT_NEAR(34, box("c").border_box.h);
+  ASSERT_RECT(box("c").content_box, box("c").border_box.x + 7,
+              box("c").border_box.y + 7, 40, 20);
+  ASSERT_NEAR(400, box("d").border_box.w);
+  ASSERT_NEAR(200, box("d").border_box.h);
+  teardown();
+}
+
+UT_TEST(replaced_without_natural_size) {
+  setup("<img id=a><img id=b width=30><canvas id=c></canvas>"
+        "<img id=d alt=w0h0 height=12>",
+        NULL);
+  use_replaced();
+  ASSERT_NEAR(0, box("a").border_box.w); /* nothing to show */
+  ASSERT_NEAR(0, box("a").border_box.h);
+  ASSERT_NEAR(30, box("b").border_box.w);
+  ASSERT_NEAR(300, box("c").border_box.w); /* the CSS default object */
+  ASSERT_NEAR(150, box("c").border_box.h);
+  ASSERT_NEAR(12, box("d").border_box.h);
+  teardown();
+}
+
+UT_TEST(block_replaced_elements_do_not_stretch) {
+  setup("<img id=a alt=w100h50 style='display:block;margin:0 auto'>"
+        "<div id=s style='display:inline-block'><img id=b alt=w60h30>"
+        "</div>",
+        NULL);
+  use_replaced();
+  ASSERT_RECT(box("a").border_box, 350, 0, 100, 50);
+  ASSERT_NEAR(60, box("s").border_box.w); /* shrink-to-fit sees it */
+  teardown();
+}
+
+UT_TEST(replaced_children_are_not_laid_out) {
+  setup("<textarea id=t alt=w100h40>default text</textarea>"
+        "<button id=b>OK</button><video alt=w10h10><div id=in>x</div>"
+        "</video>",
+        NULL);
+  use_replaced();
+  layout_box_info info;
+  UT_ASSERT(!layout_box(lay, dom_get_by_id(doc, "in"), &info));
+  ASSERT_NEAR(100, box("t").content_box.w); /* UA padding, border */
+  const layout_text_run *r;
+  UT_ASSERT_EQ_UINT(1, runs(&r)); /* only the button's "OK" */
+  /* only candidate tags are asked: textarea, button and video here */
+  UT_ASSERT_EQ_INT(3, size_calls);
+  teardown();
+}
+
+UT_TEST(replaced_content_is_painted_by_the_handler) {
+  setup("<div style='height:100px'></div>"
+        "<img id=a alt=w40h20 style='padding:2px;background:red;"
+        "opacity:0.5'>",
+        NULL);
+  use_replaced();
+  dl_list *list = NULL;
+  UT_ASSERT_EQ_INT(DL_OK, dl_create(&list));
+  UT_ASSERT_EQ_INT(LAYOUT_OK, layout_paint(lay, list, 10, 2, NULL, NULL));
+  /* content box (2, 102) 40x20, scrolled up 10, at scale 2 */
+  UT_ASSERT_EQ_STR("a@4,184,80x40/0.5 ", painted);
+  /* after the background */
+  const dl_cmd *c = dl_commands(list);
+  size_t n = dl_count(list);
+  UT_ASSERT(n >= 2);
+  UT_ASSERT(c[n - 1].color.r == 1 && c[n - 2].color.r == 255);
+  UT_ASSERT(layout_hit_test(lay, 10, 110) == dom_get_by_id(doc, "a"));
+  dl_destroy(list);
+  teardown();
+}
+
+UT_TEST(without_a_handler_images_use_their_attributes) {
+  setup("<img id=a width=40 height=30><img id=b>", NULL);
+  ASSERT_NEAR(40, box("a").border_box.w);
+  ASSERT_NEAR(30, box("a").border_box.h);
+  ASSERT_NEAR(0, box("b").border_box.w);
+  teardown();
+}
+
 UT_TEST(destroy_order_does_not_matter) {
   setup("<div id=a>x</div>", NULL);
   style_engine_destroy(styles);
@@ -1062,6 +1221,13 @@ int main(void) {
       UT_CASE(viewport_hit_testing_scrolls_all_but_fixed_boxes),
       UT_CASE(text_in_a_scroller_scrolls_and_counts),
       UT_CASE(scrollbars_are_drawn_for_auto_and_scroll_only),
+      UT_CASE(replaced_elements_take_their_natural_size),
+      UT_CASE(replaced_sizes_respect_min_max_padding_and_borders),
+      UT_CASE(replaced_without_natural_size),
+      UT_CASE(block_replaced_elements_do_not_stretch),
+      UT_CASE(replaced_children_are_not_laid_out),
+      UT_CASE(replaced_content_is_painted_by_the_handler),
+      UT_CASE(without_a_handler_images_use_their_attributes),
       UT_CASE(destroy_order_does_not_matter),
       UT_CASE(large_document),
   };

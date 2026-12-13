@@ -58,6 +58,7 @@ typedef struct page_options {
   page_log_fn log; /* NULL: problems go to stderr */
   void *log_userdata;
   const layout_text_measurer *measurer; /* NULL: layout's built-in one */
+  const layout_replaced_handler *replaced; /* NULL: layout's default */
   page_reload_fn on_reload;             /* may be NULL */
   void *reload_userdata;
 } page_options;
@@ -89,6 +90,10 @@ page_status page_bind(page *page, const char *selector, page_bind_fn fn,
  * the page's or could not be read (then the page is unchanged and the
  * problem is logged). */
 unsigned page_file_changed(page *page, const char *path);
+
+/* Lays the whole document out again at the next page_update (for example
+ * when an image's natural size changed). */
+void page_invalidate_layout(page *page);
 
 /* Restyles and lays out for a viewport in CSS px; *changed (may be NULL)
  * is set when the layout changed. */

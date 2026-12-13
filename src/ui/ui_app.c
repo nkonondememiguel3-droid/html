@@ -9,6 +9,7 @@
 #include "ui_app.h"
 
 #include "conc.h"
+#include "ui_images.h"
 #include "render.h"
 #include "text_layout.h"
 #include "watch.h"
@@ -25,6 +26,7 @@
 #define DEBOUNCE_MS 30
 #define DEFAULT_W 1000
 #define DEFAULT_H 700
+#define DEFAULT_IMAGE_ATLAS 2048
 
 static const render_color k_clear = {1, 1, 1, 1};
 
@@ -33,6 +35,7 @@ struct ui_app {
   conc_pool *pool;
   text_system *text;
   text_layout tl;
+  ui_images *images;
   watch *watch;
   plat_window *window; /* NULL when headless */
   render *renderer;
@@ -105,10 +108,18 @@ static void draw(ui_app *a) {
   layout_engine *lay = page_layout(ui_page(a->ui));
   a->tl.scale = a->scale;
   text_layout_prepare(&a->tl, lay);
-  dl_reset(a->list);
-  if (ui_paint(a->ui, a->list, text_layout_paint, &a->tl) != UI_OK) {
-    a->failed = 1;
-    return;
+  /* If the frame's images do not all fit in the image atlas, empty it
+   * and paint again: then only this frame's images are in it. */
+  for (int pass = 0; pass < 2; ++pass) {
+    dl_reset(a->list);
+    ui_images_begin_paint(a->images);
+    if (ui_paint(a->ui, a->list, text_layout_paint, &a->tl) != UI_OK) {
+      a->failed = 1;
+      return;
+    }
+    if (!ui_images_overflowed(a->images))
+      break;
+    ui_images_clear_atlas(a->images);
   }
   const uint8_t *px;
   uint32_t aw, ah, y0, y1;
@@ -118,6 +129,15 @@ static void draw(ui_app *a) {
       return;
     }
     text_atlas_mark_clean(a->text);
+  }
+  image_atlas *ia = ui_images_atlas(a->images);
+  if (image_atlas_dirty(ia, &px, &aw, &ah, &y0, &y1)) {
+    if (render_update_image_atlas(a->renderer, px, aw, ah, y0, y1) !=
+        RENDER_OK) {
+      a->failed = 1;
+      return;
+    }
+    image_atlas_mark_clean(ia);
   }
   render_status st = render_begin_frame(a->renderer, k_clear);
   if (st == RENDER_SKIP)
@@ -155,8 +175,14 @@ static void apply_changes(ui_app *a) {
   const char *const *paths;
   size_t n = watch_take(a->watch, &paths);
   unsigned done = 0;
-  for (size_t i = 0; i < n; ++i)
+  for (size_t i = 0; i < n; ++i) {
     done |= ui_file_changed(a->ui, paths[i]);
+    if (ui_images_file_changed(a->images, paths[i])) {
+      /* its natural size may differ: lay everything out again */
+      page_invalidate_layout(ui_page(a->ui));
+      done |= 1;
+    }
+  }
   if (done != 0) {
     ++a->reloads;
     mark_dirty(a);
@@ -322,6 +348,30 @@ ui_status ui_app_create(const ui_app_options *o, ui_app **out) {
   po.log = o->log;
   po.log_userdata = o->log_userdata;
   po.measurer = &m;
+  /* the folder is known once the page is open: create the images with the
+   * HTML file's folder now */
+  {
+    char folder[1024];
+    snprintf(folder, sizeof folder, "%s", o->html_path);
+    char *cut = NULL;
+    for (char *c = folder; *c; ++c)
+      if (*c == '/' || *c == '\\')
+        cut = c;
+    if (cut != NULL)
+      *cut = '\0';
+    else
+      snprintf(folder, sizeof folder, ".");
+    uint32_t size = o->image_atlas_size > 0 ? (uint32_t)o->image_atlas_size
+                                            : DEFAULT_IMAGE_ATLAS;
+    a->images = ui_images_create(folder, size);
+    if (a->images == NULL) {
+      st = UI_ERR_NOMEM;
+      goto fail;
+    }
+  }
+  layout_replaced_handler rh;
+  ui_images_handler(a->images, &rh);
+  po.replaced = &rh;
   po.on_reload = o->on_reload;
   po.reload_userdata = o->reload_userdata;
   st = ui_create(o->html_path, &po, &a->ui);
@@ -378,6 +428,7 @@ void ui_app_destroy(ui_app *a) {
   plat_window_destroy(a->window);
   dl_destroy(a->list);
   ui_destroy(a->ui);
+  ui_images_destroy(a->images);
   text_destroy(a->text);
   conc_pool_destroy(a->pool);
   free(a);

@@ -1,0 +1,22 @@
+/*
+ * stb_impl.c - stb_image, compiled alone so its own warnings stay out of
+ * the project's /W4 /WX build. Only the decoders we use; no stdio (files
+ * are read by image.c, with UTF-8 paths).
+ */
+#define STB_IMAGE_IMPLEMENTATION
+#define STBI_NO_STDIO
+#define STBI_ONLY_PNG
+#define STBI_ONLY_JPEG
+#define STBI_ONLY_GIF
+#define STBI_ONLY_BMP
+#define STBI_ONLY_TGA
+#define STBI_NO_FAILURE_STRINGS
+#define STBI_MAX_DIMENSIONS 16384
+
+#ifdef _MSC_VER
+#pragma warning(push, 0)
+#endif
+#include "stb_image.h"
+#ifdef _MSC_VER
+#pragma warning(pop)
+#endif
