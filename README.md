@@ -30,6 +30,8 @@ and a Vulkan 1.3 renderer draws it in a native window. Windows only for v1.
 ./scripts/run-example.ps1 text_viewer                    # Latin, Arabic, Hebrew, CJK
 ./scripts/run-example.ps1 text_viewer arabic.html        # an all right-to-left page
 ./scripts/run-example.ps1 text_viewer --screenshot t.ppm 1200 900 hebrew.html
+./scripts/run-example.ps1 hot_reload                     # edit app.css / index.html live
+./scripts/run-example.ps1 hot_reload --selftest          # timed saves, headless
 ./scripts/run-example.ps1 conc_pages -Config Release     # parallel layout of 400 pages
 ./scripts/run-example.ps1 conc_pages --pages 1000 --threads 4
 ```
@@ -46,6 +48,8 @@ Or with CMake directly: `cmake --preset msvc`, `cmake --build --preset debug`,
 | `src/layout/` | box tree, block flow with margin collapsing, line breaking, inline-block, flexbox, positioning, paint order, hit testing (`layout.h`) |
 | `src/text/` | fonts (files and the Windows font folder, CSS weight matching, per-character fallback), HarfBuzz shaping, bidi and line breaks, glyph atlas (`text.h`) |
 | `src/text_layout/` | plugs the text system into layout (measurer, bidi, UAX #14) and painting (`text_layout.h`) |
+| `src/watch/` | folder watcher for hot reload: ReadDirectoryChangesW on its own thread, debounced (`watch.h`) |
+| `src/page/` | an HTML file with its stylesheets, styled and laid out, reloaded as its files change; selector bindings (`page.h`) |
 | `src/conc/` | Go-style concurrency: thread pool (`conc_go`), `conc_parallel_for`, wait groups, mutexes, channels, `conc_select` (`conc.h`) |
 | `src/platform/` | Win32 window, events, Vulkan surface hook (`plat.h`) |
 | `src/display_list/` | drawing commands (`display_list.h`) and their GPU encoding |
@@ -205,6 +209,57 @@ hyphenation, `text-transform`, `word-break`/`overflow-wrap`, vertical
 text, `font-variant` and OpenType feature settings, sub-pixel (LCD)
 antialiasing, justification. An inline box that bidi reordering splits
 into pieces within one line is drawn as one fragment spanning them.
+
+## Hot reload
+
+```c
+page_options po = {0};
+po.log = show_problem;              /* CSS/IO problems; the page keeps going */
+po.measurer = &measurer;            /* from text_layout_measurer */
+po.on_reload = forget_old_nodes;    /* the document was replaced */
+page *pg;
+page_open("ui/index.html", &po, &pg);           /* + <link rel=stylesheet> */
+page_bind(pg, "#count", show_count, &app);      /* re-run after HTML reloads */
+
+watch *w;                                       /* 30 ms debounce */
+watch_create(page_folder(pg), 30, (watch_notify_fn)plat_wake, window, &w);
+
+/* UI loop: */
+plat_wait_events(window);
+while (plat_next_event(window, &ev))
+  if (ev.type == PLAT_EV_WAKE) {
+    const char *const *paths;
+    size_t n = watch_take(w, &paths);
+    for (size_t i = 0; i < n; ++i)
+      page_file_changed(pg, paths[i]);
+  }
+page_update(pg, width, height, &changed);       /* restyle + relayout */
+```
+
+- A watcher thread waits on `ReadDirectoryChangesW` for the page's folder
+  tree and collects changes until none has come for the debounce delay
+  (editors often save in several writes, or write a temporary file and
+  rename it). Then it calls back once; `plat_wake` makes the UI thread's
+  `plat_wait_events` return with a `PLAT_EV_WAKE` event.
+- A changed stylesheet replaces its rules in place
+  (`style_replace_sheet`): the document, element states and node pointers
+  survive, and only restyling and layout run.
+- A changed HTML file is parsed into a new document with its own style
+  engine and layout. Hover, focus and checked states move to elements with
+  the same id, linked stylesheets are re-read (added or removed links are
+  followed), and bindings run again so the application's state, which
+  lives in C, shows in the new document. `on_reload` comes first, to drop
+  pointers into the old document.
+- Errors never take the window down: an unreadable file keeps the previous
+  version, CSS problems go to the log with file, line and column, and the
+  valid rules still apply.
+- `style_query(styles, root, "selector", out, cap, &count)` finds elements
+  by CSS selector, interaction states included; bindings use it.
+
+`hot_reload --selftest` copies the example page, edits it while timing,
+and checks the result on screen. A saved CSS file is drawn 48-58 ms after
+the save (Release; about 37 ms of that is the debounce and the
+notification), within the 100 ms goal; an HTML save takes about 45 ms.
 
 ## Concurrency
 

@@ -90,6 +90,16 @@ ui_add_test(layout_test
   LIBS ui_layout
   LABELS unit)
 
+ui_add_test(watch_test
+  SOURCES watch/watch_test.c
+  LIBS ui_watch
+  LABELS integration)
+
+ui_add_test(page_test
+  SOURCES page/page_test.c
+  LIBS ui_page
+  LABELS unit)
+
 ui_add_test(conc_test
   SOURCES conc/conc_test.c
   LIBS ui_conc

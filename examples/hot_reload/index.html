@@ -1,0 +1,30 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>hot_reload</title>
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<header>
+  <h1>Hot reload</h1>
+  <span class="badge" id="reloads">reloads: 0</span>
+</header>
+<main>
+  <section class="card">
+    <h2>Edit me</h2>
+    <p>Open <b>app.css</b> or <b>index.html</b> in this folder, change
+    something and save. The window restyles without restarting, and the
+    application's state (the counters on the right) is kept.</p>
+    <p class="hint">Try: change the <code>header</code> background in app.css, or add a
+    paragraph here.</p>
+  </section>
+  <section class="card side">
+    <h2>Application state</h2>
+    <p>Frames drawn: <b id="frames">0</b></p>
+    <p>Last reload: <b id="last">none yet</b></p>
+    <p class="problems" id="problems"></p>
+  </section>
+</main>
+</body>
+</html>

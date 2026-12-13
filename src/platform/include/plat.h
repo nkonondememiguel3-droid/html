@@ -33,7 +33,8 @@ typedef enum plat_event_type {
   PLAT_EV_MINIMIZE, /* the window was minimized (client size is 0x0) */
   PLAT_EV_RESTORE,  /* the window came back from minimized */
   PLAT_EV_FOCUS,    /* keyboard focus gained (value = 1) or lost (value = 0) */
-  PLAT_EV_DPI       /* monitor DPI changed; value holds the new DPI */
+  PLAT_EV_DPI,      /* monitor DPI changed; value holds the new DPI */
+  PLAT_EV_WAKE      /* plat_wake was called (from any thread) */
 } plat_event_type;
 
 typedef struct plat_event {
@@ -97,6 +98,12 @@ plat_status plat_window_set_title(plat_window *window, const char *title);
 size_t plat_window_title(const plat_window *window, char *buf, size_t cap);
 
 int plat_should_close(const plat_window *window);
+
+/* Thread-safe: makes plat_wait_events return and queues PLAT_EV_WAKE, so
+ * a worker (a file watcher, a network task) can tell the UI thread that
+ * there is work. Wakes that pile up before the UI thread looks may arrive
+ * as fewer events. Accepts NULL. */
+void plat_wake(plat_window *window);
 void plat_request_close(plat_window *window);
 
 /* The native handle (HWND on Windows), for embedding and tests. */

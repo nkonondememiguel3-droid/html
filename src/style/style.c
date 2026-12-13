@@ -1212,3 +1212,49 @@ const char *style_status_str(style_status status) {
   }
   return "unknown error";
 }
+
+style_status style_query(const style_engine *e, const dom_node *root,
+                         const char *selector, dom_node **out, size_t cap,
+                         size_t *count) {
+  if (count != NULL)
+    *count = 0;
+  if (e == NULL || selector == NULL || count == NULL || (out == NULL && cap))
+    return STYLE_ERR_INVALID_ARG;
+  css_tokens toks;
+  if (!css_tokenize(selector, strlen(selector), &toks))
+    return STYLE_ERR_NOMEM;
+  /* trim whitespace around the list */
+  const css_token *b = toks.items, *end = toks.items + toks.count - 1;
+  while (b < end && b->type == CSS_TOK_WHITESPACE)
+    ++b;
+  while (end > b && end[-1].type == CSS_TOK_WHITESPACE)
+    --end;
+  css_arena *arena = NULL;
+  css_selector_list list = {0};
+  css_sel_result r =
+      b < end ? css_parse_selectors(b, end, &arena, &list) : CSS_SEL_INVALID;
+  style_status st = r == CSS_SEL_OK      ? STYLE_OK
+                    : r == CSS_SEL_NOMEM ? STYLE_ERR_NOMEM
+                                         : STYLE_ERR_INVALID_ARG;
+  if (st == STYLE_OK) {
+    css_match_ctx ctx = {state_cb, (void *)e, e->focused, NULL};
+    const dom_node *top = root != NULL ? root : dom_root(e->doc);
+    size_t n = 0;
+    for (dom_node *el = (dom_node *)top; el != NULL;
+         el = dom_next_in_tree(top, el)) {
+      if (dom_type(el) != DOM_NODE_ELEMENT)
+        continue;
+      for (size_t i = 0; i < list.count; ++i)
+        if (css_selector_matches(&list.items[i], el, &ctx)) {
+          if (n < cap)
+            out[n] = el;
+          ++n;
+          break;
+        }
+    }
+    *count = n;
+  }
+  css_arena_free(&arena);
+  css_tokens_free(&toks);
+  return st;
+}

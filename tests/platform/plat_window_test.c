@@ -149,6 +149,35 @@ UT_TEST(windows_are_independent) {
   plat_window_destroy(c);
 }
 
+static DWORD WINAPI wake_later(LPVOID arg) {
+  Sleep(50);
+  plat_wake(arg);
+  return 0;
+}
+
+UT_TEST(wake_from_another_thread_ends_a_wait) {
+  plat_window *w = make_window(100, 100);
+  plat_event ev;
+  plat_poll_events(w);
+  while (plat_next_event(w, &ev)) {
+  }
+  HANDLE t = CreateThread(NULL, 0, wake_later, w, 0, NULL);
+  UT_ASSERT_NOT_NULL(t);
+  DWORD t0 = GetTickCount();
+  int woke = 0;
+  /* plat_wait_events blocks until a message arrives: the wake */
+  while (!woke && GetTickCount() - t0 < 2000) {
+    plat_wait_events(w);
+    while (plat_next_event(w, &ev))
+      woke |= ev.type == PLAT_EV_WAKE;
+  }
+  WaitForSingleObject(t, INFINITE);
+  CloseHandle(t);
+  UT_ASSERT(woke);
+  plat_wake(NULL); /* accepted */
+  plat_window_destroy(w);
+}
+
 UT_TEST(dpi_is_reported) {
   plat_window *w = make_window(100, 100);
   UT_ASSERT(plat_window_dpi(w) >= 96);
@@ -179,6 +208,7 @@ int main(void) {
       UT_CASE(os_close_message_does_not_destroy_window),
       UT_CASE(minimize_and_restore),
       UT_CASE(windows_are_independent),
+      UT_CASE(wake_from_another_thread_ends_a_wait),
       UT_CASE(dpi_is_reported),
       UT_CASE(vk_instance_extensions_include_surface),
   };

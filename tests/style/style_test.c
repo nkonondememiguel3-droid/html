@@ -524,6 +524,39 @@ UT_TEST(large_document_performance) {
   teardown();
 }
 
+UT_TEST(query_finds_matching_elements_in_document_order) {
+  setup("<div id=a class=x><p class=x id=b>t</p><span id=c></span></div>"
+        "<p id=d class='x y'></p>");
+  compute();
+  dom_node *out[8];
+  size_t n = 0;
+  UT_ASSERT_EQ_INT(STYLE_OK, style_query(eng, NULL, ".x", out, 8, &n));
+  UT_ASSERT_EQ_UINT(3, n);
+  UT_ASSERT(out[0] == dom_get_by_id(doc, "a"));
+  UT_ASSERT(out[1] == dom_get_by_id(doc, "b"));
+  UT_ASSERT(out[2] == dom_get_by_id(doc, "d"));
+  /* a list, a combinator, a root, and a small buffer */
+  UT_ASSERT_EQ_INT(STYLE_OK, style_query(eng, NULL, "#c, div > p", out, 1, &n));
+  UT_ASSERT_EQ_UINT(2, n); /* total, though only one was written */
+  UT_ASSERT(out[0] == dom_get_by_id(doc, "b"));
+  UT_ASSERT_EQ_INT(STYLE_OK, style_query(eng, dom_get_by_id(doc, "a"), "p",
+                                         NULL, 0, &n));
+  UT_ASSERT_EQ_UINT(1, n);
+  /* states are matched too */
+  style_set_state(eng, dom_get_by_id(doc, "d"), STYLE_STATE_HOVER);
+  UT_ASSERT_EQ_INT(STYLE_OK, style_query(eng, NULL, "p:hover", out, 8, &n));
+  UT_ASSERT_EQ_UINT(1, n);
+  UT_ASSERT(out[0] == dom_get_by_id(doc, "d"));
+  /* bad input */
+  UT_ASSERT_EQ_INT(STYLE_ERR_INVALID_ARG,
+                   style_query(eng, NULL, "p >", out, 8, &n));
+  UT_ASSERT_EQ_UINT(0, n);
+  UT_ASSERT_EQ_INT(STYLE_ERR_INVALID_ARG,
+                   style_query(eng, NULL, "", out, 8, &n));
+  UT_ASSERT_EQ_INT(STYLE_ERR_INVALID_ARG,
+                   style_query(NULL, NULL, "p", out, 8, &n));
+}
+
 UT_TEST(direction_from_dir_attribute_and_css) {
   setup("<div id=r dir=rtl><p id=p>t</p><p id=l dir=ltr>l</p>"
         "<p id=c class=c>c</p></div><p id=n>n</p>");
@@ -542,6 +575,7 @@ int main(void) {
       UT_CASE(nothing_before_first_compute),
       UT_CASE(user_agent_defaults),
       UT_CASE(direction_from_dir_attribute_and_css),
+      UT_CASE(query_finds_matching_elements_in_document_order),
       UT_CASE(specificity_and_source_order),
       UT_CASE(later_sheets_win_ties),
       UT_CASE(important_and_inline_ordering),

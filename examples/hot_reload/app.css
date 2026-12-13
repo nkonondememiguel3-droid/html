@@ -1,0 +1,17 @@
+html { font: 16px/1.5 "Segoe UI", sans-serif; color: #1f2430;
+       background: #eef1f6 }
+body { margin: 0 }
+header { display: flex; align-items: center; gap: 16px; padding: 14px 24px;
+         background: #2952cc; color: white }
+h1 { font-size: 22px; margin: 0 }
+.badge { background: rgba(255, 255, 255, 0.2); border-radius: 999px;
+         padding: 2px 12px; font-size: 14px }
+main { display: flex; flex-wrap: wrap; gap: 16px; padding: 24px }
+.card { flex: 2 1 360px; background: white; border-radius: 10px;
+        padding: 18px 22px; border: 1px solid #dde3ee }
+.card.side { flex: 1 1 240px }
+h2 { font-size: 17px; margin: 0 0 8px; color: #2952cc }
+p { margin: 0 0 10px }
+.hint { color: #6b7280; font-size: 14px }
+code { font-family: Consolas, monospace; background: #f1f3f8; padding: 0 4px }
+.problems { color: #b42318; font-size: 13px; font-family: Consolas, monospace }

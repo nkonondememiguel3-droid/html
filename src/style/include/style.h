@@ -210,6 +210,15 @@ void **style_layout_slot(const style_engine *engine, const dom_node *element);
  * looked, including after sheet or viewport changes. */
 uint32_t style_generation(const style_engine *engine);
 
+/* Elements matching a CSS selector list, in document order, within
+ * `root` (its descendants and itself; NULL = the whole document).
+ * Interaction states set with style_set_state are matched. Writes up to
+ * `cap` elements to `out` (may be NULL when cap is 0) and the total to
+ * *count. STYLE_ERR_INVALID_ARG for a selector that does not parse. */
+style_status style_query(const style_engine *engine, const dom_node *root,
+                         const char *selector, dom_node **out, size_t cap,
+                         size_t *count);
+
 const char *style_status_str(style_status status);
 
 #ifdef __cplusplus

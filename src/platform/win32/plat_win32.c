@@ -11,6 +11,7 @@
 #define PLAT_CLASS_NAME L"HtmlUiWindowClass"
 #define PLAT_DEFAULT_W 1024
 #define PLAT_DEFAULT_H 768
+#define PLAT_WM_WAKE (WM_APP + 1)
 
 struct plat_window {
   HWND hwnd;
@@ -25,7 +26,16 @@ struct plat_window {
   DWORD last_error;
   plat_refresh_fn on_refresh;
   void *userdata;
+  volatile LONG wake_pending; /* a wake message is in the queue */
 };
+
+void plat_wake(plat_window *w) {
+  if (w == NULL || w->hwnd == NULL)
+    return;
+  if (InterlockedCompareExchange(&w->wake_pending, 1, 0) == 0 &&
+      !PostMessageW(w->hwnd, PLAT_WM_WAKE, 0, 0))
+    InterlockedExchange(&w->wake_pending, 0);
+}
 
 static void push(plat_window *w, plat_event_type type, int32_t a, int32_t b,
                  int32_t value) {
@@ -52,6 +62,11 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     return DefWindowProcW(hwnd, msg, wp, lp);
 
   switch (msg) {
+  case PLAT_WM_WAKE:
+    /* one event for a burst of wakes */
+    InterlockedExchange(&w->wake_pending, 0);
+    push(w, PLAT_EV_WAKE, 0, 0, 0);
+    return 0;
   case WM_CLOSE:
     /* Never destroy here: the application owns the window's lifetime. */
     w->should_close = 1;
