@@ -58,6 +58,28 @@ UT_TEST(queue_coalesces_consecutive_resizes) {
   UT_ASSERT_EQ_UINT(0, q.dropped);
 }
 
+UT_TEST(queue_coalesces_consecutive_mouse_moves) {
+  plat_event_queue q;
+  plat_event e;
+  plat_queue_init(&q);
+  plat_event m1 = {PLAT_EV_MOUSE_MOVE}, m2 = {PLAT_EV_MOUSE_MOVE},
+             down = {PLAT_EV_MOUSE_DOWN}, m3 = {PLAT_EV_MOUSE_MOVE};
+  m1.x = 1;
+  m2.x = 2;
+  m3.x = 3;
+  plat_queue_push(&q, &m1);
+  plat_queue_push(&q, &m2);
+  plat_queue_push(&q, &down); /* a click between moves keeps its place */
+  plat_queue_push(&q, &m3);
+  UT_ASSERT_EQ_INT(1, plat_queue_pop(&q, &e));
+  UT_ASSERT_EQ_INT(2, e.x);
+  UT_ASSERT_EQ_INT(1, plat_queue_pop(&q, &e));
+  UT_ASSERT_EQ_INT(PLAT_EV_MOUSE_DOWN, e.type);
+  UT_ASSERT_EQ_INT(1, plat_queue_pop(&q, &e));
+  UT_ASSERT_EQ_INT(3, e.x);
+  UT_ASSERT_EQ_INT(0, plat_queue_pop(&q, &e));
+}
+
 UT_TEST(queue_drops_oldest_when_full_and_wraps) {
   plat_event_queue q;
   plat_event e;
@@ -147,6 +169,7 @@ int main(void) {
       UT_CASE(queue_starts_empty),
       UT_CASE(queue_is_fifo),
       UT_CASE(queue_coalesces_consecutive_resizes),
+      UT_CASE(queue_coalesces_consecutive_mouse_moves),
       UT_CASE(queue_drops_oldest_when_full_and_wraps),
       UT_CASE(utf8_to_utf16_ascii_and_bmp),
       UT_CASE(utf8_to_utf16_supplementary_plane),

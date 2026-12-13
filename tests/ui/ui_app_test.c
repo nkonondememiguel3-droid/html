@@ -1,0 +1,220 @@
+/*
+ * ui_app_test.c - a ui rendered offscreen: input changes what is on the
+ * screen; saved files reload; invalidation from another thread.
+ */
+#include "text.h"
+#include "ui_app.h"
+#include "ut.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+
+enum { W = 200, H = 300 };
+
+static char dir[MAX_PATH];
+static ui_app *app;
+static uint8_t px[W * H * 4];
+
+static void remove_dir(void) {
+  char pattern[MAX_PATH];
+  snprintf(pattern, sizeof pattern, "%s\\*", dir);
+  WIN32_FIND_DATAA fd;
+  HANDLE h = FindFirstFileA(pattern, &fd);
+  if (h != INVALID_HANDLE_VALUE) {
+    do {
+      char child[MAX_PATH];
+      snprintf(child, sizeof child, "%s\\%s", dir, fd.cFileName);
+      DeleteFileA(child);
+    } while (FindNextFileA(h, &fd));
+    FindClose(h);
+  }
+  RemoveDirectoryA(dir);
+}
+
+static void teardown(void) {
+  if (app != NULL) {
+    ui_app_stats s;
+    ui_app_get_stats(app, &s);
+    UT_ASSERT_EQ_UINT(0, s.validation_errors);
+  }
+  ui_app_destroy(app);
+  app = NULL;
+  if (dir[0])
+    remove_dir();
+  dir[0] = '\0';
+}
+
+static void write_file(const char *name, const char *text) {
+  char path[MAX_PATH];
+  snprintf(path, sizeof path, "%s\\%s", dir, name);
+  FILE *f = fopen(path, "wb");
+  UT_ASSERT_NOT_NULL(f);
+  fputs(text, f);
+  fclose(f);
+}
+
+static const char k_css[] =
+    "body { margin: 0 }\n"
+    "#box { height: 100px; background: rgb(255, 0, 0) }\n"
+    "#box:hover { background: rgb(0, 0, 255) }\n"
+    "#s { height: 100px; overflow: auto }\n"
+    "#g { height: 100px; background: rgb(0, 255, 0) }\n"
+    "#k { height: 200px; background: rgb(0, 0, 0) }\n";
+
+static void setup(int hot_reload) {
+  teardown();
+  char tmp[MAX_PATH];
+  GetTempPathA(sizeof tmp, tmp);
+  static int serial;
+  snprintf(dir, sizeof dir, "%sui_app_%lu_%d", tmp, GetCurrentProcessId(),
+           ++serial);
+  UT_ASSERT(CreateDirectoryA(dir, NULL));
+  write_file("app.css", k_css);
+  write_file("index.html",
+             "<!doctype html><link rel=stylesheet href=app.css>"
+             "<div id=box></div><div id=s><div id=g></div><div id=k></div>"
+             "</div>");
+  char path[MAX_PATH];
+  snprintf(path, sizeof path, "%s\\index.html", dir);
+  ui_app_options o = {0};
+  o.html_path = path;
+  o.headless = 1;
+  o.width = W;
+  o.height = H;
+  o.hot_reload = hot_reload;
+  UT_ASSERT_EQ_INT(UI_OK, ui_app_create(&o, &app));
+}
+
+/* Draws if needed and reads the frame. */
+static void frame(void) {
+  UT_ASSERT(ui_app_step(app, 0));
+  UT_ASSERT_EQ_INT(UI_OK, ui_app_read_pixels(app, px, sizeof px));
+}
+
+static uint32_t rgb(int x, int y) {
+  const uint8_t *p = &px[((size_t)y * W + (size_t)x) * 4];
+  return (uint32_t)p[0] << 16 | (uint32_t)p[1] << 8 | p[2];
+}
+
+static void inject(plat_event_type type, int x, int y, float wheel_y) {
+  plat_event e;
+  memset(&e, 0, sizeof e);
+  e.type = type;
+  e.x = x;
+  e.y = y;
+  e.wheel_y = wheel_y;
+  ui_app_inject(app, &e);
+}
+
+UT_TEST(input_changes_what_is_drawn) {
+  setup(0);
+  frame();
+  UT_ASSERT_EQ_UINT(0xFF0000, rgb(10, 10));
+  UT_ASSERT_EQ_UINT(0x00FF00, rgb(10, 160));
+  ui_app_stats s;
+  ui_app_get_stats(app, &s);
+  UT_ASSERT_EQ_UINT(1, s.frames);
+  /* nothing happened: no new frame */
+  frame();
+  ui_app_get_stats(app, &s);
+  UT_ASSERT_EQ_UINT(1, s.frames);
+  /* hover */
+  inject(PLAT_EV_MOUSE_MOVE, 10, 10, 0);
+  frame();
+  UT_ASSERT_EQ_UINT(0x0000FF, rgb(10, 10));
+  /* the wheel scrolls #s by 48: y 160 now shows content at 108 */
+  inject(PLAT_EV_WHEEL, 10, 150, -1);
+  frame();
+  UT_ASSERT_EQ_UINT(0x000000, rgb(10, 160));
+  UT_ASSERT_EQ_UINT(0x00FF00, rgb(10, 110)); /* content 58: still green */
+  /* the pointer is over #s now: #box is no longer hovered */
+  UT_ASSERT_EQ_UINT(0xFF0000, rgb(10, 10));
+  /* the content does not draw outside the scroller */
+  UT_ASSERT_EQ_UINT(0xFFFFFF, rgb(10, 250));
+  teardown();
+}
+
+UT_TEST(saved_files_reload_and_redraw) {
+  setup(1);
+  frame();
+  UT_ASSERT_EQ_UINT(0xFF0000, rgb(10, 10));
+  Sleep(50); /* let the watcher settle before the save */
+  char css[512];
+  snprintf(css, sizeof css, "%s#box { background: rgb(255, 255, 0) }\n",
+           k_css);
+  write_file("app.css", css);
+  int seen = 0;
+  for (int i = 0; i < 200 && !seen; ++i) {
+    Sleep(10);
+    frame();
+    seen = rgb(10, 10) == 0xFFFF00;
+  }
+  UT_ASSERT(seen);
+  ui_app_stats s;
+  ui_app_get_stats(app, &s);
+  UT_ASSERT(s.reloads >= 1);
+  teardown();
+}
+
+static DWORD WINAPI invalidate_later(LPVOID ud) {
+  Sleep(10);
+  ui_app_invalidate(ud);
+  return 0;
+}
+
+UT_TEST(invalidate_from_another_thread_draws_a_frame) {
+  setup(0);
+  frame();
+  ui *u = ui_app_ui(app);
+  dom_set_text(dom_get_by_id(ui_document(u), "g"), "x", 1);
+  HANDLE t = CreateThread(NULL, 0, invalidate_later, app, 0, NULL);
+  UT_ASSERT_NOT_NULL(t);
+  WaitForSingleObject(t, INFINITE);
+  CloseHandle(t);
+  frame();
+  ui_app_stats s;
+  ui_app_get_stats(app, &s);
+  UT_ASSERT_EQ_UINT(2, s.frames);
+  teardown();
+}
+
+UT_TEST(bad_arguments) {
+  ui_app *a = (ui_app *)1;
+  UT_ASSERT_EQ_INT(UI_ERR_INVALID_ARG, ui_app_create(NULL, &a));
+  UT_ASSERT(a == NULL);
+  ui_app_options o = {0};
+  UT_ASSERT_EQ_INT(UI_ERR_INVALID_ARG, ui_app_create(&o, &a));
+  o.html_path = "no/such/page.html";
+  o.headless = 1;
+  UT_ASSERT_EQ_INT(UI_ERR_IO, ui_app_create(&o, &a));
+  UT_ASSERT(a == NULL);
+  UT_ASSERT_EQ_INT(UI_ERR_INVALID_ARG, ui_app_run(NULL));
+  UT_ASSERT_EQ_INT(0, ui_app_step(NULL, 0));
+  ui_app_destroy(NULL);
+  setup(0);
+  UT_ASSERT_EQ_INT(UI_ERR_INVALID_ARG, ui_app_run(app)); /* headless */
+  UT_ASSERT(ui_app_window(app) == NULL);
+  int32_t w, h;
+  ui_app_size(app, &w, &h);
+  UT_ASSERT_EQ_INT(W, w);
+  UT_ASSERT_EQ_INT(H, h);
+  teardown();
+}
+
+int main(void) {
+  static const ut_case cases[] = {
+      UT_CASE(input_changes_what_is_drawn),
+      UT_CASE(saved_files_reload_and_redraw),
+      UT_CASE(invalidate_from_another_thread_draws_a_frame),
+      UT_CASE(bad_arguments),
+  };
+  text_global_init(); /* HarfBuzz's process-wide tables, freed at exit */
+  ut_set_teardown(teardown);
+  return ut_run("ui_app", cases, UT_COUNT(cases));
+}

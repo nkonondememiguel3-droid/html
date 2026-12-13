@@ -1,0 +1,100 @@
+/* todo - module 8 example: events, hover / active / focus, scrolling. */
+html { background: #eef1f6; }
+* { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  min-height: 100vh;
+  font-family: "Segoe UI", sans-serif;
+  font-size: 15px;
+  color: #1f2430;
+  background: #eef1f6;
+}
+
+header {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  padding: 14px 24px;
+  background: #2f5bea;
+  color: white;
+}
+h1 { margin: 0; font-size: 22px; }
+#summary { margin: 0; opacity: 0.9; }
+
+main {
+  display: flex;
+  gap: 20px;
+  padding: 20px 24px;
+}
+
+nav { width: 220px; flex: none; }
+nav button { display: block; width: 100%; margin-bottom: 8px; }
+.hint { color: #5b6475; font-size: 13px; line-height: 1.45; }
+
+button {
+  font: inherit;
+  font-size: 14px;
+  padding: 8px 12px;
+  border: 1px solid #c3cad8;
+  border-radius: 6px;
+  background: white;
+  color: #1f2430;
+  cursor: pointer;
+}
+button:hover { background: #f3f6ff; border-color: #2f5bea; }
+button:active { background: #dce5ff; }
+button:focus { border-color: #2f5bea; border-width: 2px; padding: 7px 11px; }
+button.primary { background: #2f5bea; color: white; border-color: #2f5bea; }
+button.primary:hover { background: #2448c4; }
+button.primary:active { background: #1b3797; }
+
+/* the scrolling list */
+#list {
+  flex: 1;
+  height: 420px;
+  overflow: auto;
+  background: white;
+  border: 1px solid #c3cad8;
+  border-radius: 8px;
+  padding: 6px;
+}
+
+.task {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 10px;
+  margin: 2px 0;
+  border: 2px solid transparent;
+  border-radius: 6px;
+  cursor: pointer;
+}
+.task:hover { background: #f3f6ff; }
+.task:active { background: #dce5ff; }
+.task:focus { border-color: #2f5bea; }
+
+.box {
+  width: 16px;
+  height: 16px;
+  border: 2px solid #8a93a6;
+  border-radius: 4px;
+  background: white;
+}
+.done .box { background: #2fb36d; border-color: #2fb36d; }
+.done .label { color: #8a93a6; text-decoration: line-through; }
+.label { flex: 1; }
+
+.delete {
+  padding: 2px 8px;
+  border-color: transparent;
+  background: transparent;
+  color: #8a93a6;
+}
+.delete:hover { color: #d33b3b; border-color: #f0b4b4; background: #fff4f4; }
+
+footer {
+  padding: 8px 24px;
+  color: #5b6475;
+  font-size: 13px;
+}

@@ -11,8 +11,8 @@ static plat_event *queue_back(plat_event_queue *q) {
 }
 
 void plat_queue_push(plat_event_queue *q, const plat_event *ev) {
-  if (ev->type == PLAT_EV_RESIZE && q->count > 0 &&
-      queue_back(q)->type == PLAT_EV_RESIZE) {
+  if ((ev->type == PLAT_EV_RESIZE || ev->type == PLAT_EV_MOUSE_MOVE) &&
+      q->count > 0 && queue_back(q)->type == ev->type) {
     *queue_back(q) = *ev;
     return;
   }

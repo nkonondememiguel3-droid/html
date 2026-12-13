@@ -34,14 +34,66 @@ typedef enum plat_event_type {
   PLAT_EV_RESTORE,  /* the window came back from minimized */
   PLAT_EV_FOCUS,    /* keyboard focus gained (value = 1) or lost (value = 0) */
   PLAT_EV_DPI,      /* monitor DPI changed; value holds the new DPI */
-  PLAT_EV_WAKE      /* plat_wake was called (from any thread) */
+  PLAT_EV_WAKE,     /* plat_wake was called (from any thread) */
+  PLAT_EV_MOUSE_MOVE,  /* x, y, mods; consecutive moves are coalesced */
+  PLAT_EV_MOUSE_DOWN,  /* x, y, button, mods; the window captures the mouse */
+  PLAT_EV_MOUSE_UP,    /* x, y, button, mods */
+  PLAT_EV_MOUSE_LEAVE, /* the pointer left the client area */
+  PLAT_EV_WHEEL,       /* x, y, wheel_x/wheel_y in notches, mods */
+  PLAT_EV_KEY_DOWN,    /* key, mods, repeat */
+  PLAT_EV_KEY_UP,      /* key, mods */
+  PLAT_EV_TEXT         /* codepoint: a character typed (after IME/layout) */
 } plat_event_type;
+
+enum { PLAT_MOD_SHIFT = 1, PLAT_MOD_CTRL = 2, PLAT_MOD_ALT = 4 };
+enum { PLAT_BUTTON_LEFT = 0, PLAT_BUTTON_RIGHT, PLAT_BUTTON_MIDDLE };
+
+/* Keys: 'A'..'Z' and '0'..'9' are their ASCII codes; the rest: */
+enum {
+  PLAT_KEY_UNKNOWN = 0,
+  PLAT_KEY_BACKSPACE = 8,
+  PLAT_KEY_TAB = 9,
+  PLAT_KEY_ENTER = 13,
+  PLAT_KEY_ESCAPE = 27,
+  PLAT_KEY_SPACE = 32,
+  PLAT_KEY_LEFT = 256,
+  PLAT_KEY_RIGHT,
+  PLAT_KEY_UP,
+  PLAT_KEY_DOWN,
+  PLAT_KEY_HOME,
+  PLAT_KEY_END,
+  PLAT_KEY_PAGE_UP,
+  PLAT_KEY_PAGE_DOWN,
+  PLAT_KEY_INSERT,
+  PLAT_KEY_DELETE,
+  PLAT_KEY_F1, /* .. PLAT_KEY_F1 + 11 = F12 */
+  PLAT_KEY_SHIFT = PLAT_KEY_F1 + 12,
+  PLAT_KEY_CTRL,
+  PLAT_KEY_ALT
+};
 
 typedef struct plat_event {
   plat_event_type type;
   int32_t width, height; /* PLAT_EV_RESIZE */
   int32_t value;         /* PLAT_EV_FOCUS, PLAT_EV_DPI */
+  int32_t x, y;          /* mouse and wheel: client area, physical px */
+  int32_t button;        /* PLAT_BUTTON_* */
+  int32_t key;           /* PLAT_KEY_* or ASCII letter/digit */
+  uint32_t mods;         /* PLAT_MOD_* */
+  uint32_t codepoint;    /* PLAT_EV_TEXT */
+  float wheel_x, wheel_y; /* notches; y > 0 scrolls up, x > 0 right */
+  int32_t repeat;        /* key held down: auto-repeat */
 } plat_event;
+
+typedef enum plat_cursor {
+  PLAT_CURSOR_ARROW = 0,
+  PLAT_CURSOR_HAND,
+  PLAT_CURSOR_TEXT,
+  PLAT_CURSOR_MOVE,
+  PLAT_CURSOR_NOT_ALLOWED,
+  PLAT_CURSOR_WAIT,
+  PLAT_CURSOR_COUNT
+} plat_cursor;
 
 typedef enum plat_window_state {
   PLAT_WINDOW_HIDDEN,
@@ -98,6 +150,9 @@ plat_status plat_window_set_title(plat_window *window, const char *title);
 size_t plat_window_title(const plat_window *window, char *buf, size_t cap);
 
 int plat_should_close(const plat_window *window);
+
+/* The mouse cursor shown over the client area. */
+plat_status plat_set_cursor(plat_window *window, int cursor);
 
 /* Thread-safe: makes plat_wait_events return and queues PLAT_EV_WAKE, so
  * a worker (a file watcher, a network task) can tell the UI thread that

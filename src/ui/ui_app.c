@@ -1,0 +1,384 @@
+/*
+ * ui_app.c - runs a ui in a window (or offscreen): platform events in,
+ * frames out, the page's folder watched for saves.
+ *
+ * Threads: everything runs on the caller's thread except the watcher's
+ * notify and ui_app_invalidate, which only set a flag and wake the
+ * window (plat_wake is thread-safe).
+ */
+#include "ui_app.h"
+
+#include "conc.h"
+#include "render.h"
+#include "text_layout.h"
+#include "watch.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+
+#define DEBOUNCE_MS 30
+#define DEFAULT_W 1000
+#define DEFAULT_H 700
+
+static const render_color k_clear = {1, 1, 1, 1};
+
+struct ui_app {
+  ui *ui;
+  conc_pool *pool;
+  text_system *text;
+  text_layout tl;
+  watch *watch;
+  plat_window *window; /* NULL when headless */
+  render *renderer;
+  dl_list *list;
+  int headless;
+  int32_t hw, hh; /* headless size */
+  float scale;
+  volatile LONG dirty; /* a frame is due; set from any thread */
+  int failed;
+  uint64_t frames;
+  unsigned reloads;
+  int32_t cursor;
+};
+
+static void mark_dirty(ui_app *a) { InterlockedExchange(&a->dirty, 1); }
+
+/* --- callbacks ------------------------------------------------------------ */
+
+static void on_watch(void *ud) {
+  ui_app *a = ud;
+  if (a->window != NULL)
+    plat_wake(a->window);
+}
+
+static int surface_cb(void *ud, void *instance, void *surface) {
+  return plat_vk_create_surface(ud, instance, surface);
+}
+
+static void size_cb(void *ud, uint32_t *w, uint32_t *h) {
+  int32_t sw, sh;
+  plat_window_size(ud, &sw, &sh);
+  *w = (uint32_t)(sw > 0 ? sw : 0);
+  *h = (uint32_t)(sh > 0 ? sh : 0);
+}
+
+static void on_render_log(void *ud, render_log_level level, const char *msg) {
+  ui_app *a = ud;
+  if (level == RENDER_LOG_INFO)
+    return;
+  a->failed = 1;
+  fprintf(stderr, "[vulkan] %s\n", msg);
+}
+
+/* --- frames ------------------------------------------------------------------ */
+
+static void physical_size(const ui_app *a, int32_t *w, int32_t *h) {
+  if (a->headless) {
+    *w = a->hw;
+    *h = a->hh;
+  } else {
+    plat_window_size(a->window, w, h);
+  }
+}
+
+/* Lays out, paints and renders one frame. */
+static void draw(ui_app *a) {
+  int32_t pw, ph;
+  physical_size(a, &pw, &ph);
+  if (pw <= 0 || ph <= 0 || a->failed)
+    return;
+  InterlockedExchange(&a->dirty, 0);
+  if (!a->headless)
+    a->scale = (float)plat_window_dpi(a->window) / 96.0f;
+  ui_set_scale(a->ui, a->scale);
+  if (ui_update(a->ui, (float)pw / a->scale, (float)ph / a->scale, NULL) !=
+      UI_OK) {
+    a->failed = 1;
+    return;
+  }
+  layout_engine *lay = page_layout(ui_page(a->ui));
+  a->tl.scale = a->scale;
+  text_layout_prepare(&a->tl, lay);
+  dl_reset(a->list);
+  if (ui_paint(a->ui, a->list, text_layout_paint, &a->tl) != UI_OK) {
+    a->failed = 1;
+    return;
+  }
+  const uint8_t *px;
+  uint32_t aw, ah, y0, y1;
+  if (text_atlas_dirty(a->text, &px, &aw, &ah, &y0, &y1)) {
+    if (render_update_atlas(a->renderer, px, aw, ah, y0, y1) != RENDER_OK) {
+      a->failed = 1;
+      return;
+    }
+    text_atlas_mark_clean(a->text);
+  }
+  render_status st = render_begin_frame(a->renderer, k_clear);
+  if (st == RENDER_SKIP)
+    return;
+  if (st == RENDER_OK) {
+    st = render_submit(a->renderer, a->list);
+    render_status end = render_end_frame(a->renderer);
+    if (st == RENDER_OK)
+      st = end;
+  }
+  if (st != RENDER_OK) {
+    fprintf(stderr, "ui_app: render: %s\n", render_status_str(st));
+    a->failed = 1;
+    return;
+  }
+  ++a->frames;
+  if (!a->headless) {
+    int c = ui_cursor(a->ui);
+    if (c != a->cursor) {
+      a->cursor = c;
+      plat_set_cursor(a->window, c);
+    }
+  }
+}
+
+static void on_refresh(plat_window *w, void *ud) {
+  (void)w;
+  draw(ud); /* during a resize drag the loop is not running */
+}
+
+/* Saved files: reload what changed. */
+static void apply_changes(ui_app *a) {
+  if (a->watch == NULL)
+    return;
+  const char *const *paths;
+  size_t n = watch_take(a->watch, &paths);
+  unsigned done = 0;
+  for (size_t i = 0; i < n; ++i)
+    done |= ui_file_changed(a->ui, paths[i]);
+  if (done != 0) {
+    ++a->reloads;
+    mark_dirty(a);
+  }
+}
+
+static void handle(ui_app *a, const plat_event *e) {
+  switch (e->type) {
+  case PLAT_EV_RESIZE:
+  case PLAT_EV_DPI:
+    if (a->renderer != NULL)
+      render_notify_resize(a->renderer);
+    mark_dirty(a);
+    break;
+  case PLAT_EV_RESTORE:
+    mark_dirty(a);
+    break;
+  case PLAT_EV_WAKE:
+    apply_changes(a);
+    break;
+  default:
+    /* states and DOM settle in the layout of the next frame */
+    if (ui_handle(a->ui, e))
+      mark_dirty(a);
+    break;
+  }
+}
+
+/* --- public ------------------------------------------------------------------ */
+
+void ui_app_inject(ui_app *a, const plat_event *e) {
+  if (a != NULL && e != NULL)
+    handle(a, e);
+}
+
+void ui_app_invalidate(ui_app *a) {
+  if (a == NULL)
+    return;
+  mark_dirty(a);
+  if (a->window != NULL)
+    plat_wake(a->window);
+}
+
+int ui_app_step(ui_app *a, int wait) {
+  if (a == NULL)
+    return 0;
+  if (a->headless) {
+    apply_changes(a);
+    if (a->dirty)
+      draw(a);
+    return !a->failed;
+  }
+  if (plat_should_close(a->window))
+    return 0;
+  if (wait && !a->dirty)
+    plat_wait_events(a->window);
+  else
+    plat_poll_events(a->window);
+  plat_event e;
+  while (plat_next_event(a->window, &e))
+    handle(a, &e);
+  if (a->dirty &&
+      plat_window_get_state(a->window) != PLAT_WINDOW_MINIMIZED)
+    draw(a);
+  if (a->failed)
+    plat_request_close(a->window);
+  return !plat_should_close(a->window);
+}
+
+ui_status ui_app_run(ui_app *a) {
+  if (a == NULL || a->headless)
+    return UI_ERR_INVALID_ARG;
+  while (ui_app_step(a, 1)) {
+  }
+  ui_app_stats s;
+  ui_app_get_stats(a, &s);
+  return a->failed || s.validation_errors ? UI_ERR_PLATFORM : UI_OK;
+}
+
+ui_status ui_app_read_pixels(ui_app *a, uint8_t *rgba, size_t size) {
+  if (a == NULL || !a->headless || rgba == NULL)
+    return UI_ERR_INVALID_ARG;
+  return render_read_pixels(a->renderer, rgba, size) == RENDER_OK
+             ? UI_OK
+             : UI_ERR_PLATFORM;
+}
+
+void ui_app_size(const ui_app *a, int32_t *w, int32_t *h) {
+  int32_t x = 0, y = 0;
+  if (a != NULL)
+    physical_size(a, &x, &y);
+  if (w != NULL)
+    *w = x;
+  if (h != NULL)
+    *h = y;
+}
+
+void ui_app_get_stats(const ui_app *a, ui_app_stats *out) {
+  if (out == NULL)
+    return;
+  memset(out, 0, sizeof *out);
+  if (a == NULL)
+    return;
+  out->frames = a->frames;
+  out->reloads = a->reloads;
+  if (a->renderer != NULL) {
+    render_stats rs;
+    render_get_stats(a->renderer, &rs);
+    out->validation_errors = rs.validation_errors;
+    out->validation_warnings = rs.validation_warnings;
+  }
+}
+
+ui *ui_app_ui(const ui_app *a) { return a ? a->ui : NULL; }
+plat_window *ui_app_window(const ui_app *a) { return a ? a->window : NULL; }
+
+static ui_status open_window(ui_app *a, const ui_app_options *o) {
+  plat_enable_dpi_awareness();
+  plat_window_desc wd = {0};
+  wd.title = o->title ? o->title : "ui";
+  wd.width = o->width > 0 ? o->width : DEFAULT_W;
+  wd.height = o->height > 0 ? o->height : DEFAULT_H;
+  wd.visible = 1;
+  wd.resizable = 1;
+  wd.on_refresh = on_refresh;
+  wd.userdata = a;
+  if (plat_window_create(&wd, &a->window) != PLAT_OK)
+    return UI_ERR_PLATFORM;
+  return UI_OK;
+}
+
+ui_status ui_app_create(const ui_app_options *o, ui_app **out) {
+  if (out == NULL)
+    return UI_ERR_INVALID_ARG;
+  *out = NULL;
+  if (o == NULL || o->html_path == NULL)
+    return UI_ERR_INVALID_ARG;
+  ui_app *a = calloc(1, sizeof *a);
+  if (a == NULL)
+    return UI_ERR_NOMEM;
+  a->headless = o->headless != 0;
+  a->hw = o->width > 0 ? o->width : DEFAULT_W;
+  a->hh = o->height > 0 ? o->height : DEFAULT_H;
+  a->scale = 1;
+  a->dirty = 1;
+  ui_status st = UI_OK;
+
+  text_options to = {0};
+  to.use_system_fonts = 1;
+  if (conc_pool_create(0, &a->pool) != CONC_OK) {
+    st = UI_ERR_NOMEM;
+    goto fail;
+  }
+  to.pool = a->pool;
+  if (text_create(&to, &a->text) != TEXT_OK) {
+    st = UI_ERR_NOMEM;
+    goto fail;
+  }
+  text_layout_init(&a->tl, a->text);
+  layout_text_measurer m;
+  text_layout_measurer(&a->tl, &m);
+  page_options po = {0};
+  po.log = o->log;
+  po.log_userdata = o->log_userdata;
+  po.measurer = &m;
+  po.on_reload = o->on_reload;
+  po.reload_userdata = o->reload_userdata;
+  st = ui_create(o->html_path, &po, &a->ui);
+  if (st != UI_OK)
+    goto fail;
+  if (dl_create(&a->list) != DL_OK) {
+    st = UI_ERR_NOMEM;
+    goto fail;
+  }
+  if (!a->headless && (st = open_window(a, o)) != UI_OK)
+    goto fail;
+
+  render_desc rd = {0};
+  if (a->headless) {
+    rd.headless_width = (uint32_t)a->hw;
+    rd.headless_height = (uint32_t)a->hh;
+  } else {
+    rd.instance_extensions =
+        plat_vk_instance_extensions(&rd.instance_extension_count);
+    rd.create_surface = surface_cb;
+    rd.get_size = size_cb;
+    rd.window_userdata = a->window;
+    rd.vsync = 1;
+  }
+#ifndef NDEBUG
+  rd.enable_validation = 1;
+#endif
+  rd.log = on_render_log;
+  rd.log_userdata = a;
+  if (render_create(&rd, &a->renderer) != RENDER_OK) {
+    st = UI_ERR_PLATFORM;
+    goto fail;
+  }
+  if (o->hot_reload) {
+    watch_status ws = watch_create(page_folder(ui_page(a->ui)), DEBOUNCE_MS,
+                                   on_watch, a, &a->watch);
+    if (ws != WATCH_OK) {
+      st = ws == WATCH_ERR_NOMEM ? UI_ERR_NOMEM : UI_ERR_IO;
+      goto fail;
+    }
+  }
+  *out = a;
+  return UI_OK;
+fail:
+  ui_app_destroy(a);
+  return st;
+}
+
+void ui_app_destroy(ui_app *a) {
+  if (a == NULL)
+    return;
+  watch_destroy(a->watch); /* first: its thread may wake the window */
+  render_destroy(a->renderer);
+  plat_window_destroy(a->window);
+  dl_destroy(a->list);
+  ui_destroy(a->ui);
+  text_destroy(a->text);
+  conc_pool_destroy(a->pool);
+  free(a);
+}

@@ -191,6 +191,15 @@ void style_set_viewport(style_engine *engine, float width, float height);
  * events layer is responsible for hover/active propagation to ancestors. */
 void style_set_state(style_engine *engine, dom_node *element, unsigned state);
 unsigned style_state(const style_engine *engine, const dom_node *element);
+/* The element with STYLE_STATE_FOCUS, or NULL. */
+dom_node *style_focused(const style_engine *engine);
+
+/* Called for every element that has a computed style (or a state) when
+ * the document frees it, so holders of element pointers can drop them.
+ * The element may only be compared, not used. NULL fn removes it. */
+typedef void (*style_release_fn)(dom_node *element, void *userdata);
+void style_set_release_listener(style_engine *engine, style_release_fn fn,
+                                void *userdata);
 
 /* Brings computed styles up to date. *restyled (may be NULL) receives the
  * number of elements whose style was recomputed. */
@@ -218,6 +227,16 @@ uint32_t style_generation(const style_engine *engine);
 style_status style_query(const style_engine *engine, const dom_node *root,
                          const char *selector, dom_node **out, size_t cap,
                          size_t *count);
+
+/* A selector list parsed once, to test elements one at a time (event
+ * handlers bound by selector). Matching sees interaction states. */
+typedef struct style_selector style_selector;
+/* STYLE_ERR_INVALID_ARG (and *out = NULL) if it does not parse. */
+style_status style_selector_parse(const char *selector, style_selector **out);
+void style_selector_free(style_selector *selector); /* accepts NULL */
+int style_selector_matches(const style_engine *engine,
+                           const style_selector *selector,
+                           const dom_node *element);
 
 const char *style_status_str(style_status status);
 

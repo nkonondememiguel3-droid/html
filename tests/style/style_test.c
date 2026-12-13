@@ -524,6 +524,61 @@ UT_TEST(large_document_performance) {
   teardown();
 }
 
+UT_TEST(compiled_selectors_match_single_elements) {
+  setup("<ul id=l><li id=a class=x>1</li><li id=b>2</li></ul>");
+  compute();
+  style_selector *s = NULL;
+  UT_ASSERT_EQ_INT(STYLE_OK, style_selector_parse(" ul > .x , #b:hover ", &s));
+  UT_ASSERT(style_selector_matches(eng, s, dom_get_by_id(doc, "a")));
+  UT_ASSERT(!style_selector_matches(eng, s, dom_get_by_id(doc, "b")));
+  UT_ASSERT(!style_selector_matches(eng, s, dom_get_by_id(doc, "l")));
+  style_set_state(eng, dom_get_by_id(doc, "b"), STYLE_STATE_HOVER);
+  UT_ASSERT(style_selector_matches(eng, s, dom_get_by_id(doc, "b")));
+  /* text nodes and NULL never match */
+  UT_ASSERT(!style_selector_matches(
+      eng, s, dom_first_child(dom_get_by_id(doc, "a"))));
+  UT_ASSERT(!style_selector_matches(eng, s, NULL));
+  UT_ASSERT(!style_selector_matches(eng, NULL, dom_get_by_id(doc, "a")));
+  style_selector_free(s);
+  style_selector_free(NULL);
+  s = (style_selector *)1;
+  UT_ASSERT_EQ_INT(STYLE_ERR_INVALID_ARG, style_selector_parse("li >", &s));
+  UT_ASSERT(s == NULL);
+  UT_ASSERT_EQ_INT(STYLE_ERR_INVALID_ARG, style_selector_parse("  ", &s));
+  UT_ASSERT_EQ_INT(STYLE_ERR_INVALID_ARG, style_selector_parse(NULL, &s));
+  teardown();
+}
+
+static dom_node *released[8];
+static int nreleased;
+static void on_released(dom_node *el, void *ud) {
+  UT_ASSERT(ud == &nreleased);
+  if (nreleased < 8)
+    released[nreleased] = el;
+  ++nreleased;
+}
+
+UT_TEST(release_listener_hears_freed_elements_and_focus_is_readable) {
+  setup("<div id=a><p id=b>t</p></div><p id=c></p>");
+  compute();
+  dom_node *a = dom_get_by_id(doc, "a"), *b = dom_get_by_id(doc, "b");
+  UT_ASSERT(style_focused(eng) == NULL);
+  style_set_state(eng, b, STYLE_STATE_FOCUS);
+  UT_ASSERT(style_focused(eng) == b);
+  nreleased = 0;
+  style_set_release_listener(eng, on_released, &nreleased);
+  UT_ASSERT_EQ_INT(DOM_OK, dom_remove(a));
+  UT_ASSERT_EQ_INT(2, nreleased); /* elements only: a and b, not text */
+  UT_ASSERT((released[0] == a && released[1] == b) ||
+            (released[0] == b && released[1] == a));
+  UT_ASSERT(style_focused(eng) == NULL);
+  style_set_release_listener(eng, NULL, NULL);
+  UT_ASSERT_EQ_INT(DOM_OK, dom_remove(dom_get_by_id(doc, "c")));
+  UT_ASSERT_EQ_INT(2, nreleased);
+  UT_ASSERT(style_focused(NULL) == NULL);
+  teardown();
+}
+
 UT_TEST(query_finds_matching_elements_in_document_order) {
   setup("<div id=a class=x><p class=x id=b>t</p><span id=c></span></div>"
         "<p id=d class='x y'></p>");
@@ -576,6 +631,8 @@ int main(void) {
       UT_CASE(user_agent_defaults),
       UT_CASE(direction_from_dir_attribute_and_css),
       UT_CASE(query_finds_matching_elements_in_document_order),
+      UT_CASE(compiled_selectors_match_single_elements),
+      UT_CASE(release_listener_hears_freed_elements_and_focus_is_readable),
       UT_CASE(specificity_and_source_order),
       UT_CASE(later_sheets_win_ties),
       UT_CASE(important_and_inline_ordering),

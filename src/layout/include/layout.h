@@ -106,9 +106,32 @@ int layout_box(const layout_engine *engine, const dom_node *element,
 float layout_document_width(const layout_engine *engine);
 float layout_document_height(const layout_engine *engine);
 
+/* Scrolling. Every element that clips its overflow (overflow other than
+ * visible) is a scroll container; its contents move by its scroll offset.
+ * Offsets are kept per element across layouts and clamped to the range
+ * at each layout_run. Changing one does not reflow: the next layout_run
+ * only moves boxes. overflow: auto and scroll also draw a scrollbar
+ * thumb. (The viewport's scroll is layout_paint's scroll_y.) */
+typedef struct layout_scroll {
+  float x, y;           /* current offset */
+  float max_x, max_y;   /* range: [0, max] */
+  layout_rect viewport; /* the padding box: what shows the contents */
+} layout_scroll;
+
+/* 0 if `element` is not a laid-out scroll container. */
+int layout_scroll_get(const layout_engine *engine, const dom_node *element,
+                      layout_scroll *out);
+/* LAYOUT_ERR_INVALID_ARG if `element` is not a scroll container. */
+layout_status layout_scroll_set(layout_engine *engine,
+                                const dom_node *element, float x, float y);
+
 /* The element drawn at (x, y), honoring paint order and clipping;
  * NULL if none (the root element covers the whole viewport). */
 dom_node *layout_hit_test(const layout_engine *engine, float x, float y);
+/* The same for a point in the viewport, with the page scrolled down by
+ * scroll_y (as painted by layout_paint): fixed boxes do not scroll. */
+dom_node *layout_hit_test_viewport(const layout_engine *engine, float x,
+                                   float y, float scroll_y);
 
 /* Text runs in paint order. Valid until the next layout_run. */
 size_t layout_text_runs(const layout_engine *engine,

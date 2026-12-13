@@ -27,7 +27,103 @@ struct plat_window {
   plat_refresh_fn on_refresh;
   void *userdata;
   volatile LONG wake_pending; /* a wake message is in the queue */
+  int tracking_leave;         /* TrackMouseEvent is armed */
+  int buttons_down;           /* mouse captured while > 0 */
+  WCHAR high_surrogate;       /* first half of a WM_CHAR pair */
+  int cursor;                 /* PLAT_CURSOR_* */
 };
+
+static uint32_t mods_now(void) {
+  uint32_t m = 0;
+  if (GetKeyState(VK_SHIFT) < 0)
+    m |= PLAT_MOD_SHIFT;
+  if (GetKeyState(VK_CONTROL) < 0)
+    m |= PLAT_MOD_CTRL;
+  if (GetKeyState(VK_MENU) < 0)
+    m |= PLAT_MOD_ALT;
+  return m;
+}
+
+/* Mouse messages carry Shift/Ctrl in wParam; Alt is read from the state. */
+static uint32_t mods_of(WPARAM wp) {
+  uint32_t m = 0;
+  if (wp & MK_SHIFT)
+    m |= PLAT_MOD_SHIFT;
+  if (wp & MK_CONTROL)
+    m |= PLAT_MOD_CTRL;
+  if (GetKeyState(VK_MENU) < 0)
+    m |= PLAT_MOD_ALT;
+  return m;
+}
+
+static int32_t key_of(WPARAM vk) {
+  if ((vk >= 'A' && vk <= 'Z') || (vk >= '0' && vk <= '9'))
+    return (int32_t)vk;
+  if (vk >= VK_F1 && vk <= VK_F12)
+    return PLAT_KEY_F1 + (int32_t)(vk - VK_F1);
+  switch (vk) {
+  case VK_BACK: return PLAT_KEY_BACKSPACE;
+  case VK_TAB: return PLAT_KEY_TAB;
+  case VK_RETURN: return PLAT_KEY_ENTER;
+  case VK_ESCAPE: return PLAT_KEY_ESCAPE;
+  case VK_SPACE: return PLAT_KEY_SPACE;
+  case VK_LEFT: return PLAT_KEY_LEFT;
+  case VK_RIGHT: return PLAT_KEY_RIGHT;
+  case VK_UP: return PLAT_KEY_UP;
+  case VK_DOWN: return PLAT_KEY_DOWN;
+  case VK_HOME: return PLAT_KEY_HOME;
+  case VK_END: return PLAT_KEY_END;
+  case VK_PRIOR: return PLAT_KEY_PAGE_UP;
+  case VK_NEXT: return PLAT_KEY_PAGE_DOWN;
+  case VK_INSERT: return PLAT_KEY_INSERT;
+  case VK_DELETE: return PLAT_KEY_DELETE;
+  case VK_SHIFT: return PLAT_KEY_SHIFT;
+  case VK_CONTROL: return PLAT_KEY_CTRL;
+  case VK_MENU: return PLAT_KEY_ALT;
+  default: return PLAT_KEY_UNKNOWN;
+  }
+}
+
+static void push_mouse(plat_window *w, plat_event_type type, LPARAM lp,
+                       WPARAM wp, int button) {
+  plat_event ev = {type};
+  ev.x = (int32_t)(short)LOWORD(lp);
+  ev.y = (int32_t)(short)HIWORD(lp);
+  ev.button = button;
+  ev.mods = mods_of(wp);
+  plat_queue_push(&w->queue, &ev);
+}
+
+static void mouse_button(plat_window *w, int down, int button, WPARAM wp,
+                         LPARAM lp) {
+  /* capture while a button is down, so the release arrives even outside */
+  if (down) {
+    if (w->buttons_down++ == 0)
+      SetCapture(w->hwnd);
+  } else if (w->buttons_down > 0 && --w->buttons_down == 0) {
+    ReleaseCapture();
+  }
+  push_mouse(w, down ? PLAT_EV_MOUSE_DOWN : PLAT_EV_MOUSE_UP, lp, wp, button);
+}
+
+static const LPCWSTR k_cursors[PLAT_CURSOR_COUNT] = {
+    (LPCWSTR)IDC_ARROW, (LPCWSTR)IDC_HAND, (LPCWSTR)IDC_IBEAM,
+    (LPCWSTR)IDC_SIZEALL, (LPCWSTR)IDC_NO, (LPCWSTR)IDC_WAIT};
+
+plat_status plat_set_cursor(plat_window *w, int cursor) {
+  if (w == NULL || cursor < 0 || cursor >= PLAT_CURSOR_COUNT)
+    return PLAT_ERR_INVALID_ARG;
+  if (w->cursor != cursor) {
+    w->cursor = cursor;
+    /* show it now if the pointer is over the client area */
+    POINT p;
+    RECT r;
+    if (GetCursorPos(&p) && ScreenToClient(w->hwnd, &p) &&
+        GetClientRect(w->hwnd, &r) && PtInRect(&r, p))
+      SetCursor(LoadCursorW(NULL, k_cursors[cursor]));
+  }
+  return PLAT_OK;
+}
 
 void plat_wake(plat_window *w) {
   if (w == NULL || w->hwnd == NULL)
@@ -67,6 +163,93 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     InterlockedExchange(&w->wake_pending, 0);
     push(w, PLAT_EV_WAKE, 0, 0, 0);
     return 0;
+  case WM_MOUSEMOVE:
+    if (!w->tracking_leave) {
+      TRACKMOUSEEVENT t = {sizeof t, TME_LEAVE, hwnd, 0};
+      w->tracking_leave = TrackMouseEvent(&t) != 0;
+    }
+    push_mouse(w, PLAT_EV_MOUSE_MOVE, lp, wp, 0);
+    return 0;
+  case WM_MOUSELEAVE:
+    w->tracking_leave = 0;
+    push(w, PLAT_EV_MOUSE_LEAVE, 0, 0, 0);
+    return 0;
+  case WM_LBUTTONDOWN:
+  case WM_LBUTTONUP:
+    mouse_button(w, msg == WM_LBUTTONDOWN, PLAT_BUTTON_LEFT, wp, lp);
+    return 0;
+  case WM_RBUTTONDOWN:
+  case WM_RBUTTONUP:
+    mouse_button(w, msg == WM_RBUTTONDOWN, PLAT_BUTTON_RIGHT, wp, lp);
+    return 0;
+  case WM_MBUTTONDOWN:
+  case WM_MBUTTONUP:
+    mouse_button(w, msg == WM_MBUTTONDOWN, PLAT_BUTTON_MIDDLE, wp, lp);
+    return 0;
+  case WM_CAPTURECHANGED:
+    w->buttons_down = 0;
+    return 0;
+  case WM_MOUSEWHEEL:
+  case WM_MOUSEHWHEEL: {
+    POINT p = {(short)LOWORD(lp), (short)HIWORD(lp)}; /* screen coords */
+    ScreenToClient(hwnd, &p);
+    plat_event ev = {PLAT_EV_WHEEL};
+    ev.x = p.x;
+    ev.y = p.y;
+    float notches = (float)GET_WHEEL_DELTA_WPARAM(wp) / WHEEL_DELTA;
+    if (msg == WM_MOUSEWHEEL)
+      ev.wheel_y = notches;
+    else
+      ev.wheel_x = notches;
+    ev.mods = mods_of(GET_KEYSTATE_WPARAM(wp));
+    plat_queue_push(&w->queue, &ev);
+    return 0;
+  }
+  case WM_KEYDOWN:
+  case WM_KEYUP:
+  case WM_SYSKEYDOWN:
+  case WM_SYSKEYUP: {
+    int down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
+    plat_event ev = {down ? PLAT_EV_KEY_DOWN : PLAT_EV_KEY_UP};
+    ev.key = key_of(wp);
+    ev.mods = mods_now();
+    ev.repeat = down && (lp & (1 << 30)) != 0;
+    plat_queue_push(&w->queue, &ev);
+    /* let the system keep Alt+F4 and the window menu */
+    if (msg == WM_SYSKEYDOWN || msg == WM_SYSKEYUP)
+      break;
+    return 0;
+  }
+  case WM_CHAR: {
+    WCHAR c = (WCHAR)wp;
+    uint32_t cp;
+    if (c >= 0xD800 && c <= 0xDBFF) {
+      w->high_surrogate = c;
+      return 0;
+    }
+    if (c >= 0xDC00 && c <= 0xDFFF) {
+      if (w->high_surrogate == 0)
+        return 0;
+      cp = 0x10000 + (((uint32_t)w->high_surrogate - 0xD800) << 10) +
+           ((uint32_t)c - 0xDC00);
+    } else {
+      cp = c;
+    }
+    w->high_surrogate = 0;
+    if (cp < 0x20 || cp == 0x7F)
+      return 0; /* Enter, Tab, Backspace...: handled as keys */
+    plat_event ev = {PLAT_EV_TEXT};
+    ev.codepoint = cp;
+    ev.mods = mods_now();
+    plat_queue_push(&w->queue, &ev);
+    return 0;
+  }
+  case WM_SETCURSOR:
+    if (LOWORD(lp) == HTCLIENT) {
+      SetCursor(LoadCursorW(NULL, k_cursors[w->cursor]));
+      return TRUE;
+    }
+    break;
   case WM_CLOSE:
     /* Never destroy here: the application owns the window's lifetime. */
     w->should_close = 1;

@@ -843,6 +843,146 @@ UT_TEST(nowrap_ignores_measurer_breaks) {
   teardown();
 }
 
+/* --- scrolling ------------------------------------------------------------ */
+
+static const char k_scroller[] =
+    "<div id=s style='height:50px;overflow:auto'>"
+    "<div id=a style='height:30px'></div>"
+    "<div id=b style='height:100px'></div></div><div id=after>x</div>";
+
+static layout_scroll scroll_of(const char *id) {
+  layout_scroll sc;
+  memset(&sc, 0, sizeof sc);
+  UT_ASSERT(layout_scroll_get(lay, dom_get_by_id(doc, id), &sc));
+  return sc;
+}
+
+static void scroll_to(const char *id, float x, float y) {
+  UT_ASSERT_EQ_INT(LAYOUT_OK,
+                   layout_scroll_set(lay, dom_get_by_id(doc, id), x, y));
+  int changed = 0;
+  UT_ASSERT_EQ_INT(LAYOUT_OK, layout_run(lay, 800, 600, 0, &changed));
+  UT_ASSERT(changed);
+}
+
+UT_TEST(scroll_containers_report_their_range) {
+  setup(k_scroller, NULL);
+  layout_scroll sc = scroll_of("s");
+  ASSERT_NEAR(0, sc.y);
+  ASSERT_NEAR(80, sc.max_y); /* 130 of content in 50 */
+  ASSERT_NEAR(0, sc.max_x);
+  ASSERT_RECT(sc.viewport, 0, 0, 800, 50);
+  /* elements that do not clip are not scroll containers */
+  UT_ASSERT(!layout_scroll_get(lay, dom_get_by_id(doc, "a"), &sc));
+  UT_ASSERT_EQ_INT(LAYOUT_ERR_INVALID_ARG,
+                   layout_scroll_set(lay, dom_get_by_id(doc, "a"), 0, 5));
+  teardown();
+}
+
+UT_TEST(scrolling_moves_the_contents_only) {
+  setup(k_scroller, NULL);
+  scroll_to("s", 0, 20);
+  ASSERT_NEAR(20, scroll_of("s").y);
+  ASSERT_NEAR(0, box("s").border_box.y);
+  ASSERT_NEAR(-20, box("a").border_box.y);
+  ASSERT_NEAR(10, box("b").border_box.y);
+  ASSERT_NEAR(50, box("after").border_box.y); /* outside: unmoved */
+  ASSERT_NEAR(100, box("b").border_box.h); /* size unchanged */
+  teardown();
+}
+
+UT_TEST(scroll_offsets_are_clamped) {
+  setup(k_scroller, NULL);
+  scroll_to("s", 30, 500);
+  ASSERT_NEAR(80, scroll_of("s").y);
+  ASSERT_NEAR(0, scroll_of("s").x);
+  ASSERT_NEAR(-50, box("b").border_box.y);
+  scroll_to("s", 0, -10);
+  ASSERT_NEAR(0, scroll_of("s").y);
+  teardown();
+}
+
+UT_TEST(hit_testing_follows_scrolling) {
+  setup(k_scroller, NULL);
+  UT_ASSERT(layout_hit_test(lay, 5, 5) == dom_get_by_id(doc, "a"));
+  scroll_to("s", 0, 40);
+  UT_ASSERT(layout_hit_test(lay, 5, 5) == dom_get_by_id(doc, "b"));
+  /* b reaches below the scroller, but is clipped there */
+  UT_ASSERT(layout_hit_test(lay, 5, 55) == dom_get_by_id(doc, "after"));
+  teardown();
+}
+
+UT_TEST(viewport_hit_testing_scrolls_all_but_fixed_boxes) {
+  setup("<div id=f style='position:fixed;top:0;left:0;width:50px;"
+        "height:50px'></div><div id=a style='height:300px'></div>"
+        "<div id=b style='height:900px'></div>",
+        NULL);
+  /* viewport point (100, 10) with the page scrolled 320 down is b */
+  UT_ASSERT(layout_hit_test_viewport(lay, 100, 10, 320) ==
+            dom_get_by_id(doc, "b"));
+  UT_ASSERT(layout_hit_test_viewport(lay, 100, 10, 0) ==
+            dom_get_by_id(doc, "a"));
+  /* the fixed box stays under the pointer whatever the scroll */
+  UT_ASSERT(layout_hit_test_viewport(lay, 10, 10, 320) ==
+            dom_get_by_id(doc, "f"));
+  UT_ASSERT(layout_hit_test_viewport(lay, 10, 10, 0) ==
+            dom_get_by_id(doc, "f"));
+  teardown();
+}
+
+UT_TEST(scroll_survives_relayout) {
+  setup(k_scroller, NULL);
+  scroll_to("s", 0, 20);
+  UT_ASSERT_EQ_INT(LAYOUT_OK, layout_run(lay, 700, 600, 1, NULL));
+  ASSERT_NEAR(20, scroll_of("s").y);
+  ASSERT_NEAR(-20, box("a").border_box.y);
+  teardown();
+}
+
+UT_TEST(text_in_a_scroller_scrolls_and_counts) {
+  /* 5 lines of 12px in 20px: 40px to scroll; a long line is wider */
+  setup("<div id=t style='height:20px;width:50px;overflow:scroll;"
+        "white-space:pre'>one\ntwo\nthree\nfour\nfive five five</div>",
+        NULL);
+  layout_scroll sc = scroll_of("t");
+  ASSERT_NEAR(40, sc.max_y);
+  ASSERT_NEAR(20, sc.max_x); /* "five five five": 70px in 50 */
+  const layout_text_run *r;
+  UT_ASSERT_EQ_UINT(5, runs(&r));
+  ASSERT_NEAR(9, r[0].baseline);
+  scroll_to("t", 10, 12);
+  UT_ASSERT_EQ_UINT(5, runs(&r));
+  ASSERT_NEAR(-3, r[0].baseline);
+  ASSERT_NEAR(-10, r[0].x);
+  teardown();
+}
+
+UT_TEST(scrollbars_are_drawn_for_auto_and_scroll_only) {
+  setup("<div id=a style='height:20px;overflow:auto'><div style='height:"
+        "100px'></div></div>"
+        "<div id=h style='height:20px;overflow:hidden'><div style='height:"
+        "100px'></div></div>"
+        "<div id=n style='height:20px;overflow:auto'></div>",
+        NULL);
+  dl_list *list = NULL;
+  UT_ASSERT_EQ_INT(DL_OK, dl_create(&list));
+  UT_ASSERT_EQ_INT(LAYOUT_OK, layout_paint(lay, list, 0, 1, NULL, NULL));
+  size_t fills = 0;
+  const dl_cmd *c = dl_commands(list);
+  dl_rect thumb = {0};
+  for (size_t i = 0; i < dl_count(list); ++i)
+    if (c[i].type == DL_CMD_FILL) {
+      ++fills;
+      thumb = c[i].rect;
+    }
+  UT_ASSERT_EQ_UINT(1, fills); /* one thumb: #a's */
+  /* at the right edge, a fifth of the height (20 of 100 visible) */
+  UT_ASSERT(thumb.x > 780 && thumb.x + thumb.w <= 800);
+  UT_ASSERT(thumb.y >= 0 && thumb.h <= 20 && thumb.h >= 4);
+  dl_destroy(list);
+  teardown();
+}
+
 UT_TEST(destroy_order_does_not_matter) {
   setup("<div id=a>x</div>", NULL);
   style_engine_destroy(styles);
@@ -914,6 +1054,14 @@ int main(void) {
       UT_CASE(start_and_end_follow_the_direction),
       UT_CASE(measurer_breaks_split_words),
       UT_CASE(nowrap_ignores_measurer_breaks),
+      UT_CASE(scroll_containers_report_their_range),
+      UT_CASE(scrolling_moves_the_contents_only),
+      UT_CASE(scroll_offsets_are_clamped),
+      UT_CASE(hit_testing_follows_scrolling),
+      UT_CASE(scroll_survives_relayout),
+      UT_CASE(viewport_hit_testing_scrolls_all_but_fixed_boxes),
+      UT_CASE(text_in_a_scroller_scrolls_and_counts),
+      UT_CASE(scrollbars_are_drawn_for_auto_and_scroll_only),
       UT_CASE(destroy_order_does_not_matter),
       UT_CASE(large_document),
   };

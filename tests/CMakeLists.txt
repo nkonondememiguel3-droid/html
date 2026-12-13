@@ -100,6 +100,16 @@ ui_add_test(page_test
   LIBS ui_page
   LABELS unit)
 
+ui_add_test(ui_test
+  SOURCES ui/ui_test.c
+  LIBS ui_ui
+  LABELS unit)
+
+ui_add_test(ui_app_test
+  SOURCES ui/ui_app_test.c
+  LIBS ui_app
+  LABELS integration gpu)
+
 ui_add_test(conc_test
   SOURCES conc/conc_test.c
   LIBS ui_conc

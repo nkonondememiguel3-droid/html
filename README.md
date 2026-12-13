@@ -32,6 +32,9 @@ and a Vulkan 1.3 renderer draws it in a native window. Windows only for v1.
 ./scripts/run-example.ps1 text_viewer --screenshot t.ppm 1200 900 hebrew.html
 ./scripts/run-example.ps1 hot_reload                     # edit app.css / index.html live
 ./scripts/run-example.ps1 hot_reload --selftest          # timed saves, headless
+./scripts/run-example.ps1 todo                           # events, focus, scrolling
+./scripts/run-example.ps1 todo --selftest                # injected input, headless
+./scripts/run-example.ps1 todo --screenshot todo.ppm     # the self-test's last frame
 ./scripts/run-example.ps1 conc_pages -Config Release     # parallel layout of 400 pages
 ./scripts/run-example.ps1 conc_pages --pages 1000 --threads 4
 ```
@@ -50,8 +53,9 @@ Or with CMake directly: `cmake --preset msvc`, `cmake --build --preset debug`,
 | `src/text_layout/` | plugs the text system into layout (measurer, bidi, UAX #14) and painting (`text_layout.h`) |
 | `src/watch/` | folder watcher for hot reload: ReadDirectoryChangesW on its own thread, debounced (`watch.h`) |
 | `src/page/` | an HTML file with its stylesheets, styled and laid out, reloaded as its files change; selector bindings (`page.h`) |
+| `src/ui/` | interactive pages: DOM events from input, selector-bound handlers, hover / active / focus, Tab, scrolling (`ui.h`); in a window or offscreen with rendering, text and hot reload (`ui_app.h`) |
 | `src/conc/` | Go-style concurrency: thread pool (`conc_go`), `conc_parallel_for`, wait groups, mutexes, channels, `conc_select` (`conc.h`) |
-| `src/platform/` | Win32 window, events, Vulkan surface hook (`plat.h`) |
+| `src/platform/` | Win32 window, events (mouse, wheel, keys, text), cursors, Vulkan surface hook (`plat.h`) |
 | `src/display_list/` | drawing commands (`display_list.h`) and their GPU encoding |
 | `src/render/` | Vulkan renderer (`render.h`, no Vulkan types exposed); headless mode for tests and screenshots |
 | `tests/` | CTest suites; `tests/support/ut.h` is the test framework |
@@ -221,8 +225,9 @@ page *pg;
 page_open("ui/index.html", &po, &pg);           /* + <link rel=stylesheet> */
 page_bind(pg, "#count", show_count, &app);      /* re-run after HTML reloads */
 
+static void wake(void *window) { plat_wake(window); }
 watch *w;                                       /* 30 ms debounce */
-watch_create(page_folder(pg), 30, (watch_notify_fn)plat_wake, window, &w);
+watch_create(page_folder(pg), 30, wake, window, &w);
 
 /* UI loop: */
 plat_wait_events(window);
@@ -260,6 +265,59 @@ page_update(pg, width, height, &changed);       /* restyle + relayout */
 and checks the result on screen. A saved CSS file is drawn 48-58 ms after
 the save (Release; about 37 ms of that is the debounce and the
 notification), within the 100 ms goal; an HTML save takes about 45 ms.
+
+## Events, focus and scrolling
+
+```c
+ui_app_options o = {0};
+o.html_path = "app/index.html";
+o.title = "My app";
+o.hot_reload = 1;                                /* save a file: it reloads */
+ui_app *app;
+ui_app_create(&o, &app);
+ui *u = ui_app_ui(app);
+ui_on(u, ".task", UI_EV_CLICK, on_task, &state);     /* bound by selector */
+ui_on(u, ".delete", UI_EV_CLICK, on_delete, &state);
+page_bind(ui_page(u), "#list", show_list, &state);   /* after HTML reloads */
+ui_app_run(app);                                     /* until closed */
+ui_app_destroy(app);
+
+static void on_delete(ui *u, ui_event *ev, void *ud) {
+  dom_node *row = dom_parent(ev->current);   /* current: the .delete */
+  ui_stop_propagation(ev);                   /* the row's click: not now */
+  dom_remove(row);                           /* safe during dispatch */
+}
+```
+
+- Platform input (`PLAT_EV_MOUSE_*`, `PLAT_EV_WHEEL`, `PLAT_EV_KEY_*`,
+  `PLAT_EV_TEXT`) becomes DOM events. An event starts at the element under
+  the pointer (keys: the focused element, else `<body>`) and bubbles up;
+  every handler whose selector matches the element it has reached runs.
+  Selectors are matched when the event happens, so handlers serve elements
+  added later and survive HTML reloads. Enter / leave, focus / blur and
+  scroll do not bubble.
+- Clicks go to the nearest common ancestor of where the button went down
+  and came up. Built-in behaviour, unless a handler calls
+  `ui_prevent_default`: a press focuses the nearest focusable element
+  (`tabindex`, `a[href]`, form controls); Tab and Shift+Tab move the focus
+  in tab order (positive `tabindex` first); Enter clicks the focused
+  element, Space too for buttons; the wheel, arrows, Page Up/Down, Home,
+  End and Space scroll the nearest scroll container that can still move
+  that way, else the page.
+- `:hover` and `:active` cover the element and its ancestors; `:focus`
+  follows the focus. The cursor comes from the hovered element's `cursor`.
+- Every element with `overflow` other than `visible` is a scroll container
+  (`layout_scroll_get` / `layout_scroll_set`). Scrolling moves boxes
+  without reflowing; `auto` and `scroll` draw a thumb. The page itself
+  scrolls through `ui_scroll_to`; fixed boxes stay put.
+- Handlers may change or remove anything, the element being dispatched to
+  included: the ui drops its pointers to an element the moment the
+  document frees it, and lays out again before every hit test.
+- `ui_app` sleeps until something happens and draws only when something
+  may have changed (a key release with no handler draws nothing). Headless
+  mode renders
+  offscreen: `ui_app_inject` feeds events, `ui_app_read_pixels` reads the
+  frame. The `ui` core alone needs no window or GPU (`tests/ui/ui_test.c`).
 
 ## Concurrency
 

@@ -1,0 +1,32 @@
+<!doctype html>
+<html>
+<head>
+<title>todo</title>
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<header>
+  <h1>Things to do</h1>
+  <p id="summary">0 of 0 done</p>
+</header>
+
+<main>
+  <nav>
+    <button id="add" class="primary">+ Add a task</button>
+    <button id="add10">+ Add ten</button>
+    <button id="clear">Clear done</button>
+    <p class="hint">
+      Click a task to tick it, &times; to delete it. <b>Tab</b> moves
+      between tasks, <b>Enter</b> ticks the focused one. Scroll the list
+      with the wheel, the arrow keys or Page Up / Page Down.
+    </p>
+    <p class="hint">Edit <b>app.css</b> or <b>index.html</b> and save:
+      the page reloads, your tasks stay.</p>
+  </nav>
+
+  <section id="list"></section>
+</main>
+
+<footer id="status">ready</footer>
+</body>
+</html>
