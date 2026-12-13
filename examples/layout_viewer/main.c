@@ -100,7 +100,11 @@ static int page_open(page *p, const char *html_path, const char *css_path) {
   memset(p, 0, sizeof *p);
   dom_status ds = dom_load_file(html_path, &p->doc);
   if (ds != DOM_OK) {
-    fprintf(stderr, VIEWER_NAME ": %s: %s\n", html_path, dom_status_str(ds));
+    fprintf(stderr,
+            VIEWER_NAME ": cannot read \"%s\" (%s)\n"
+            "usage: " VIEWER_NAME " [page.html [style.css]]   one page at a "
+            "time, e.g. " VIEWER_NAME " arabic.html\n",
+            html_path, dom_status_str(ds));
     return 0;
   }
   if (style_engine_create(p->doc, &p->styles) != STYLE_OK ||
@@ -473,6 +477,12 @@ int main(int argc, char **argv) {
     return dump(html, css, argc >= 3 ? (float)atof(argv[2]) : 1100);
   if (argc >= 3 && strcmp(argv[1], "--bench") == 0)
     return bench(atoi(argv[2]));
+  if (argc > 3) {
+    fprintf(stderr, "usage: " VIEWER_NAME " [page.html [style.css]]\n"
+                    "       " VIEWER_NAME " --screenshot out.ppm [w h [page]]\n"
+                    "       " VIEWER_NAME " --dump [width] | --bench n\n");
+    return 2;
+  }
   if (argc >= 2)
     html = argv[1];
   if (argc >= 3)

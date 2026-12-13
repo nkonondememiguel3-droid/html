@@ -12,38 +12,14 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* --- string storage for unescaped values -------------------------------- */
-
-struct css_chunk {
-  css_chunk *next;
-  size_t used, cap;
-  char data[];
-};
+/* --- storage: one arena per token list ----------------------------------- */
 
 static char *chunk_alloc(css_tokens *t, size_t n) {
-  css_chunk *c = t->chunks;
-  if (c == NULL || c->cap - c->used < n) {
-    size_t cap = n > 4096 ? n : 4096;
-    c = ui_mem_malloc(sizeof *c + cap);
-    if (c == NULL)
-      return NULL;
-    c->next = t->chunks;
-    c->used = 0;
-    c->cap = cap;
-    t->chunks = c;
-  }
-  char *p = c->data + c->used;
-  c->used += n;
-  return p;
+  return ui_arena_push(&t->mem, n, 1);
 }
 
 void css_tokens_free(css_tokens *t) {
-  ui_mem_free(t->items);
-  while (t->chunks != NULL) {
-    css_chunk *next = t->chunks->next;
-    ui_mem_free(t->chunks);
-    t->chunks = next;
-  }
+  ui_arena_destroy(&t->mem);
   memset(t, 0, sizeof *t);
 }
 
@@ -339,7 +315,9 @@ static css_token *emit(lexer *L, css_token_type type, uint32_t line,
   css_tokens *t = L->out;
   if (t->count == t->capacity) {
     size_t cap = t->capacity ? t->capacity * 2 : 64;
-    css_token *items = ui_mem_realloc(t->items, cap * sizeof *items);
+    css_token *items = ui_arena_grow(&t->mem, t->items,
+                                     t->capacity * sizeof *items,
+                                     cap * sizeof *items, _Alignof(css_token));
     if (items == NULL) {
       L->failed = 1;
       return NULL;
@@ -547,7 +525,18 @@ static uint32_t decode_utf8(const lexer *L, size_t *n) {
 
 int css_tokenize(const char *src, size_t len, css_tokens *out) {
   memset(out, 0, sizeof *out);
-  lexer L = {src ? src : "", src ? len : 0, 0, 1, 1, out, 0};
+  if (src == NULL)
+    len = 0;
+  /* Address space only: every token takes at least one source byte, and
+   * strings are at most as long as their source, so this bounds the
+   * items (with the copies left by doubling) and the strings. */
+  size_t per_byte = 4 * sizeof(css_token) + 8;
+  size_t reserve = len < (SIZE_MAX - ((size_t)1 << 20)) / per_byte
+                       ? (len + 2) * per_byte + ((size_t)1 << 20)
+                       : 0;
+  if (reserve == 0 || !ui_arena_init(&out->mem, reserve))
+    return 0;
+  lexer L = {src ? src : "", len, 0, 1, 1, out, 0};
   valbuf v = {0};
 
   while (!L.failed) {

@@ -717,6 +717,90 @@ UT_TEST(custom_measurer) {
   teardown();
 }
 
+/* --- measured text cache --------------------------------------------------
+ * The engine keeps measurements by font and bytes across runs: a measurer
+ * is asked once per distinct word and font, until a new one is set. */
+
+static int n_advance, n_metrics, n_breaks;
+
+static float counting_advance(const char *s, size_t len,
+                              const style_computed *cs, void *ud) {
+  (void)s;
+  (void)ud;
+  ++n_advance;
+  return (float)len * cs->font_size / 2;
+}
+
+static layout_font_metrics counting_metrics(const style_computed *cs,
+                                            void *ud) {
+  (void)ud;
+  ++n_metrics;
+  layout_font_metrics m = {cs->font_size, cs->font_size / 4, 0};
+  return m;
+}
+
+static void counting_breaks(const char *s, size_t len, uint8_t *out,
+                            void *ud) {
+  (void)s;
+  (void)ud;
+  ++n_breaks;
+  for (size_t i = 0; i < len; ++i)
+    out[i] = (uint8_t)(i > 0 && s[i - 1] == '-');
+}
+
+static void use_counting_measurer(void) {
+  layout_text_measurer m = {0};
+  m.advance = counting_advance;
+  m.metrics = counting_metrics;
+  m.breaks = counting_breaks;
+  layout_set_measurer(lay, &m);
+  n_advance = n_metrics = n_breaks = 0;
+}
+
+UT_TEST(measured_text_is_cached_across_runs) {
+  setup("<p>one two-three one</p><p>one two-three one</p>", NULL);
+  use_counting_measurer();
+  UT_ASSERT_EQ_INT(LAYOUT_OK, layout_run(lay, 800, 600, 1, NULL));
+  /* "one", " ", "two-", "three": each word measured once */
+  UT_ASSERT_EQ_INT(4, n_advance);
+  UT_ASSERT_EQ_INT(1, n_metrics);    /* one font */
+  UT_ASSERT_EQ_INT(2, n_breaks);     /* "one", "two-three" */
+  const layout_text_run *r;
+  size_t n = runs(&r);
+  UT_ASSERT(n > 0);
+  float w0 = r[0].width;
+  /* a forced relayout and a resize measure nothing again */
+  UT_ASSERT_EQ_INT(LAYOUT_OK, layout_run(lay, 800, 600, 1, NULL));
+  UT_ASSERT_EQ_INT(LAYOUT_OK, layout_run(lay, 300, 600, 0, NULL));
+  UT_ASSERT_EQ_INT(4, n_advance);
+  UT_ASSERT_EQ_INT(1, n_metrics);
+  UT_ASSERT_EQ_INT(2, n_breaks);
+  UT_ASSERT_EQ_UINT(n, runs(&r));
+  ASSERT_NEAR(w0, r[0].width);
+  /* setting a measurer drops what the old one measured */
+  use_counting_measurer();
+  UT_ASSERT_EQ_INT(LAYOUT_OK, layout_run(lay, 800, 600, 1, NULL));
+  UT_ASSERT_EQ_INT(4, n_advance);
+  teardown();
+}
+
+UT_TEST(measured_text_is_cached_per_font) {
+  setup("<span id=a style='font-size:10px'>ab</span>"
+        "<span id=b style='font-size:20px'>ab</span>"
+        "<span id=c style='font-size:20px;font-weight:bold'>ab</span>"
+        "<span id=d style='font-size:20px;font-style:italic'>ab</span>"
+        "<span id=e style='font-size:20px;letter-spacing:1px'>ab</span>"
+        "<span id=f style='font-size:20px;font-family:serif'>ab</span>",
+        NULL);
+  use_counting_measurer();
+  UT_ASSERT_EQ_INT(LAYOUT_OK, layout_run(lay, 800, 600, 1, NULL));
+  UT_ASSERT_EQ_INT(6, n_advance); /* one per font */
+  UT_ASSERT_EQ_INT(6, n_metrics);
+  ASSERT_NEAR(10, box("a").border_box.w);
+  ASSERT_NEAR(20, box("b").border_box.w);
+  teardown();
+}
+
 /* --- bidi and line breaks ------------------------------------------------
  * A toy bidi algorithm keeps these tests free of fonts and Unicode data:
  * upper-case letters are right-to-left, lower-case left-to-right, and
@@ -1269,6 +1353,8 @@ int main(void) {
       UT_CASE(relayout_only_when_something_changed),
       UT_CASE(text_edits_relayout),
       UT_CASE(custom_measurer),
+      UT_CASE(measured_text_is_cached_across_runs),
+      UT_CASE(measured_text_is_cached_per_font),
       UT_CASE(rtl_paragraph_starts_at_the_right),
       UT_CASE(rtl_text_inside_ltr_keeps_its_block_together),
       UT_CASE(ltr_text_inside_rtl_is_reordered),

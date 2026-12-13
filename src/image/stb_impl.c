@@ -1,12 +1,11 @@
 /*
  * stb_impl.c - stb_image, compiled alone so its own warnings stay out of
- * the project's /W4 /WX build. Only the decoders we use; no stdio (files
- * are read by image.c, with UTF-8 paths).
+ * the project's /W4 /WX build. Only GIF, BMP and TGA (PNG, JPEG and WebP
+ * have libpng, libjpeg-turbo and libwebp); no stdio (files are read by
+ * image.c, with UTF-8 paths).
  */
 #define STB_IMAGE_IMPLEMENTATION
 #define STBI_NO_STDIO
-#define STBI_ONLY_PNG
-#define STBI_ONLY_JPEG
 #define STBI_ONLY_GIF
 #define STBI_ONLY_BMP
 #define STBI_ONLY_TGA

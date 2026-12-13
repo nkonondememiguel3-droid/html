@@ -1,7 +1,9 @@
 /*
  * image_test.c - decoding, fitting, and the atlas packer.
  */
+#include "encoders.h"
 #include "image.h"
+#include "ui_mem.h"
 #include "ut.h"
 
 #include <stdio.h>
@@ -12,8 +14,11 @@
 
 static image img;
 static image_atlas *atlas;
+static uint8_t *enc;
 
 static void teardown(void) {
+  ui_mem_free(enc);
+  enc = NULL;
   image_free(&img);
   image_atlas_destroy(atlas);
   atlas = NULL;
@@ -66,6 +71,161 @@ UT_TEST(bad_data_is_a_format_error) {
   memcpy(big, k_png_rgba, sizeof big);
   big[16] = 0x7f; /* width: 2 billion */
   UT_ASSERT_EQ_INT(IMAGE_ERR_FORMAT, image_decode(big, sizeof big, &img));
+}
+
+
+/* --- PNG, JPEG, WebP: the reference encoders against our decoder -------- */
+
+#define PW 16
+#define PH 12
+
+static uint8_t g_src[PW * PH * 4];
+
+static int close_to(const uint8_t *a, const uint8_t *b, int tol, int alpha) {
+  for (int i = 0; i < PW * PH * 4; ++i) {
+    if (!alpha && i % 4 == 3)
+      continue;
+    int d = (int)a[i] - (int)b[i];
+    if (d < -tol || d > tol)
+      return 0;
+  }
+  return 1;
+}
+
+UT_TEST(png_round_trip_is_exact) {
+  test_pattern(g_src, PW, PH);
+  size_t n = encode_png(g_src, PW, PH, &enc);
+  UT_ASSERT(n > 0);
+  UT_ASSERT_EQ_INT(IMAGE_OK, image_decode(enc, n, &img));
+  UT_ASSERT_EQ_UINT(PW, img.width);
+  UT_ASSERT_EQ_UINT(PH, img.height);
+  UT_ASSERT(memcmp(img.rgba, g_src, sizeof g_src) == 0);
+}
+
+UT_TEST(jpeg_decodes_close_to_the_source) {
+  test_pattern(g_src, PW, PH);
+  size_t n = encode_jpeg(g_src, PW, PH, 95, &enc);
+  UT_ASSERT(n > 0);
+  UT_ASSERT_EQ_INT(IMAGE_OK, image_decode(enc, n, &img));
+  UT_ASSERT_EQ_UINT(PW, img.width);
+  UT_ASSERT_EQ_UINT(PH, img.height);
+  UT_ASSERT(close_to(img.rgba, g_src, 12, 0));
+  for (int i = 0; i < PW * PH; ++i) /* JPEG has no alpha: opaque */
+    UT_ASSERT_EQ_UINT(255, img.rgba[i * 4 + 3]);
+}
+
+UT_TEST(webp_lossless_round_trip_is_exact) {
+  test_pattern(g_src, PW, PH);
+  size_t n = encode_webp(g_src, PW, PH, 1, &enc);
+  UT_ASSERT(n > 0);
+  UT_ASSERT_EQ_INT(IMAGE_OK, image_decode(enc, n, &img));
+  UT_ASSERT_EQ_UINT(PW, img.width);
+  UT_ASSERT_EQ_UINT(PH, img.height);
+  UT_ASSERT(memcmp(img.rgba, g_src, sizeof g_src) == 0);
+}
+
+UT_TEST(webp_lossy_decodes_close_to_the_source) {
+  test_pattern(g_src, PW, PH);
+  size_t n = encode_webp(g_src, PW, PH, 0, &enc);
+  UT_ASSERT(n > 0);
+  UT_ASSERT_EQ_INT(IMAGE_OK, image_decode(enc, n, &img));
+  UT_ASSERT_EQ_UINT(PW, img.width);
+  UT_ASSERT(close_to(img.rgba, g_src, 24, 1));
+}
+
+UT_TEST(gif_first_frame_decodes) {
+  /* 1x1, a two-colour table (red, black), pixel 0 */
+  static const unsigned char gif[] = {
+      'G', 'I', 'F', '8', '9', 'a', 1, 0, 1, 0, 0x80, 0, 0,
+      0xFF, 0, 0, 0, 0, 0,                         /* colour table */
+      0x2C, 0, 0, 0, 0, 1, 0, 1, 0, 0,             /* image descriptor */
+      2, 2, 0x44, 0x01, 0, 0x3B};                  /* LZW data, trailer */
+  UT_ASSERT_EQ_INT(IMAGE_OK, image_decode(gif, sizeof gif, &img));
+  UT_ASSERT_EQ_UINT(1, img.width);
+  UT_ASSERT_EQ_UINT(0xFF0000FFu, px(&img, 0, 0));
+}
+
+typedef size_t (*encoder)(uint8_t **out);
+static size_t enc_png(uint8_t **o) { return encode_png(g_src, PW, PH, o); }
+static size_t enc_jpeg(uint8_t **o) {
+  return encode_jpeg(g_src, PW, PH, 90, o);
+}
+static size_t enc_webp_ll(uint8_t **o) {
+  return encode_webp(g_src, PW, PH, 1, o);
+}
+static size_t enc_webp_lossy(uint8_t **o) {
+  return encode_webp(g_src, PW, PH, 0, o);
+}
+static const encoder k_encoders[] = {enc_png, enc_jpeg, enc_webp_ll,
+                                     enc_webp_lossy};
+
+/* Every proper prefix of every file is refused, and nothing leaks (the
+ * debug heap checks at exit; ASan builds check every access). */
+UT_TEST(truncated_files_fail_cleanly) {
+  test_pattern(g_src, PW, PH);
+  for (size_t e = 0; e < UT_COUNT(k_encoders); ++e) {
+    size_t n = k_encoders[e](&enc);
+    UT_ASSERT(n > 0);
+    for (size_t len = 1; len < n; ++len) {
+      image_status st = image_decode(enc, len, &img);
+      if (st == IMAGE_OK)
+        fprintf(stderr, "    encoder %zu: prefix %zu of %zu decoded\n", e,
+                len, n);
+      UT_ASSERT_EQ_INT(IMAGE_ERR_FORMAT, st);
+      UT_ASSERT(img.rgba == NULL && img.width == 0 && img.height == 0);
+    }
+    ui_mem_free(enc);
+    enc = NULL;
+  }
+}
+
+/* Any single damaged byte either decodes to an image of a valid size or
+ * fails with an error: never a crash, a bad read or a leak. */
+UT_TEST(corrupt_files_never_crash) {
+  test_pattern(g_src, PW, PH);
+  for (size_t e = 0; e < UT_COUNT(k_encoders); ++e) {
+    size_t n = k_encoders[e](&enc);
+    UT_ASSERT(n > 0);
+    for (size_t i = 0; i < n; ++i) {
+      for (int flip = 0; flip < 2; ++flip) {
+        uint8_t keep = enc[i];
+        enc[i] = (uint8_t)(flip ? ~keep : keep ^ 0x10);
+        image_status st = image_decode(enc, n, &img);
+        enc[i] = keep;
+        /* a damaged size field can make a library refuse an absurd
+         * allocation, which it reports as running out of memory */
+        UT_ASSERT(st == IMAGE_OK || st == IMAGE_ERR_FORMAT ||
+                  st == IMAGE_ERR_NOMEM);
+        if (st == IMAGE_OK) {
+          UT_ASSERT(img.width >= 1 && img.width <= IMAGE_MAX_SIDE);
+          UT_ASSERT(img.height >= 1 && img.height <= IMAGE_MAX_SIDE);
+          UT_ASSERT(img.rgba != NULL);
+          image_free(&img);
+        }
+      }
+    }
+    ui_mem_free(enc);
+    enc = NULL;
+  }
+}
+
+/* Headers claiming more than IMAGE_MAX_SIDE are refused before decoding
+ * (PNG: bad_data_is_a_format_error; WebP headers cannot exceed it). */
+UT_TEST(oversized_jpeg_is_refused) {
+  test_pattern(g_src, PW, PH);
+  size_t n = encode_jpeg(g_src, PW, PH, 90, &enc);
+  UT_ASSERT(n > 0);
+  size_t sof = 0;
+  for (size_t i = 2; i + 9 < n; ++i)
+    if (enc[i] == 0xFF && enc[i + 1] == 0xC0) {
+      sof = i;
+      break;
+    }
+  UT_ASSERT(sof != 0);
+  enc[sof + 5] = 0xFF; /* height 65280 + ... */
+  enc[sof + 6] = 0x00;
+  UT_ASSERT_EQ_INT(IMAGE_ERR_FORMAT, image_decode(enc, n, &img));
+  UT_ASSERT(img.rgba == NULL);
 }
 
 UT_TEST(loads_files_by_utf8_path) {
@@ -233,6 +393,14 @@ int main(void) {
       UT_CASE(decodes_rgba_png),
       UT_CASE(gray_alpha_and_bmp_become_rgba),
       UT_CASE(bad_data_is_a_format_error),
+      UT_CASE(png_round_trip_is_exact),
+      UT_CASE(jpeg_decodes_close_to_the_source),
+      UT_CASE(webp_lossless_round_trip_is_exact),
+      UT_CASE(webp_lossy_decodes_close_to_the_source),
+      UT_CASE(gif_first_frame_decodes),
+      UT_CASE(truncated_files_fail_cleanly),
+      UT_CASE(corrupt_files_never_crash),
+      UT_CASE(oversized_jpeg_is_refused),
       UT_CASE(loads_files_by_utf8_path),
       UT_CASE(fit_shrinks_with_a_box_filter),
       UT_CASE(fit_weights_colour_by_alpha),

@@ -10,10 +10,13 @@ and a Vulkan 1.3 renderer draws it in a native window. Windows only for v1.
 - Optional: a JDK 22 or newer for the Java example (`java_notes`) and its
   test; JAVA_HOME or the usual install folders are searched
 - Third-party libraries are fetched by CMake and pinned: lexbor v3.0.1
-  (with `cmake/patches/lexbor-3.0.1-oom.patch`, out-of-memory fixes),
-  and for text FreeType 2.13.3, HarfBuzz 10.1.0, SheenBidi 2.8, libunibreak
-  6.1 (archives checked by SHA-256 and cached in `.deps/`; the tests also
-  fetch the DejaVu 2.37 fonts)
+  (with `cmake/patches/lexbor-3.0.1-oom.patch`, out-of-memory fixes);
+  vmbla (miguel's virtual-memory-backed linear arena, at commit 431a0a1);
+  for text FreeType 2.13.3, HarfBuzz 10.1.0, SheenBidi 2.8, libunibreak
+  6.1; for images zlib 1.3.1, libpng 1.6.47, libjpeg-turbo 3.1.0, libwebp
+  1.5.0 and stb_image 2.34 (archives checked by SHA-256 and cached in
+  `.deps/`; all built static from source; the tests also fetch the DejaVu
+  2.37 fonts)
 
 ## Build, test, run
 
@@ -54,7 +57,7 @@ Or with CMake directly: `cmake --preset msvc`, `cmake --build --preset debug`,
 
 | Path | What |
 | --- | --- |
-| `src/core/` | the allocator every part of the library uses, replaceable by an embedder (`ui_mem.h`) |
+| `src/core/` | the allocator every part of the library uses, replaceable by an embedder (`ui_mem.h`); `ui_arena.h`, bulk allocation over vmbla for memory with one lifetime |
 | `src/embed/` | `htmlui.dll`: the whole library behind one frozen C ABI (`htmlui.h`, exports in `htmlui.def`) |
 | `src/dom/` | document tree over lexbor (`dom.h`, no lexbor types exposed): parsing, navigation, attributes, classes, id/class lookup, edits, dirty flags |
 | `src/style/` | CSS tokenizer, properties and shorthands, selectors, stylesheet parser, and the cascade engine (`style.h`): computed styles with incremental restyling |
@@ -62,7 +65,7 @@ Or with CMake directly: `cmake --preset msvc`, `cmake --build --preset debug`,
 | `src/text/` | fonts (files and the Windows font folder, CSS weight matching, per-character fallback), HarfBuzz shaping, bidi and line breaks, glyph atlas (`text.h`) |
 | `src/text_layout/` | plugs the text system into layout (measurer, bidi, UAX #14) and painting (`text_layout.h`) |
 | `src/watch/` | folder watcher for hot reload: ReadDirectoryChangesW on its own thread, debounced (`watch.h`) |
-| `src/image/` | PNG, JPEG, GIF, BMP and TGA decoding (stb_image, fetched and pinned), downscaling, the RGBA image atlas (`image.h`) |
+| `src/image/` | decoding (PNG: libpng; JPEG: libjpeg-turbo; WebP: libwebp; GIF, BMP, TGA: stb_image), downscaling, the RGBA image atlas (`image.h`) |
 | `src/page/` | an HTML file with its stylesheets, styled and laid out, reloaded as its files change; selector bindings (`page.h`) |
 | `src/ui/` | interactive pages: DOM events from input, selector-bound handlers, hover / active / focus, Tab, scrolling, form controls (`ui.h`); in a window or offscreen with rendering, text, images and hot reload (`ui_app.h`) |
 | `src/conc/` | Go-style concurrency: thread pool (`conc_go`), `conc_parallel_for`, wait groups, mutexes, channels, `conc_select` (`conc.h`) |
@@ -90,7 +93,33 @@ It checks three things: every allocation goes through the hook (the debug
 CRT sees none); everything is given back; and with allocation 1, 2, 3, ...
 failing in turn (all of them, about 2,000 runs), nothing crashes and
 nothing leaks. That sweep found four bugs in lexbor's error paths, fixed
-by the pinned patch.
+by the pinned patch. Arena memory comes from the OS rather than the
+allocator, so a second sweep refuses each arena reserve and commit in
+turn, and counts live arenas as well as blocks. Under ASan, arena memory
+not handed out (all of it after a reset) is poisoned, so a stale pointer
+into an arena is reported like a use after free.
+
+The image decoders are tested against the reference encoders (libpng,
+libjpeg-turbo, libwebp) and with damaged files: every prefix of a PNG,
+JPEG and WebP file must be refused, and every single-byte corruption must
+decode or fail without a crash or a leak (with ASan in the asan preset).
+
+### Arenas
+
+`ui_arena.h` wraps vmbla, miguel's virtual-memory-backed linear arena:
+address space is reserved up front and pages are committed as pushes
+reach them, so an arena never moves and pushes of one size form a flat
+array. It is used where everything dies together:
+
+- each layout run (the box tree, inline items, line fragments, flex
+  scratch), reset by the next run;
+- the layout's measured-text cache (its strings);
+- each CSS tokenization (tokens and unescaped strings).
+
+Not where objects are freed one by one or live as long as the document:
+DOM nodes (lexbor's own pools), computed styles (kept per node for
+incremental restyling), the display list (one array reused every frame
+already) and the caches that evict (glyphs, images).
 
 ## Using the document tree
 
@@ -174,7 +203,25 @@ the root has none) fills the whole window. Text is measured through a callback
 (`layout_set_measurer`); `text_layout.h` provides one with real fonts. Not yet:
 floats, tables, grid, baseline alignment in flex, `vertical-align`,
 scrolling containers, incremental relayout (each change relays out the
-whole page: 2000 cards take about 23 ms in Release).
+whole page).
+
+The engine follows two layout libraries' designs. From Clay: all memory of
+a run in arenas, reset rather than freed; boxes in one flat array in
+document order; measured words cached by font and bytes across runs (a
+measurer must depend only on the text and the font properties: family,
+size, weight, style, letter-spacing; setting a measurer drops the cache).
+From Taffy: a layout tree of its own, separate from the DOM and the
+styles; one dispatch point choosing the algorithm that lays out a box's
+children (flow, inline, flex; grid will be one more); and a per-box cache
+of inline layout keyed on the available width, so measuring and then
+placing a flex item lays its lines out once.
+
+`layout_viewer --bench 2000` (2,000 flex cards, Release, best of five):
+
+| | before | after |
+| --- | --- | --- |
+| layout | 45.2 ms | 28.1 ms |
+| relayout after a resize | 41.0 ms | 15.2 ms |
 
 ## Text
 
@@ -367,8 +414,9 @@ static void on_save(ui *u, ui_event *ev, void *ud) {
 ui_set_value(u, field, "Ada");                         /* no events */
 ```
 
-- `<img src>` is read relative to the page's folder (PNG, JPEG, GIF, BMP,
-  TGA), decoded once and kept in an RGBA atlas at about the size it is
+- `<img src>` is read relative to the page's folder (PNG, JPEG, WebP, GIF
+  first frame, BMP, TGA; the format comes from the file's signature),
+  decoded once and kept in an RGBA atlas at about the size it is
   drawn, so a large photo shown small costs little. Images size like a
   browser's: natural size, `width` / `height` attributes, CSS sizes and
   min / max keep the aspect ratio; `border-radius` and `opacity` apply. A
@@ -440,7 +488,9 @@ int main(void) {
 - **Your allocator.** `ui_set_allocator` (before the first call that
   allocates) routes every allocation through your functions: the
   library's own and those of lexbor, FreeType, HarfBuzz, SheenBidi,
-  libunibreak and stb_image. Only the Vulkan driver keeps its own heap.
+  libunibreak, zlib, libpng, libjpeg-turbo, libwebp and stb_image. Only
+  the Vulkan driver keeps its own heap, and arenas (`ui_arena.h`) take
+  address space from the OS directly.
   Strings the library returns are freed with `ui_mem_free`.
 - **Threads.** A `ui_app` belongs to the thread that opened it. Handlers
   run on that thread, inside `ui_app_run` / `ui_app_step`. The allocator

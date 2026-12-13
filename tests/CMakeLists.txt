@@ -100,9 +100,15 @@ ui_add_test(page_test
   LIBS ui_page
   LABELS unit)
 
+# The reference encoders the image tests (and mem_test) decode.
+add_library(test_encoders STATIC image/encoders.c)
+ui_target_defaults(test_encoders)
+target_include_directories(test_encoders PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/image)
+target_link_libraries(test_encoders PUBLIC ui_png ui_jpeg webp)
+
 ui_add_test(image_test
   SOURCES image/image_test.c
-  LIBS ui_image
+  LIBS ui_image test_encoders
   LABELS unit)
 
 ui_add_test(ui_test
@@ -148,9 +154,14 @@ ui_add_test(text_test
 target_compile_definitions(text_test PRIVATE
   UI_TEST_FONT_DIR="${UI_TEST_FONT_DIR}")
 
+ui_add_test(arena_test
+  SOURCES core/arena_test.c
+  LIBS ui_core
+  LABELS unit)
+
 ui_add_test(mem_test
   SOURCES core/mem_test.c
-  LIBS ui_ui ui_text_layout ui_image
+  LIBS ui_ui ui_text_layout ui_image test_encoders
   LABELS unit)
 target_compile_definitions(mem_test PRIVATE
   UI_TEST_FONT_DIR="${UI_TEST_FONT_DIR}")

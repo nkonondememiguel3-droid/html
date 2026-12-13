@@ -5,17 +5,20 @@
  * CRT never sees its blocks) before anything else allocates. The
  * pipeline below touches every module and every third-party library:
  * lexbor (HTML, CSS, selectors), FreeType, HarfBuzz, SheenBidi,
- * libunibreak and stb_image. It must allocate only through the hook,
- * give everything back, and survive any allocation failing.
+ * libunibreak, libpng and zlib, libjpeg-turbo, libwebp and stb_image
+ * (BMP). It must allocate only through the hook, give everything back,
+ * and survive any allocation failing.
  */
 #include "dom.h"
 #include "display_list.h"
+#include "encoders.h"
 #include "image.h"
 #include "layout.h"
 #include "page.h"
 #include "text.h"
 #include "text_layout.h"
 #include "ui.h"
+#include "ui_arena.h"
 #include "ui_mem.h"
 #include "ut.h"
 
@@ -125,6 +128,25 @@ static void inject(ui *u, plat_event_type type, int x, int y, uint32_t cp) {
 
 /* Runs everything once; 1 if every step worked. Frees all it made either
  * way. `text` adds the real text stack (FreeType, HarfBuzz). */
+/* PNG, JPEG and WebP files, encoded once in main (outside the counts). */
+static struct {
+  uint8_t *data;
+  size_t size;
+} g_files[3];
+
+static int decode_files(void) {
+  for (size_t i = 0; i < 3; ++i) {
+    image im;
+    if (image_decode(g_files[i].data, g_files[i].size, &im) != IMAGE_OK)
+      return 0;
+    int ok = im.width == 16 && im.height == 12;
+    image_free(&im);
+    if (!ok)
+      return 0;
+  }
+  return 1;
+}
+
 static int pipeline(int text) {
   int ok = 0;
   text_system *ts = NULL;
@@ -173,6 +195,8 @@ static int pipeline(int text) {
   if (ui_update(u, 300, 300, NULL) != UI_OK)
     goto done;
   if (image_decode(bmp, sizeof bmp, &img) != IMAGE_OK || img.width != 2)
+    goto done;
+  if (!decode_files())
     goto done;
   const char mixed[] = "abc \xD7\xA9\xD7\x9C\xD7\x95\xD7\x9D def";
   uint8_t levels[sizeof mixed], brk[sizeof mixed];
@@ -264,6 +288,43 @@ UT_TEST(out_of_memory_fails_cleanly) { sweep(0); }
 
 UT_TEST(out_of_memory_fails_cleanly_with_real_text) { sweep(1); }
 
+/* The same for arena memory, which comes from the OS: every reserve and
+ * every fresh commit (the only points where an arena can run out) is
+ * refused in turn. */
+static long long g_commits, g_commit_fail_at;
+
+static int refuse_commit(void *ud) {
+  (void)ud;
+  return ++g_commits == g_commit_fail_at;
+}
+
+UT_TEST(arena_exhaustion_fails_cleanly) {
+  long long base_live = g.live;
+  long base_arenas = ui_arena_live();
+  g_commits = 0;
+  g_commit_fail_at = 0;
+  ui_arena_set_fail_hook(refuse_commit, NULL);
+  UT_ASSERT(pipeline(1));
+  long long total = g_commits, failures = 0;
+  UT_ASSERT(total > 0);
+  for (long long n = 1; n <= total; ++n) {
+    g_commits = 0;
+    g_commit_fail_at = n;
+    failures += !pipeline(1);
+    if (g.live != base_live || ui_arena_live() != base_arenas) {
+      fprintf(stderr, "  leak (%lld block(s), %ld arena(s)) when reserve or "
+                      "commit %lld of %lld failed\n", g.live - base_live,
+              ui_arena_live() - base_arenas, n, total);
+      UT_ASSERT_EQ_INT(base_live, g.live);
+      UT_ASSERT_EQ_INT(base_arenas, ui_arena_live());
+    }
+  }
+  ui_arena_set_fail_hook(NULL, NULL);
+  printf("  %lld reserves and commits, %lld reported the failure\n", total,
+         failures);
+  UT_ASSERT(failures > total / 2);
+}
+
 static void remove_dir(void) {
   const char *names[] = {"index.html", "app.css"};
   for (size_t i = 0; i < 2; ++i) {
@@ -297,14 +358,28 @@ int main(void) {
              "#f{display:block;width:200px;height:30px}"
              ".a:hover,li:nth-child(2){color:red}"
              "ul{display:flex;gap:4px}");
+  {
+    uint8_t src[16 * 12 * 4];
+    test_pattern(src, 16, 12);
+    g_files[0].size = encode_png(src, 16, 12, &g_files[0].data);
+    g_files[1].size = encode_jpeg(src, 16, 12, 90, &g_files[1].data);
+    g_files[2].size = encode_webp(src, 16, 12, 0, &g_files[2].data);
+    if (!g_files[0].size || !g_files[1].size || !g_files[2].size) {
+      fprintf(stderr, "mem_test: the test images could not be encoded\n");
+      return 1;
+    }
+  }
   static const ut_case cases[] = {
       UT_CASE(everything_allocates_through_the_hook),
       UT_CASE(the_allocator_is_fixed_once_used),
       UT_CASE(the_helpers_follow_c),
       UT_CASE(out_of_memory_fails_cleanly),
       UT_CASE(out_of_memory_fails_cleanly_with_real_text),
+      UT_CASE(arena_exhaustion_fails_cleanly),
   };
   int rc = ut_run("mem", cases, UT_COUNT(cases));
+  for (size_t i = 0; i < 3; ++i)
+    ui_mem_free(g_files[i].data);
   remove_dir();
   return rc;
 }

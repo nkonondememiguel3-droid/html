@@ -9,6 +9,8 @@
 #define CSS_TOKENIZER_H
 
 #include <stddef.h>
+
+#include "ui_arena.h"
 #include <stdint.h>
 
 typedef enum css_token_type {
@@ -50,13 +52,14 @@ typedef struct css_token {
   uint32_t line, col; /* 1-based position of the token's first byte */
 } css_token;
 
-typedef struct css_chunk css_chunk;
-
+/* Tokens and their unescaped strings live in one arena (ui_arena.h):
+ * they are used while a sheet or selector is parsed, then dropped
+ * together by css_tokens_free. */
 typedef struct css_tokens {
   css_token *items; /* always ends with one CSS_TOK_EOF */
   size_t count;     /* including the EOF token */
   size_t capacity;
-  css_chunk *chunks; /* unescaped strings */
+  ui_arena mem;
 } css_tokens;
 
 /* Returns 0 on allocation failure (the list is then empty but valid). */

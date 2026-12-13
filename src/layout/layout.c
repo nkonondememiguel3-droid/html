@@ -2,13 +2,28 @@
  * layout.c - box tree construction, block/inline/flex layout,
  * positioning, paint order, hit testing.
  *
- * Each layout_run rebuilds the box tree in an arena from the DOM and the
- * computed styles, lays it out top-down, then resolves absolute
- * positions and builds a flat paint list that both layout_paint and
- * layout_hit_test walk. Positions are stored relative to a reference box
+ * Each layout_run rebuilds the box tree from the DOM and the computed
+ * styles, lays it out top-down, then resolves absolute positions and
+ * builds a flat paint list that both layout_paint and layout_hit_test
+ * walk.
+ *
+ * Memory, after Clay: everything a run builds lives in two ui_arenas
+ * (miguel's vmbla underneath) that are reset, not freed, by the next run.
+ * Boxes have an arena of their own, so they form one flat array in
+ * document order (box i is boxes[i]); items, line fragments, runs and
+ * the rest share the other. Measured text is cached across runs by font
+ * and bytes, as Clay caches measured words.
+ *
+ * Structure, after Taffy: the box tree is a layout tree of its own,
+ * separate from the DOM and the styles; each box's children are laid
+ * out by one algorithm chosen in lay_box (flow, inline, flex: grid would
+ * be one more), and a box's inline layout is cached by the available
+ * width it was computed for, so measuring and then placing a flex item
+ * does not lay its lines out twice. Positions are stored relative to a reference box
  * (`posref`) during layout so parents can move children freely (margin
  * collapsing, flex placement), and made absolute in one final pass.
  */
+#include "ui_arena.h"
 #include "ui_mem.h"
 #include "layout.h"
 
@@ -24,19 +39,20 @@
 
 enum { T = STYLE_TOP, R = STYLE_RIGHT, B = STYLE_BOTTOM, L = STYLE_LEFT };
 
-/* --- arena -------------------------------------------------------------- */
-
-typedef struct arena_block {
-  struct arena_block *next;
-  size_t cap, used;
-} arena_block;
-
-#define ARENA_HDR ((sizeof(arena_block) + 15) & ~(size_t)15)
-#define ARENA_MIN (64 * 1024)
+/* Address space reserved per arena: only the pages a run touches are
+ * committed. */
+#define ARENA_RESERVE ((size_t)1 << 30)
 
 /* --- boxes -------------------------------------------------------------- */
 
 enum { K_BLOCK, K_FLEX, K_INLINE, K_TEXT };
+
+/* The algorithm that lays out a box's children, after Taffy's
+ * per-algorithm dispatch: each has a layout function (flow_layout,
+ * ifc_layout, flex_layout) and an intrinsic-size function, chosen in one
+ * place, lay_box and intrinsic_impl switching on algo_of. CSS grid would
+ * be one more algorithm here, not a change to the others. */
+typedef enum layout_algo { ALGO_FLOW, ALGO_INLINE, ALGO_FLEX } layout_algo;
 
 typedef struct mc {
   float pos, neg; /* collapsed margin: largest positive + most negative */
@@ -124,6 +140,10 @@ typedef struct box {
   uint8_t scrolls;
   float scx, scy, shx, shy, ext_x, ext_y, max_x, max_y;
   float lines_w, lines_h; /* inline content size, for scroll ranges */
+  /* inline layout cache (Taffy): the result for one available width */
+  uint8_t ic_ok, ic_has_fb, ic_has_lb;
+  float ic_cw, ic_content, ic_lines_w, ic_fb, ic_lb;
+  const struct box *ic_ignore;
   /* flex scratch */
   float f_base, f_hypo, f_target, f_min, f_max, f_main, f_cross;
   uint8_t f_frozen;
@@ -154,14 +174,16 @@ struct layout_engine {
   dom_document *doc;
   style_engine *styles;
   layout_text_measurer meas;
+  struct mcache *mcache; /* measured text, kept across runs */
   layout_replaced_handler repl;
   int has_repl;
 
-  arena_block *arena;
+  ui_arena box_mem; /* the boxes: a flat array, boxes[0..nbox) */
+  ui_arena mem;     /* everything else one run builds */
   int nomem;
 
-  box **index;
-  size_t nbox, cap_index;
+  box *boxes;
+  size_t nbox;
   box *root;
   box *icb_abs;
 
@@ -197,44 +219,33 @@ struct layout_engine {
 static float maxf(float a, float b) { return a > b ? a : b; }
 static float minf(float a, float b) { return a < b ? a : b; }
 
+/* Zeroed memory for this run. */
 static void *arena_alloc(layout_engine *e, size_t n) {
-  n = (n + 15) & ~(size_t)15;
-  arena_block *b = e->arena;
-  if (b == NULL || b->used + n > b->cap) {
-    size_t cap = n > ARENA_MIN ? n : ARENA_MIN;
-    /* Reuse a later block that is big enough (kept from earlier runs). */
-    arena_block *nb = ui_mem_malloc(ARENA_HDR + cap);
-    if (nb == NULL) {
-      e->nomem = 1;
-      return NULL;
-    }
-    nb->cap = cap;
-    nb->used = 0;
-    nb->next = e->arena;
-    e->arena = nb;
-    b = nb;
-  }
-  void *p = (unsigned char *)b + ARENA_HDR + b->used;
-  b->used += n;
-  memset(p, 0, n);
+  void *p = ui_arena_push(&e->mem, n, 16);
+  if (p == NULL)
+    e->nomem = 1;
   return p;
 }
 
-static void arena_reset(layout_engine *e) {
-  /* Keep the newest block, free the rest. */
-  arena_block *b = e->arena;
-  if (b == NULL)
-    return;
-  arena_block *rest = b->next;
-  while (rest != NULL) {
-    arena_block *n = rest->next;
-    ui_mem_free(rest);
-    rest = n;
+/* grow() for arrays that live until the next run. */
+static int agrow(layout_engine *e, void **items, size_t *cap, size_t need,
+                 size_t size) {
+  if (need <= *cap)
+    return 1;
+  size_t c = *cap ? *cap * 2 : 16;
+  while (c < need)
+    c *= 2;
+  void *p = ui_arena_grow(&e->mem, *items, *cap * size, c * size, 16);
+  if (p == NULL) {
+    e->nomem = 1;
+    return 0;
   }
-  b->next = NULL;
-  b->used = 0;
+  *items = p;
+  *cap = c;
+  return 1;
 }
 
+/* Long-lived arrays (kept across runs): ui_mem. */
 static int grow(void **items, size_t *cap, size_t need, size_t size) {
   if (need <= *cap)
     return 1;
@@ -392,6 +403,12 @@ static void resolve_edges(box *b, float cbw) {
   }
 }
 
+static layout_algo algo_of(const box *b) {
+  if (b->kind == K_FLEX)
+    return ALGO_FLEX;
+  return b->inline_kids ? ALGO_INLINE : ALGO_FLOW;
+}
+
 static int positioned(const box *b) {
   return b->cs->position != STYLE_POSITION_STATIC && b->kind != K_TEXT &&
          b->kind != K_INLINE;
@@ -422,9 +439,244 @@ static layout_font_metrics default_metrics(const style_computed *cs,
   return m;
 }
 
+/* --- measured text cache ------------------------------------------------
+ * After Clay: measuring is the costly part of laying out text, and pages
+ * repeat the same words in the same fonts, run after run. Results are
+ * kept by font (the style properties a measurer may read: family, size,
+ * weight, style, letter-spacing) and bytes until the measurer changes.
+ * The table and fonts live in ui_mem, the bytes in an arena of their
+ * own; when it is full it is cleared. Failing to cache is never an
+ * error: the value is just measured again next time. */
+
+typedef struct mfont {
+  uint64_t hash;
+  const char *family; /* copy in the cache arena */
+  float size, letter_spacing;
+  int weight;
+  uint8_t italic, has_metrics;
+  layout_font_metrics metrics;
+} mfont;
+
+#define MC_BREAKS UINT32_MAX /* entry kind: break opportunities (no font) */
+
+typedef struct mentry {
+  uint64_t hash; /* 0: empty slot */
+  const char *text;
+  uint32_t len, font;
+  float w;
+  const uint8_t *breaks; /* MC_BREAKS entries: len bytes */
+} mentry;
+
+typedef struct mcache {
+  ui_arena mem;
+  mfont *fonts;
+  size_t nfonts, cap_fonts;
+  mentry *slots;
+  size_t nslots, used; /* nslots: a power of two */
+  const style_computed *last_cs; /* last font lookup, valid in one run */
+  uint32_t last_font;
+} mcache;
+
+#define MC_RESERVE ((size_t)1 << 30)
+#define MC_MAX_BYTES ((size_t)64 << 20)
+#define MC_MAX_ENTRIES ((size_t)1 << 20)
+
+static uint64_t fnv(uint64_t h, const void *p, size_t n) {
+  const unsigned char *b = p;
+  for (size_t i = 0; i < n; ++i)
+    h = (h ^ b[i]) * 0x100000001b3ull;
+  return h;
+}
+#define FNV0 0xcbf29ce484222325ull
+
+static void mcache_clear(mcache *c) {
+  ui_arena_reset(&c->mem);
+  c->nfonts = 0;
+  if (c->slots != NULL)
+    memset(c->slots, 0, c->nslots * sizeof *c->slots);
+  c->used = 0;
+  c->last_cs = NULL;
+}
+
+static void mcache_destroy(mcache *c) {
+  if (c == NULL)
+    return;
+  ui_arena_destroy(&c->mem);
+  ui_mem_free(c->fonts);
+  ui_mem_free(c->slots);
+  ui_mem_free(c);
+}
+
+static mcache *mcache_create(void) {
+  mcache *c = ui_mem_calloc(1, sizeof *c);
+  if (c != NULL && !ui_arena_init(&c->mem, MC_RESERVE)) {
+    ui_mem_free(c);
+    c = NULL;
+  }
+  return c;
+}
+
+/* The font of `cs`, as an index into c->fonts; UINT32_MAX if it cannot
+ * be recorded. */
+static uint32_t mcache_font(mcache *c, const style_computed *cs) {
+  if (cs == c->last_cs)
+    return c->last_font;
+  int italic = cs->font_style != STYLE_FONT_NORMAL;
+  size_t flen = strlen(cs->font_family);
+  uint64_t h = fnv(FNV0, cs->font_family, flen);
+  h = fnv(h, &cs->font_size, sizeof cs->font_size);
+  h = fnv(h, &cs->letter_spacing, sizeof cs->letter_spacing);
+  h = fnv(h, &cs->font_weight, sizeof cs->font_weight);
+  h = fnv(h, &italic, sizeof italic);
+  uint32_t id = UINT32_MAX;
+  for (size_t i = 0; i < c->nfonts; ++i) {
+    const mfont *f = &c->fonts[i];
+    if (f->hash == h && f->size == cs->font_size &&
+        f->letter_spacing == cs->letter_spacing &&
+        f->weight == (int)cs->font_weight && f->italic == italic &&
+        strcmp(f->family, cs->font_family) == 0) {
+      id = (uint32_t)i;
+      break;
+    }
+  }
+  if (id == UINT32_MAX && c->nfonts < MC_BREAKS - 1 &&
+      grow((void **)&c->fonts, &c->cap_fonts, c->nfonts + 1,
+           sizeof *c->fonts)) {
+    char *fam = ui_arena_push(&c->mem, flen + 1, 1);
+    if (fam != NULL) {
+      memcpy(fam, cs->font_family, flen);
+      mfont *f = &c->fonts[c->nfonts];
+      memset(f, 0, sizeof *f);
+      f->hash = h;
+      f->family = fam;
+      f->size = cs->font_size;
+      f->letter_spacing = cs->letter_spacing;
+      f->weight = (int)cs->font_weight;
+      f->italic = (uint8_t)italic;
+      id = (uint32_t)c->nfonts++;
+    }
+  }
+  if (id != UINT32_MAX) {
+    c->last_cs = cs;
+    c->last_font = id;
+  }
+  return id;
+}
+
+static uint64_t mcache_hash(uint32_t font, const char *s, size_t len) {
+  uint64_t h = fnv(fnv(FNV0, &font, sizeof font), s, len);
+  return h ? h : 1;
+}
+
+/* The slot holding (font, s), or the empty slot where it would go. */
+static mentry *mcache_slot(mcache *c, uint64_t h, uint32_t font,
+                           const char *s, size_t len) {
+  size_t mask = c->nslots - 1;
+  for (size_t i = (size_t)h & mask;; i = (i + 1) & mask) {
+    mentry *m = &c->slots[i];
+    if (m->hash == 0 || (m->hash == h && m->font == font && m->len == len &&
+                         memcmp(m->text, s, len) == 0))
+      return m;
+  }
+}
+
+static mentry *mcache_find(mcache *c, uint32_t font, const char *s,
+                           size_t len) {
+  if (c->slots == NULL)
+    return NULL;
+  mentry *m = mcache_slot(c, mcache_hash(font, s, len), font, s, len);
+  return m->hash != 0 ? m : NULL;
+}
+
+/* A new entry for (font, s) with its own copy of the bytes, or NULL. */
+static mentry *mcache_add(mcache *c, uint32_t font, const char *s,
+                          size_t len, size_t extra) {
+  if (len > UINT32_MAX)
+    return NULL;
+  if (c->used + 1 > MC_MAX_ENTRIES ||
+      ui_arena_used(&c->mem) + len + extra > MC_MAX_BYTES) {
+    /* full: start over. `font` was an index into the fonts just
+     * dropped, so this value is not cached. */
+    mcache_clear(c);
+    return NULL;
+  }
+  if ((c->used + 1) * 2 > c->nslots) { /* keep the load under 1/2 */
+    size_t n = c->nslots ? c->nslots * 2 : 4096;
+    mentry *slots = ui_mem_calloc(n, sizeof *slots);
+    if (slots == NULL)
+      return NULL;
+    mentry *old = c->slots;
+    size_t nold = c->nslots;
+    c->slots = slots;
+    c->nslots = n;
+    for (size_t i = 0; i < nold; ++i)
+      if (old[i].hash != 0)
+        *mcache_slot(c, old[i].hash, old[i].font, old[i].text,
+                     old[i].len) = old[i];
+    ui_mem_free(old);
+  }
+  char *copy = ui_arena_push(&c->mem, len + extra, 1);
+  if (copy == NULL)
+    return NULL;
+  memcpy(copy, s, len);
+  uint64_t h = mcache_hash(font, s, len);
+  mentry *m = mcache_slot(c, h, font, s, len);
+  m->hash = h;
+  m->text = copy;
+  m->len = (uint32_t)len;
+  m->font = font;
+  ++c->used;
+  return m;
+}
+
 static float advance(const layout_engine *e, const char *s, size_t len,
                      const style_computed *cs) {
-  return len ? e->meas.advance(s, len, cs, e->meas.userdata) : 0;
+  if (len == 0)
+    return 0;
+  mcache *c = e->mcache;
+  uint32_t font = c != NULL ? mcache_font(c, cs) : UINT32_MAX;
+  if (font == UINT32_MAX)
+    return e->meas.advance(s, len, cs, e->meas.userdata);
+  mentry *m = mcache_find(c, font, s, len);
+  if (m != NULL)
+    return m->w;
+  float w = e->meas.advance(s, len, cs, e->meas.userdata);
+  m = mcache_add(c, font, s, len, 0);
+  if (m != NULL)
+    m->w = w;
+  return w;
+}
+
+static layout_font_metrics font_metrics(const layout_engine *e,
+                                        const style_computed *cs) {
+  mcache *c = e->mcache;
+  uint32_t font = c != NULL ? mcache_font(c, cs) : UINT32_MAX;
+  if (font == UINT32_MAX)
+    return e->meas.metrics(cs, e->meas.userdata);
+  mfont *f = &c->fonts[font];
+  if (!f->has_metrics) {
+    f->metrics = e->meas.metrics(cs, e->meas.userdata);
+    f->has_metrics = 1;
+  }
+  return f->metrics;
+}
+
+/* The measurer's break opportunities for s into out[0..len). */
+static void line_breaks(const layout_engine *e, const char *s, size_t len,
+                        uint8_t *out) {
+  mcache *c = e->mcache;
+  mentry *m = c != NULL ? mcache_find(c, MC_BREAKS, s, len) : NULL;
+  if (m != NULL) {
+    memcpy(out, m->breaks, len);
+    return;
+  }
+  e->meas.breaks(s, len, out, e->meas.userdata);
+  m = c != NULL ? mcache_add(c, MC_BREAKS, s, len, len) : NULL;
+  if (m != NULL) {
+    uint8_t *copy = (uint8_t *)m->text + len;
+    memcpy(copy, out, len);
+    m->breaks = copy;
+  }
 }
 
 typedef struct vmetrics {
@@ -434,7 +686,7 @@ typedef struct vmetrics {
 
 static vmetrics line_metrics(const layout_engine *e,
                              const style_computed *cs) {
-  layout_font_metrics m = e->meas.metrics(cs, e->meas.userdata);
+  layout_font_metrics m = font_metrics(e, cs);
   float lh;
   switch (cs->line_height.unit) {
   case STYLE_UNIT_PX:
@@ -456,20 +708,19 @@ static vmetrics line_metrics(const layout_engine *e,
 
 static box *new_box(layout_engine *e, dom_node *node,
                     const style_computed *cs, int kind) {
-  box *b = arena_alloc(e, sizeof *b);
-  if (b == NULL)
-    return NULL;
-  if (!grow((void **)&e->index, &e->cap_index, e->nbox + 1,
-            sizeof *e->index)) {
+  /* The only pushes on box_mem, all one size: boxes[i] is box i. */
+  box *b = UI_ARENA_PUSH(&e->box_mem, box);
+  if (b == NULL) {
     e->nomem = 1;
     return NULL;
   }
+  if (e->nbox == 0)
+    e->boxes = b;
   b->node = node;
   b->cs = cs;
   b->kind = (uint8_t)kind;
   b->opacity = 1;
-  b->index = (uint32_t)e->nbox;
-  e->index[e->nbox++] = b;
+  b->index = (uint32_t)e->nbox++;
   return b;
 }
 
@@ -831,10 +1082,8 @@ typedef struct ivec {
 } ivec;
 
 static item *ipush(layout_engine *e, ivec *iv) {
-  if (!grow((void **)&iv->v, &iv->cap, iv->n + 1, sizeof *iv->v)) {
-    e->nomem = 1;
+  if (!agrow(e, (void **)&iv->v, &iv->cap, iv->n + 1, sizeof *iv->v))
     return NULL;
-  }
   item *it = &iv->v[iv->n++];
   memset(it, 0, sizeof *it);
   return it;
@@ -869,7 +1118,7 @@ static int push_segment(layout_engine *e, ivec *iv, box *t, const char *out,
     return 0;
   }
   memset(e->scratch, 0, len);
-  e->meas.breaks(out + a, len, e->scratch, e->meas.userdata);
+  line_breaks(e, out + a, len, e->scratch);
   size_t from = a;
   for (size_t k = 1; k < len; ++k)
     if (e->scratch[k]) {
@@ -1071,8 +1320,7 @@ static void ifc_bidi(layout_engine *e, const box *b, ivec *iv) {
         }
     }
   }
-  ui_mem_free(iv->v);
-  *iv = ov;
+  *iv = ov; /* the old vector stays in the arena until the next run */
 }
 
 static ifc *ifc_get(layout_engine *e, box *b) {
@@ -1087,13 +1335,9 @@ static ifc *ifc_get(layout_engine *e, box *b) {
   if (!e->nomem)
     ifc_bidi(e, b, &iv);
   if (iv.n > 0 && !e->nomem) {
-    f->items = arena_alloc(e, iv.n * sizeof *f->items);
-    if (f->items != NULL) {
-      memcpy(f->items, iv.v, iv.n * sizeof *f->items);
-      f->n = iv.n;
-    }
+    f->items = iv.v; /* already in the arena */
+    f->n = iv.n;
   }
-  ui_mem_free(iv.v);
   b->ifc = f;
   return f;
 }
@@ -1176,6 +1420,43 @@ static void ifc_intrinsic(layout_engine *e, box *b, float *mn, float *mx) {
 
 /* use_width = 0 ignores the box's own width (a flex item's content-based
  * minimum); that variant is not cached. */
+/* Content min/max-content widths of a flex container's items. */
+static void flex_intrinsic(layout_engine *e, box *b, float *lo, float *hi) {
+  int row = b->cs->flex_direction == STYLE_FLEX_ROW ||
+            b->cs->flex_direction == STYLE_FLEX_ROW_REVERSE;
+  int wrap = b->cs->flex_wrap != STYLE_FLEX_NOWRAP;
+  float gap = px_only(b->cs->column_gap);
+  int count = 0;
+  for (box *c = b->first; c; c = c->next) {
+    if (c->is_abs)
+      continue;
+    float a, z;
+    intrinsic(e, c, &a, &z);
+    float m = edge_px(c, L) + edge_px(c, R);
+    if (row) {
+      *hi += z + m + (count ? gap : 0);
+      *lo = wrap ? maxf(*lo, a + m) : *lo + a + m + (count ? gap : 0);
+    } else {
+      *hi = maxf(*hi, z + m);
+      *lo = maxf(*lo, a + m);
+    }
+    ++count;
+  }
+}
+
+/* ... of block children stacked in normal flow. */
+static void flow_intrinsic(layout_engine *e, box *b, float *lo, float *hi) {
+  for (box *c = b->first; c; c = c->next) {
+    if (c->is_abs)
+      continue;
+    float a, z;
+    intrinsic(e, c, &a, &z);
+    float m = edge_px(c, L) + edge_px(c, R);
+    *lo = maxf(*lo, a + m);
+    *hi = maxf(*hi, z + m);
+  }
+}
+
 static void intrinsic_impl(layout_engine *e, box *b, int use_width,
                            float *mn, float *mx) {
   if (use_width && b->intr_ready) {
@@ -1200,39 +1481,16 @@ static void intrinsic_impl(layout_engine *e, box *b, int use_width,
   } else if (use_width && cs->width.unit == STYLE_UNIT_PX) {
     lo = hi = TO_BORDER(cs->width.value);
   } else {
-    if (b->kind == K_FLEX) {
-      int row = b->cs->flex_direction == STYLE_FLEX_ROW ||
-                b->cs->flex_direction == STYLE_FLEX_ROW_REVERSE;
-      int wrap = b->cs->flex_wrap != STYLE_FLEX_NOWRAP;
-      float gap = px_only(b->cs->column_gap);
-      int count = 0;
-      for (box *c = b->first; c; c = c->next) {
-        if (c->is_abs)
-          continue;
-        float a, z;
-        intrinsic(e, c, &a, &z);
-        float m = edge_px(c, L) + edge_px(c, R);
-        if (row) {
-          hi += z + m + (count ? gap : 0);
-          lo = wrap ? maxf(lo, a + m) : lo + a + m + (count ? gap : 0);
-        } else {
-          hi = maxf(hi, z + m);
-          lo = maxf(lo, a + m);
-        }
-        ++count;
-      }
-    } else if (b->inline_kids) {
+    switch (algo_of(b)) {
+    case ALGO_FLEX:
+      flex_intrinsic(e, b, &lo, &hi);
+      break;
+    case ALGO_INLINE:
       ifc_intrinsic(e, b, &lo, &hi);
-    } else {
-      for (box *c = b->first; c; c = c->next) {
-        if (c->is_abs)
-          continue;
-        float a, z;
-        intrinsic(e, c, &a, &z);
-        float m = edge_px(c, L) + edge_px(c, R);
-        lo = maxf(lo, a + m);
-        hi = maxf(hi, z + m);
-      }
+      break;
+    case ALGO_FLOW:
+      flow_intrinsic(e, b, &lo, &hi);
+      break;
     }
     lo += pbh;
     hi += pbh;
@@ -1355,12 +1613,10 @@ static float flow_layout(layout_engine *e, box *b, float cw, float ch,
 /* --- inline layout ------------------------------------------------------ */
 
 static frag *add_frag(layout_engine *e, ifc *f, box *b) {
-  if (!grow((void **)&f->frags, &f->cap_frags, f->nfrags + 1,
-            sizeof *f->frags) ||
-      !grow((void **)&f->seq, &f->cap_seq, f->nseq + 1, sizeof *f->seq)) {
-    e->nomem = 1;
+  if (!agrow(e, (void **)&f->frags, &f->cap_frags, f->nfrags + 1,
+             sizeof *f->frags) ||
+      !agrow(e, (void **)&f->seq, &f->cap_seq, f->nseq + 1, sizeof *f->seq))
     return NULL;
-  }
   frag *fr = &f->frags[f->nfrags];
   memset(fr, 0, sizeof *fr);
   fr->b = b;
@@ -1372,11 +1628,10 @@ static frag *add_frag(layout_engine *e, ifc *f, box *b) {
 }
 
 static run_rec *add_run(layout_engine *e, ifc *f) {
-  if (!grow((void **)&f->runs, &f->cap_runs, f->nruns + 1, sizeof *f->runs) ||
-      !grow((void **)&f->seq, &f->cap_seq, f->nseq + 1, sizeof *f->seq)) {
-    e->nomem = 1;
+  if (!agrow(e, (void **)&f->runs, &f->cap_runs, f->nruns + 1,
+             sizeof *f->runs) ||
+      !agrow(e, (void **)&f->seq, &f->cap_seq, f->nseq + 1, sizeof *f->seq))
     return NULL;
-  }
   run_rec *r = &f->runs[f->nruns];
   memset(r, 0, sizeof *r);
   seq *s = &f->seq[f->nseq++];
@@ -1387,10 +1642,8 @@ static run_rec *add_run(layout_engine *e, ifc *f) {
 }
 
 static void add_atomic_seq(layout_engine *e, ifc *f, box *a) {
-  if (!grow((void **)&f->seq, &f->cap_seq, f->nseq + 1, sizeof *f->seq)) {
-    e->nomem = 1;
+  if (!agrow(e, (void **)&f->seq, &f->cap_seq, f->nseq + 1, sizeof *f->seq))
     return;
-  }
   seq *s = &f->seq[f->nseq++];
   s->type = SEQ_ATOMIC;
   s->idx = 0;
@@ -1510,7 +1763,37 @@ static void set_frag_x(frag *fr, float cx, float off, float lo, float hi,
   fr->w = maxf(0, hi - rt - lo - lt);
 }
 
+static float ifc_lines(layout_engine *e, box *b, float cw);
+
+/* Inline layout, cached per box by its inputs (after Taffy's per-node
+ * cache keyed on available space). The lines depend only on the content
+ * width, the box's own items and edges, and, through atomic inlines,
+ * which box is having its height ignored; laying out again with the
+ * same inputs reproduces every fragment, run and child position the last
+ * call left, so only what it wrote on `b` is restored. */
 static float ifc_layout(layout_engine *e, box *b, float cw) {
+  if (b->ic_ok && b->ic_cw == cw && b->ic_ignore == e->ignore_height) {
+    b->lines_w = b->ic_lines_w;
+    b->fb = b->ic_fb;
+    b->lb = b->ic_lb;
+    b->has_fb = b->ic_has_fb;
+    b->has_lb = b->ic_has_lb;
+    return b->ic_content;
+  }
+  float content = ifc_lines(e, b, cw);
+  b->ic_ok = !e->nomem;
+  b->ic_cw = cw;
+  b->ic_ignore = e->ignore_height;
+  b->ic_content = content;
+  b->ic_lines_w = b->lines_w;
+  b->ic_fb = b->fb;
+  b->ic_lb = b->lb;
+  b->ic_has_fb = b->has_fb;
+  b->ic_has_lb = b->has_lb;
+  return content;
+}
+
+static float ifc_lines(layout_engine *e, box *b, float cw) {
   ifc *f = ifc_get(e, b);
   b->lines_w = 0;
   if (f == NULL)
@@ -2299,12 +2582,15 @@ static void lay_box(layout_engine *e, box *b, float cbw, float cbh,
   if (fixed_h)
     ch = maxf(0, b->h - pb_v(b));
 
-  float content;
-  if (b->kind == K_FLEX) {
+  /* the children, by the algorithm this box's display selects */
+  float content = 0;
+  switch (algo_of(b)) {
+  case ALGO_FLEX:
     content = flex_layout(e, b, cw, ch);
     b->mt = mc_of(b->m[T]);
     b->mb = mc_of(b->m[B]);
-  } else if (b->inline_kids) {
+    break;
+  case ALGO_INLINE: {
     content = ifc_layout(e, b, cw);
     b->lines_h = content;
     b->mt = mc_of(b->m[T]);
@@ -2317,8 +2603,11 @@ static void lay_box(layout_engine *e, box *b, float cbw, float cbh,
       b->mt = b->mb = all;
       b->through = 1;
     }
-  } else {
+    break;
+  }
+  case ALGO_FLOW:
     content = flow_layout(e, b, cw, ch, !fixed_h);
+    break;
   }
   if (!fixed_h)
     b->h = clamp_h(b, content + pb_v(b), cbh);
@@ -2800,6 +3089,19 @@ layout_status layout_create(dom_document *doc, style_engine *styles,
   layout_engine *e = ui_mem_calloc(1, sizeof *e);
   if (e == NULL)
     return LAYOUT_ERR_NOMEM;
+  if (!ui_arena_init(&e->box_mem, ARENA_RESERVE) ||
+      !ui_arena_init(&e->mem, ARENA_RESERVE)) {
+    ui_arena_destroy(&e->box_mem);
+    ui_mem_free(e);
+    return LAYOUT_ERR_NOMEM;
+  }
+  e->mcache = mcache_create();
+  if (e->mcache == NULL) {
+    ui_arena_destroy(&e->box_mem);
+    ui_arena_destroy(&e->mem);
+    ui_mem_free(e);
+    return LAYOUT_ERR_NOMEM;
+  }
   e->doc = doc;
   e->styles = styles;
   layout_set_measurer(e, NULL);
@@ -2807,28 +3109,12 @@ layout_status layout_create(dom_document *doc, style_engine *styles,
   return LAYOUT_OK;
 }
 
-static void free_ifcs(layout_engine *e) {
-  for (size_t i = 0; i < e->nbox; ++i) {
-    ifc *f = e->index[i]->ifc;
-    if (f != NULL) {
-      ui_mem_free(f->runs);
-      ui_mem_free(f->frags);
-      ui_mem_free(f->seq);
-      e->index[i]->ifc = NULL;
-    }
-  }
-}
-
 void layout_destroy(layout_engine *e) {
   if (e == NULL)
     return;
-  free_ifcs(e);
-  while (e->arena != NULL) {
-    arena_block *n = e->arena->next;
-    ui_mem_free(e->arena);
-    e->arena = n;
-  }
-  ui_mem_free(e->index);
+  ui_arena_destroy(&e->box_mem);
+  ui_arena_destroy(&e->mem);
+  mcache_destroy(e->mcache);
   ui_mem_free(e->runs);
   ui_mem_free(e->items);
   ui_mem_free(e->scratch);
@@ -2842,6 +3128,8 @@ void layout_destroy(layout_engine *e) {
 void layout_set_measurer(layout_engine *e, const layout_text_measurer *m) {
   if (e == NULL)
     return;
+  if (e->mcache != NULL)
+    mcache_clear(e->mcache); /* results of the old measurer */
   if (m != NULL && m->advance != NULL && m->metrics != NULL) {
     e->meas = *m;
   } else {
@@ -2868,7 +3156,7 @@ void layout_set_replaced(layout_engine *e, const layout_replaced_handler *h) {
 
 static void set_slots(layout_engine *e) {
   for (size_t i = 0; i < e->nbox; ++i) {
-    box *b = e->index[i];
+    box *b = &e->boxes[i];
     if (b->node == NULL || dom_type(b->node) != DOM_NODE_ELEMENT)
       continue;
     void **slot = style_layout_slot(e->styles, b->node);
@@ -2884,9 +3172,9 @@ static const box *box_of(const layout_engine *e, const dom_node *el) {
   if (slot == NULL || *slot == NULL)
     return NULL;
   size_t i = (size_t)(uintptr_t)*slot - 1;
-  if (i >= e->nbox || e->index[i]->node != el)
+  if (i >= e->nbox || e->boxes[i].node != el)
     return NULL;
-  return e->index[i];
+  return &e->boxes[i];
 }
 
 /* Forgets offsets of elements that are no longer scroll containers (or
@@ -2896,7 +3184,7 @@ static void prune_scrolls(layout_engine *e) {
   for (size_t i = 0; i < e->nscrolls; ++i) {
     int live = 0;
     for (size_t k = 0; k < e->nbox && !live; ++k)
-      live = e->index[k]->scrolls && e->index[k]->node == e->scrolls[i].node;
+      live = e->boxes[k].scrolls && e->boxes[k].node == e->scrolls[i].node;
     if (live)
       e->scrolls[keep++] = e->scrolls[i];
   }
@@ -2909,6 +3197,8 @@ layout_status layout_run(layout_engine *e, float vw, float vh, int force,
     *changed = 0;
   if (e == NULL || !(vw >= 0) || !(vh >= 0))
     return LAYOUT_ERR_INVALID_ARG;
+  /* styles may have been recomputed (and moved) since the last call */
+  e->mcache->last_cs = NULL;
   uint32_t gen = style_generation(e->styles);
   if (e->laid_out && !force && vw == e->vw && vh == e->vh &&
       gen == e->style_gen && dom_dirty(dom_root(e->doc)) == 0) {
@@ -2936,8 +3226,9 @@ layout_status layout_run(layout_engine *e, float vw, float vh, int force,
   e->scroll_dirty = 0;
   e->cur_scroller = NULL;
 
-  free_ifcs(e);
-  arena_reset(e);
+  ui_arena_reset(&e->box_mem);
+  ui_arena_reset(&e->mem);
+  e->boxes = NULL;
   e->nbox = 0;
   e->nomem = 0;
   e->root = NULL;

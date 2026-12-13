@@ -1,6 +1,6 @@
 /*
- * image.h - decoding images (PNG, JPEG, GIF first frame, BMP, TGA) and
- * packing them into an RGBA atlas for the renderer.
+ * image.h - decoding images (PNG, JPEG, WebP, GIF first frame, BMP, TGA)
+ * and packing them into an RGBA atlas for the renderer.
  *
  *   image img;
  *   if (image_load_file("logo.png", &img) == IMAGE_OK) {
@@ -41,6 +41,9 @@ typedef struct image {
  * before decoding, to bound memory. */
 #define IMAGE_MAX_SIDE 16384
 
+/* The format comes from the data's signature. Damaged or cut-off files,
+ * animated WebP and CMYK or 12-bit JPEG are IMAGE_ERR_FORMAT; a library
+ * running out of memory (or refusing an absurd size) is IMAGE_ERR_NOMEM. */
 image_status image_decode(const void *data, size_t size, image *out);
 /* UTF-8 path. */
 image_status image_load_file(const char *path, image *out);

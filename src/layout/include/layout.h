@@ -41,6 +41,11 @@ typedef struct layout_font_metrics {
   float line_gap; /* extra space for line-height: normal */
 } layout_font_metrics;
 
+/* The engine caches what advance, metrics and breaks return (by font and
+ * bytes, across runs), so their results must depend only on the text and
+ * on the style's font-family, font-size, font-weight, font-style and
+ * letter-spacing. layout_set_measurer drops the cache: set the measurer
+ * again if what it measures with changes. */
 typedef struct layout_text_measurer {
   /* Width in px of a UTF-8 run set in `style`, including letter-spacing. */
   float (*advance)(const char *utf8, size_t len, const style_computed *style,
