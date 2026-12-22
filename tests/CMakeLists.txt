@@ -10,7 +10,9 @@ endif()
 # The Vulkan SDK's validation layer, for shells that have not run the SDK's
 # setup-env.sh. (On Windows its installer registers the layer.)
 get_filename_component(sdk_bin "${Vulkan_GLSLC_EXECUTABLE}" DIRECTORY)
-set(UI_VK_LAYERS "${sdk_bin}/../share/vulkan/explicit_layer.d")
+# (Spelled as setup-env.sh does: the loader warns of layers it finds twice.)
+get_filename_component(UI_VK_LAYERS
+  "${sdk_bin}/../share/vulkan/explicit_layer.d" REALPATH)
 if(NOT EXISTS "${UI_VK_LAYERS}/VkLayer_khronos_validation.json")
   set(UI_VK_LAYERS "")
 endif()

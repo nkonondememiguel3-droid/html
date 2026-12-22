@@ -51,8 +51,8 @@ cmake --build --preset "$preset" --target "example_$name"
 
 # The validation layer of a Vulkan SDK whose setup-env.sh was not run.
 glslc="$(sed -n 's/^Vulkan_GLSLC_EXECUTABLE:FILEPATH=//p' "build/$configure/CMakeCache.txt")"
-layers="$(dirname "$glslc")/../share/vulkan/explicit_layer.d"
-if [ -d "$layers" ]; then
+layers="$(realpath -m "$(dirname "$glslc")/../share/vulkan/explicit_layer.d")"
+if [ -d "$layers" ] && [[ ":${VK_ADD_LAYER_PATH:-}:" != *":$layers:"* ]]; then
   export VK_ADD_LAYER_PATH="${VK_ADD_LAYER_PATH:+$VK_ADD_LAYER_PATH:}$layers"
 fi
 

@@ -45,7 +45,15 @@ on_validation(VkDebugUtilsMessageSeverityFlagBitsEXT severity,
   (void)types;
   render *r = ud;
   const char *msg = data && data->pMessage ? data->pMessage : "(no message)";
+  /* The Vulkan loader warns through here too, about how the machine is set
+   * up (a layer installed twice): nothing this program did wrong. */
+  int loader = data && data->pMessageIdName &&
+               strcmp(data->pMessageIdName, "Loader Message") == 0;
   render_log_level level;
+  if (loader && !(severity & VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT)) {
+    rvk_log(r, RENDER_LOG_INFO, "%s", msg);
+    return VK_FALSE;
+  }
   if (severity & VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT) {
     ++r->stats.validation_errors;
     level = RENDER_LOG_ERROR;
