@@ -2,20 +2,18 @@
  * arena.c - ui_arena over vmbla (see ui_arena.h).
  *
  * vmbla is used through arena_init, arena_allocate, arena_restore(.., 0)
- * and arena_destroy only: its arena_mark/arena_restore pair cannot
- * round-trip a mark at this version (the mark is rounded to the commit
- * chunk, and arena_restore takes it as a uint8_t), and nothing here needs
- * partial rewinds.
+ * and arena_destroy only: nothing here needs partial rewinds.
  */
 #include "ui_arena.h"
+#include "ui_os.h"
 
 #include <string.h>
 
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
+#if defined(__has_feature)
+#if __has_feature(address_sanitizer) && !defined(__SANITIZE_ADDRESS__)
+#define __SANITIZE_ADDRESS__ 1 /* clang */
 #endif
-#include <windows.h>
-
+#endif
 #if defined(__SANITIZE_ADDRESS__)
 #include <sanitizer/asan_interface.h>
 #define POISON(p, n) __asan_poison_memory_region((p), (n))
@@ -25,7 +23,7 @@
 #define UNPOISON(p, n) ((void)(p), (void)(n))
 #endif
 
-static volatile LONG g_live;
+static volatile long g_live;
 static int (*g_fail)(void *);
 static void *g_fail_ud;
 
@@ -43,11 +41,11 @@ int ui_arena_init(ui_arena *arena, size_t reserve) {
     memset(arena, 0, sizeof *arena);
     return 0;
   }
-  InterlockedIncrement(&g_live);
+  os_atomic_add(&g_live, 1);
   return 1;
 }
 
-long ui_arena_live(void) { return (long)g_live; }
+long ui_arena_live(void) { return os_atomic_load(&g_live); }
 
 void ui_arena_destroy(ui_arena *arena) {
   if (arena == NULL || arena->a.base == NULL)
@@ -55,7 +53,7 @@ void ui_arena_destroy(ui_arena *arena) {
   /* the pages go back to the OS: leave no poisoned shadow behind */
   UNPOISON(arena->a.base, arena->a.committed);
   arena_destroy(&arena->a);
-  InterlockedDecrement(&g_live);
+  os_atomic_add(&g_live, -1);
   memset(arena, 0, sizeof *arena);
 }
 
@@ -68,7 +66,9 @@ void *ui_arena_push(ui_arena *arena, size_t size, size_t align) {
       (align & (align - 1)) != 0)
     return NULL;
   arena_t *a = &arena->a;
-  size_t start = align_up(a->used, align);
+  /* vmbla aligns the address: the base is only aligned to a page */
+  uintptr_t base = (uintptr_t)a->base;
+  size_t start = align_up(base + a->used, align) - base;
   if (start < a->used || start > a->reserved || size > a->reserved - start)
     return NULL;
   size_t end = start + size;
@@ -119,7 +119,7 @@ void ui_arena_reset(ui_arena *arena) {
   if (arena == NULL || arena->a.base == NULL)
     return;
   POISON(arena->a.base, arena->a.committed);
-  arena_restore(&arena->a, 0); /* a full rewind: 0 survives the uint8_t */
+  arena_restore(&arena->a, 0);
 }
 
 size_t ui_arena_used(const ui_arena *arena) {

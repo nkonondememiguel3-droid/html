@@ -1,11 +1,10 @@
 #include "conc.h"
+#include "ui_os.h"
 #include "ut.h"
 
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
-
-#include <windows.h>
 
 static conc_pool *pool;
 
@@ -44,7 +43,7 @@ typedef struct counter {
 
 static void bump(void *arg) {
   counter *c = arg;
-  InterlockedIncrement(&c->n);
+  os_atomic_add(&c->n, 1);
   if (c->wg)
     conc_wg_done(c->wg);
 }
@@ -65,9 +64,7 @@ UT_TEST(pool_runs_every_task) {
 
 UT_TEST(default_thread_count_matches_cores) {
   make_pool(0);
-  SYSTEM_INFO si;
-  GetSystemInfo(&si);
-  UT_ASSERT_EQ_UINT(si.dwNumberOfProcessors, conc_pool_threads(pool));
+  UT_ASSERT_EQ_UINT(os_cpu_count(), conc_pool_threads(pool));
   teardown();
 }
 
@@ -90,7 +87,7 @@ typedef struct tree {
 static void spawn(void *arg) {
   tree *t = arg;
   if (t->depth == 0) {
-    InterlockedIncrement(t->leaves);
+    os_atomic_add(t->leaves, 1);
   } else {
     /* Each node waits for its children: nested waits on a small pool
      * would deadlock without workers helping while they wait. */
@@ -143,9 +140,9 @@ typedef struct cover {
 
 static void mark(size_t b, size_t e, void *arg) {
   cover *c = arg;
-  InterlockedIncrement(&c->calls);
+  os_atomic_add(&c->calls, 1);
   for (size_t i = b; i < e; ++i)
-    InterlockedIncrement(&c->hits[i]);
+    os_atomic_add(&c->hits[i], 1);
 }
 
 UT_TEST(parallel_for_covers_each_index_once) {
@@ -313,7 +310,7 @@ static void consumer(void *arg) {
   long long local = 0;
   while (conc_chan_recv(m->c, &v, CONC_FOREVER) == CONC_OK)
     local += v;
-  InterlockedAdd64(m->sum, local);
+  os_atomic_add64(m->sum, local);
   conc_wg_done(m->wg);
 }
 
@@ -341,11 +338,31 @@ UT_TEST(many_producers_many_consumers) {
   teardown();
 }
 
+/* A group on the stack dies as soon as its wait returns; the last done()
+ * must not touch it any more. */
+static void done_only(void *arg) { conc_wg_done(arg); }
+
+static void short_lived_wg(void) {
+  conc_wg wg;
+  memset(&wg, 0, sizeof wg);
+  conc_wg_add(&wg, 1);
+  conc_go(pool, done_only, &wg);
+  conc_wg_wait(&wg);
+  memset(&wg, 0xFF, sizeof wg); /* a lock nobody could take */
+}
+
+UT_TEST(a_wait_group_may_die_after_its_wait) {
+  make_pool(2);
+  for (int i = 0; i < 20000; ++i)
+    short_lived_wg();
+  teardown();
+}
+
 /* --- select ------------------------------------------------------------- */
 
 static void delayed_send(void *arg) {
   conc_chan *c = arg;
-  Sleep(20);
+  os_sleep_ms(20);
   int v = 42;
   conc_chan_send(c, &v, CONC_FOREVER);
 }
@@ -401,7 +418,7 @@ UT_TEST(select_is_fair) {
 }
 
 static void late_consumer(void *arg) {
-  Sleep(30); /* arrive after the select below is already waiting */
+  os_sleep_ms(30); /* arrive after the select below is already waiting */
   consumer(arg);
 }
 
@@ -417,10 +434,10 @@ UT_TEST(unbuffered_select_send_wakes_for_late_receiver) {
   int v = 11;
   conc_status st = CONC_OK;
   conc_select_case cs[] = {{c, 1, &v}};
-  ULONGLONG t0 = GetTickCount64();
+  uint64_t t0 = os_ticks_ms();
   UT_ASSERT_EQ_INT(0, conc_select(cs, 1, 2000, &st));
-  UT_ASSERT_MSG(GetTickCount64() - t0 < 1000, "select woke late: %llu ms",
-                GetTickCount64() - t0);
+  UT_ASSERT_MSG(os_ticks_ms() - t0 < 1000, "select woke late: %llu ms",
+                (unsigned long long)(os_ticks_ms() - t0));
   conc_chan_close(c);
   conc_wg_wait(&wg);
   UT_ASSERT(sum == 11);
@@ -516,6 +533,7 @@ int main(void) {
       UT_CASE(close_delivers_pending_values_then_reports_closed),
       UT_CASE(unbuffered_channels_hand_off),
       UT_CASE(many_producers_many_consumers),
+      UT_CASE(a_wait_group_may_die_after_its_wait),
       UT_CASE(select_picks_ready_cases),
       UT_CASE(select_is_fair),
       UT_CASE(unbuffered_select_send_meets_waiting_receiver),

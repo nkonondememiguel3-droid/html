@@ -5,6 +5,7 @@
 #include "ui_images.h"
 
 #include "dom.h"
+#include "ui_os.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -30,20 +31,6 @@ struct ui_images {
   uint32_t next_id;
   int overflowed;
 };
-
-/* Separators unified, "./" dropped, ASCII lowercased (Windows paths). */
-static void normalize(const char *in, char *out, size_t size) {
-  size_t o = 0;
-  while (in[0] == '.' && (in[1] == '/' || in[1] == '\\'))
-    in += 2;
-  for (; *in && o + 1 < size; ++in) {
-    char c = *in == '\\' ? '/' : *in;
-    if (c >= 'A' && c <= 'Z')
-      c = (char)(c - 'A' + 'a');
-    out[o++] = c;
-  }
-  out[o] = '\0';
-}
 
 static int is_absolute(const char *s) {
   return s[0] == '/' || s[0] == '\\' || (s[0] && s[1] == ':');
@@ -87,7 +74,7 @@ static int src_of(const dom_node *el, char *out, size_t size) {
 
 static entry *find(ui_images *m, const char *src, int create) {
   char key[MAX_SRC];
-  normalize(src, key, sizeof key);
+  os_path_key(src, key, sizeof key);
   for (size_t i = 0; i < m->n; ++i)
     if (strcmp(m->e[i].key, key) == 0)
       return &m->e[i];

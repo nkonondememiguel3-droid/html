@@ -66,12 +66,17 @@ add_library(ui_png STATIC
   ${p}/png.c ${p}/pngerror.c ${p}/pngget.c ${p}/pngmem.c ${p}/pngpread.c
   ${p}/pngread.c ${p}/pngrio.c ${p}/pngrtran.c ${p}/pngrutil.c
   ${p}/pngset.c ${p}/pngtrans.c ${p}/pngwio.c ${p}/pngwrite.c
-  ${p}/pngwtran.c ${p}/pngwutil.c
-  ${p}/intel/intel_init.c ${p}/intel/filter_sse2_intrinsics.c)
+  ${p}/pngwtran.c ${p}/pngwutil.c)
 target_include_directories(ui_png SYSTEM PUBLIC ${p}
                            ${CMAKE_CURRENT_BINARY_DIR}/png)
-target_compile_definitions(ui_png PRIVATE PNG_INTEL_SSE
-                           _CRT_SECURE_NO_WARNINGS)
+target_compile_definitions(ui_png PRIVATE _CRT_SECURE_NO_WARNINGS)
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
+  target_sources(ui_png PRIVATE
+    ${p}/intel/intel_init.c ${p}/intel/filter_sse2_intrinsics.c)
+  target_compile_definitions(ui_png PRIVATE PNG_INTEL_SSE)
+else()
+  target_compile_definitions(ui_png PRIVATE PNG_ARM_NEON_OPT=0)
+endif()
 target_link_libraries(ui_png PUBLIC ui_zlib)
 ui_redirect_allocations(ui_png)
 
@@ -89,11 +94,17 @@ set(C_ARITH_CODING_SUPPORTED 1)
 set(D_ARITH_CODING_SUPPORTED 1)
 set(BUILD "ui")
 set(HIDDEN "")
-set(INLINE "__forceinline")
-set(THREAD_LOCAL "__declspec(thread)")
+if(MSVC)
+  set(INLINE "__forceinline")
+  set(THREAD_LOCAL "__declspec(thread)")
+  set(HAVE_INTRIN_H 1)
+else()
+  set(INLINE "inline __attribute__((always_inline))")
+  set(THREAD_LOCAL "__thread")
+  set(HAVE_BUILTIN_CTZL 1)
+endif()
 set(CMAKE_PROJECT_NAME_SAVED ${CMAKE_PROJECT_NAME})
 set(SIZE_T 8)
-set(HAVE_INTRIN_H 1)
 configure_file(${j}/jconfig.h.in ${CMAKE_CURRENT_BINARY_DIR}/jpeg/jconfig.h)
 set(CMAKE_PROJECT_NAME libjpeg-turbo)
 configure_file(${j}/jconfigint.h.in

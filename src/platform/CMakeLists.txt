@@ -8,8 +8,12 @@ if(WIN32)
   target_sources(ui_platform PRIVATE win32/plat_win32.c win32/plat_win32_vk.c)
   target_compile_definitions(ui_platform PRIVATE _WIN32_WINNT=0x0A00 WINVER=0x0A00)
   target_link_libraries(ui_platform PRIVATE user32 Vulkan::Vulkan)
+elseif(UNIX AND NOT APPLE)
+  find_package(X11 REQUIRED)
+  target_sources(ui_platform PRIVATE x11/plat_x11.c x11/plat_x11_vk.c)
+  target_link_libraries(ui_platform PRIVATE X11::X11 Vulkan::Vulkan)
 else()
-  message(FATAL_ERROR "ui_platform: only the Win32 backend exists for v1")
+  message(FATAL_ERROR "ui_platform: no backend for ${CMAKE_SYSTEM_NAME}")
 endif()
 
 # Internal helpers, linked by the platform tests.

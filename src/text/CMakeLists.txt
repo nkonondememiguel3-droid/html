@@ -73,8 +73,16 @@ target_include_directories(harfbuzz PRIVATE ${CMAKE_SOURCE_DIR}/src/core/include
 
 # --- our text library ----------------------------------------------------
 add_library(ui_text STATIC text.c text_fonts.c text_atlas.c text_unicode.c)
+if(WIN32)
+  target_sources(ui_text PRIVATE text_sysfonts_win32.c)
+  target_link_libraries(ui_text PRIVATE advapi32)
+else()
+  find_package(Fontconfig REQUIRED)
+  target_sources(ui_text PRIVATE text_sysfonts_fontconfig.c)
+  target_link_libraries(ui_text PRIVATE Fontconfig::Fontconfig)
+endif()
 ui_target_defaults(ui_text)
 target_include_directories(ui_text PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(ui_text
   PUBLIC ui_display_list ui_conc
-  PRIVATE freetype harfbuzz sheenbidi unibreak advapi32)
+  PRIVATE freetype harfbuzz sheenbidi unibreak)

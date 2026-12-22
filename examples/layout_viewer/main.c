@@ -1,6 +1,6 @@
 /*
  * layout_viewer - HTML + CSS laid out and drawn with Vulkan, with real
- * text: Windows fonts with fallback, HarfBuzz shaping, bidi and UAX #14
+ * text: the installed fonts with fallback, HarfBuzz shaping, bidi and UAX #14
  * line breaking (module 6). Resize the window to watch the layout reflow.
  * text_viewer is the same program over pages in several scripts.
  *
@@ -71,7 +71,7 @@ typedef struct page {
   double style_ms, layout_ms, text_ms;
 } page;
 
-/* Windows fonts, with glyph rasterization spread over a pool. */
+/* The installed fonts, with glyph rasterization spread over a pool. */
 static int text_open(page *p) {
   if (conc_pool_create(0, &p->pool) != CONC_OK)
     return 0;

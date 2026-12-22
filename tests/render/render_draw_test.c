@@ -49,6 +49,9 @@ static fixture *setup(void) {
     UT_SKIP("no Vulkan 1.3 device");
   }
   UT_ASSERT_MSG(st == RENDER_OK, "render_create: %s", render_status_str(st));
+  render_stats s;
+  render_get_stats(f->r, &s);
+  UT_ASSERT_MSG(s.validation_enabled, "the validation layer is not installed");
   UT_ASSERT_EQ_INT(DL_OK, dl_create(&f->list));
   return f;
 }

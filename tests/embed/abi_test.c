@@ -11,6 +11,7 @@
  */
 #include "htmlui.h"
 #include "layout.h"
+#include "ui_os.h"
 #include "ut.h"
 
 #include <ctype.h>
@@ -18,10 +19,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
+#ifndef _WIN32
+#include <dlfcn.h>
 #endif
-#include <windows.h>
 
 /* What the ABI is made of (x64). */
 #define ABI_ENTRIES(X) \
@@ -205,7 +205,11 @@ UT_TEST(the_abi_is_frozen) {
 
 /* Every prototype at column 0 of a public header names an export. */
 UT_TEST(every_public_function_is_exported) {
+#ifdef _WIN32
   HMODULE dll = GetModuleHandleA("htmlui.dll");
+#else
+  void *dll = dlopen("libhtmlui.so.1", RTLD_NOW | RTLD_NOLOAD);
+#endif
   UT_ASSERT_NOT_NULL(dll);
   char headers[] = UI_PUBLIC_HEADERS;
   size_t found = 0, missing = 0;
@@ -229,18 +233,40 @@ UT_TEST(every_public_function_is_exported) {
         continue;
       *end = '\0';
       ++found;
-      if (GetProcAddress(dll, start) == NULL) {
+#ifdef _WIN32
+      int exported = GetProcAddress(dll, start) != NULL;
+#else
+      int exported = dlsym(dll, start) != NULL;
+#endif
+      if (!exported) {
         fprintf(stderr, "  not exported: %s (%s)\n", start, path);
         ++missing;
       }
     }
     fclose(f);
   }
+#ifndef _WIN32
+  int leaks = dlsym(dll, "layout_run") != NULL; /* and nothing else is */
+  dlclose(dll);
+  UT_ASSERT(!leaks);
+#endif
   UT_ASSERT(found > 100);
   UT_ASSERT_EQ_INT(0, (long long)missing);
 }
 
 /* --- through the DLL ------------------------------------------------------- */
+
+#ifdef _WIN32 /* a heap the debug CRT does not watch */
+static void *raw_alloc(size_t n) { return HeapAlloc(GetProcessHeap(), 0, n); }
+static void *raw_realloc(void *p, size_t n) {
+  return HeapReAlloc(GetProcessHeap(), 0, p, n);
+}
+static void raw_free(void *p) { HeapFree(GetProcessHeap(), 0, p); }
+#else
+static void *raw_alloc(size_t n) { return malloc(n); }
+static void *raw_realloc(void *p, size_t n) { return realloc(p, n); }
+static void raw_free(void *p) { free(p); }
+#endif
 
 static struct {
   long long calls, live;
@@ -248,26 +274,26 @@ static struct {
 static void *count_alloc(void *ud, size_t size) {
   (void)ud;
   ++g.calls;
-  void *p = HeapAlloc(GetProcessHeap(), 0, size);
+  void *p = raw_alloc(size);
   g.live += p != NULL;
   return p;
 }
 static void *count_realloc(void *ud, void *p, size_t size) {
   (void)ud;
   ++g.calls;
-  return HeapReAlloc(GetProcessHeap(), 0, p, size);
+  return raw_realloc(p, size);
 }
 static void count_free(void *ud, void *p) {
   (void)ud;
   --g.live;
-  HeapFree(GetProcessHeap(), 0, p);
+  raw_free(p);
 }
 
-static char dir[MAX_PATH], page_path[MAX_PATH];
+static char dir[OS_PATH_MAX], page_path[OS_PATH_MAX];
 
 static void write_file(const char *name, const char *text) {
-  char path[MAX_PATH];
-  snprintf(path, sizeof path, "%s\\%s", dir, name);
+  char path[OS_PATH_MAX];
+  snprintf(path, sizeof path, "%s/%s", dir, name);
   FILE *f = fopen(path, "wb");
   if (f != NULL) {
     fputs(text, f);
@@ -388,11 +414,9 @@ int main(int argc, char **argv) {
     fprintf(stderr, "abi_test: the allocator could not be set\n");
     return 1;
   }
-  char tmp[MAX_PATH];
-  GetTempPathA(sizeof tmp, tmp);
-  snprintf(dir, sizeof dir, "%sui_abi_%lu", tmp, GetCurrentProcessId());
-  CreateDirectoryA(dir, NULL);
-  snprintf(page_path, sizeof page_path, "%s\\index.html", dir);
+  if (!os_make_temp_dir("ui_abi", dir, sizeof dir))
+    return 1;
+  snprintf(page_path, sizeof page_path, "%s/index.html", dir);
   write_file("index.html",
              "<!doctype html><style>body{margin:0}"
              "#count{display:block;width:120px;height:40px;border:0;"
@@ -407,9 +431,6 @@ int main(int argc, char **argv) {
       UT_CASE(helpers_accept_null),
   };
   int rc = ut_run("abi", cases, UT_COUNT(cases));
-  char path[MAX_PATH];
-  snprintf(path, sizeof path, "%s\\index.html", dir);
-  DeleteFileA(path);
-  RemoveDirectoryA(dir);
+  os_remove_tree(dir);
   return rc;
 }

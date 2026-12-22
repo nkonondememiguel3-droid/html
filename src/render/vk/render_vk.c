@@ -120,7 +120,7 @@ static render_status create_instance(render *r, const render_desc *d) {
 
   int validation = d->enable_validation && layer_available(VALIDATION_LAYER);
   if (d->enable_validation && !validation)
-    rvk_log(r, RENDER_LOG_WARNING,
+    rvk_log(r, RENDER_LOG_INFO, /* checks are a bonus, not a condition */
             "validation requested but " VALIDATION_LAYER " is not installed");
   int debug_utils =
       validation &&

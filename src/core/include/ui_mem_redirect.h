@@ -1,5 +1,5 @@
 /*
- * ui_mem_redirect.h - force-included (/FI) into the C libraries built
+ * ui_mem_redirect.h - force-included (/FI, -include) into the C libraries built
  * with the project (lexbor, SheenBidi, libunibreak), so their malloc,
  * calloc, realloc and free are the library's allocator. Object-like
  * macros, so `= malloc;` (lexbor's default hook) is redirected too.

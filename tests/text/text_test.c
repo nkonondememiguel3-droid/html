@@ -270,6 +270,21 @@ UT_TEST(fallback_to_fonts_that_have_the_glyphs) {
   teardown();
 }
 
+UT_TEST(spaces_measure_the_same_alone_and_between_words) {
+  /* Mono has no Hebrew, so the words come from Sans; layout measures
+   * words and spaces one by one and paints the line as one run */
+  make_system(256, 0);
+  text_font f = font("DejaVu Sans Mono", 32);
+  const char *line = "\xD7\xA9\xD7\x9C \xD7\xA2\xD7\x9C";
+  float whole = text_measure(ts, line, 9, &f, 1);
+  float parts = text_measure(ts, line, 4, &f, 1) +
+                text_measure(ts, " ", 1, &f, 1) +
+                text_measure(ts, line + 5, 4, &f, 1);
+  UT_ASSERT_MSG(NEAR(whole, parts), "%f in one run, %f in parts",
+                (double)whole, (double)parts);
+  teardown();
+}
+
 UT_TEST(invalid_utf8_is_replaced) {
   make_system(0, 0);
   text_font f = font("DejaVu Sans", 16);
@@ -415,8 +430,8 @@ static void fill_items(text_item *items, text_font *f, size_t n) {
   static const char *const words[] = {
       "The quick brown fox", "jumps over the lazy dog",
       "\xD7\xA9\xD7\x9C\xD7\x95\xD7\x9D \xD7\xA2\xD7\x95\xD7\x9C\xD7\x9D",
-      "\xD9\x85\xD8\xB1\xD8\xAD\xD8\xA8\xD8\xA7 \xD8\xA8\xD8\xA7\xD9\x84\xD8"
-      "\xB9\xD8\xA7\xD9\x84\xD9\x85",
+      ("\xD9\x85\xD8\xB1\xD8\xAD\xD8\xA8\xD8\xA7 \xD8\xA8\xD8\xA7\xD9\x84\xD8"
+       "\xB9\xD8\xA7\xD9\x84\xD9\x85"),
       "0123456789 !?#%&"};
   for (size_t i = 0; i < n; ++i) {
     items[i].utf8 = words[i % 5];
@@ -496,37 +511,55 @@ UT_TEST(parallel_prepare_matches_serial) {
 
 /* --- system fonts (skipped where they are missing) ---------------------- */
 
-UT_TEST(windows_fonts_and_fallback) {
+UT_TEST(system_fonts_and_fallback) {
+  text_options o;
+  memset(&o, 0, sizeof o);
+  o.use_system_fonts = 1;
+  const text_glyph *g;
+  size_t n;
+  float w;
+#ifdef _WIN32
   FILE *probe = fopen("C:/Windows/Fonts/segoeui.ttf", "rb");
   if (probe == NULL)
     UT_SKIP("Segoe UI is not installed");
   fclose(probe);
-  text_options o;
-  memset(&o, 0, sizeof o);
-  o.use_system_fonts = 1;
   UT_ASSERT_EQ_INT(TEXT_OK, text_create(&o, &ts));
-  const text_glyph *g;
-  size_t n;
-  float w;
   text_font f = font("Segoe UI", 16);
   UT_ASSERT_EQ_INT(TEXT_OK, text_shape(ts, "a", 1, &f, 0, &g, &n, &w));
   UT_ASSERT_EQ_STR("Segoe UI", text_face_info(ts, g[0].face, NULL, NULL));
+#else
+  UT_ASSERT_EQ_INT(TEXT_OK, text_create(&o, &ts));
+  text_font f = font("sans-serif", 16);
+  if (text_shape(ts, "a", 1, &f, 0, &g, &n, &w) != TEXT_OK)
+    UT_SKIP("no fonts are installed");
+#endif
   f.weight = 700;
   uint16_t weight = 0;
   UT_ASSERT_EQ_INT(TEXT_OK, text_shape(ts, "a", 1, &f, 0, &g, &n, &w));
   text_face_info(ts, g[0].face, &weight, NULL);
   UT_ASSERT_MSG(weight >= 600, "bold weight %u", weight);
+#ifdef _WIN32
   text_font sans = font("sans-serif", 16);
   UT_ASSERT_EQ_INT(TEXT_OK, text_shape(ts, "a", 1, &sans, 0, &g, &n, &w));
   UT_ASSERT_EQ_STR("Arial", text_face_info(ts, g[0].face, NULL, NULL));
-  /* Arabic, Hebrew and CJK all find a font with real glyphs. */
+#else
+  /* monospace is: an i as wide as an m */
+  text_font mono = font("monospace", 16);
+  float wi, wm;
+  UT_ASSERT_EQ_INT(TEXT_OK, text_shape(ts, "i", 1, &mono, 0, &g, &n, &wi));
+  UT_ASSERT_EQ_INT(TEXT_OK, text_shape(ts, "m", 1, &mono, 0, &g, &n, &wm));
+  UT_ASSERT(NEAR(wi, wm));
+#endif
+  /* Arabic, Hebrew and CJK all find a font with real glyphs, italic too
+   * (few fonts have those). */
   static const char *const scripts[] = {"\xD8\xB3\xD9\x84\xD8\xA7\xD9\x85",
                                         "\xD7\xA9\xD7\x9C\xD7\x95\xD7\x9D",
                                         "\xE6\x97\xA5\xE6\x9C\xAC"};
-  for (int s = 0; s < 3; ++s) {
+  for (int s = 0; s < 6; ++s) {
     f.weight = 400;
-    UT_ASSERT_EQ_INT(TEXT_OK, text_shape(ts, scripts[s], strlen(scripts[s]),
-                                         &f, s < 2, &g, &n, &w));
+    f.italic = s >= 3;
+    UT_ASSERT_EQ_INT(TEXT_OK, text_shape(ts, scripts[s % 3],
+                                         strlen(scripts[s % 3]), &f, s % 3 < 2, &g, &n, &w));
     for (size_t i = 0; i < n; ++i)
       UT_ASSERT_MSG(g[i].glyph != 0, "script %d glyph %zu missing", s, i);
   }
@@ -546,6 +579,7 @@ int main(void) {
       UT_CASE(arabic_is_joined_and_right_to_left),
       UT_CASE(hebrew_is_right_to_left),
       UT_CASE(fallback_to_fonts_that_have_the_glyphs),
+      UT_CASE(spaces_measure_the_same_alone_and_between_words),
       UT_CASE(invalid_utf8_is_replaced),
       UT_CASE(bidi_levels),
       UT_CASE(bidi_reorder_rule_l2),
@@ -554,7 +588,7 @@ int main(void) {
       UT_CASE(subpixel_positions_are_separate_glyphs),
       UT_CASE(prepare_rebuilds_a_full_atlas),
       UT_CASE(parallel_prepare_matches_serial),
-      UT_CASE(windows_fonts_and_fallback),
+      UT_CASE(system_fonts_and_fallback),
   };
   text_global_init(); /* HarfBuzz's process-wide tables, freed at exit */
   ut_set_teardown(teardown);

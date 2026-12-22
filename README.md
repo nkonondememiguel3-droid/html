@@ -1,17 +1,22 @@
 # html — an HTML/CSS desktop UI framework in C
 
 Plain HTML and CSS files describe the UI, application logic is written in C,
-and a Vulkan 1.3 renderer draws it in a native window. Windows only for v1.
+and a Vulkan 1.3 renderer draws it in a native window, on Windows and Linux.
 
 ## Requirements
 
-- Visual Studio 2026 (MSVC) with the C++ desktop workload, CMake 3.28+
-- Vulkan SDK (validation layers are used in debug builds)
+- CMake 3.28+ and the Vulkan SDK (validation layers are used in debug
+  builds)
+- Windows: Visual Studio 2026 (MSVC) with the C++ desktop workload
+- Linux: GCC or Clang, Ninja, and the development files of X11 and
+  fontconfig (Debian and Ubuntu: `sudo apt install build-essential
+  ninja-build git libx11-dev libfontconfig-dev`; instead of the SDK,
+  `libvulkan-dev glslc vulkan-validationlayers` also do)
 - Optional: a JDK 22 or newer for the Java example (`java_notes`) and its
   test; JAVA_HOME or the usual install folders are searched
 - Third-party libraries are fetched by CMake and pinned: lexbor v3.0.1
   (with `cmake/patches/lexbor-3.0.1-oom.patch`, out-of-memory fixes);
-  vmbla (miguel's virtual-memory-backed linear arena, at commit 431a0a1);
+  vmbla (miguel's virtual-memory-backed linear arena, at commit 7d89319);
   for text FreeType 2.13.3, HarfBuzz 10.1.0, SheenBidi 2.8, libunibreak
   6.1; for images zlib 1.3.1, libpng 1.6.47, libjpeg-turbo 3.1.0, libwebp
   1.5.0 and stb_image 2.34 (archives checked by SHA-256 and cached in
@@ -53,35 +58,52 @@ and a Vulkan 1.3 renderer draws it in a native window. Windows only for v1.
 Or with CMake directly: `cmake --preset msvc`, `cmake --build --preset debug`,
 `ctest --preset debug`.
 
+On Linux the same through two shell scripts (this script's options go
+before the example's name, the example's own after it):
+
+```sh
+./scripts/test.sh                        # Debug
+./scripts/test.sh --asan                 # address, UB and leak sanitizers
+./scripts/run-example.sh --list
+./scripts/run-example.sh hello_world_app
+./scripts/run-example.sh todo --selftest
+./scripts/run-example.sh --release conc_pages --pages 1000
+```
+
+Or directly: `cmake --preset linux`, `cmake --build --preset linux-debug`,
+`ctest --preset linux-debug` (also `linux-release`, `linux-asan`).
+
 ## Layout
 
 | Path | What |
 | --- | --- |
-| `src/core/` | the allocator every part of the library uses, replaceable by an embedder (`ui_mem.h`); `ui_arena.h`, bulk allocation over vmbla for memory with one lifetime |
-| `src/embed/` | `htmlui.dll`: the whole library behind one frozen C ABI (`htmlui.h`, exports in `htmlui.def`) |
+| `src/core/` | the allocator every part of the library uses, replaceable by an embedder (`ui_mem.h`); `ui_arena.h`, bulk allocation over vmbla for memory with one lifetime; `ui_os.h`, the operating system calls the library shares (locks, threads, clock, files) for Win32 and POSIX |
+| `src/embed/` | `htmlui.dll` / `libhtmlui.so`: the whole library behind one frozen C ABI (`htmlui.h`, exports in `htmlui.def`) |
 | `src/dom/` | document tree over lexbor (`dom.h`, no lexbor types exposed): parsing, navigation, attributes, classes, id/class lookup, edits, dirty flags |
 | `src/style/` | CSS tokenizer, properties and shorthands, selectors, stylesheet parser, and the cascade engine (`style.h`): computed styles with incremental restyling |
 | `src/layout/` | box tree, block flow with margin collapsing, line breaking, inline-block, flexbox, positioning, paint order, hit testing (`layout.h`) |
-| `src/text/` | fonts (files and the Windows font folder, CSS weight matching, per-character fallback), HarfBuzz shaping, bidi and line breaks, glyph atlas (`text.h`) |
+| `src/text/` | fonts (files and the installed ones: the Windows font folder, fontconfig on Linux; CSS weight matching, per-character fallback), HarfBuzz shaping, bidi and line breaks, glyph atlas (`text.h`) |
 | `src/text_layout/` | plugs the text system into layout (measurer, bidi, UAX #14) and painting (`text_layout.h`) |
-| `src/watch/` | folder watcher for hot reload: ReadDirectoryChangesW on its own thread, debounced (`watch.h`) |
+| `src/watch/` | folder watcher for hot reload: ReadDirectoryChangesW or inotify on its own thread, debounced (`watch.h`) |
 | `src/image/` | decoding (PNG: libpng; JPEG: libjpeg-turbo; WebP: libwebp; GIF, BMP, TGA: stb_image), downscaling, the RGBA image atlas (`image.h`) |
 | `src/page/` | an HTML file with its stylesheets, styled and laid out, reloaded as its files change; selector bindings (`page.h`) |
 | `src/ui/` | interactive pages: DOM events from input, selector-bound handlers, hover / active / focus, Tab, scrolling, form controls (`ui.h`); in a window or offscreen with rendering, text, images and hot reload (`ui_app.h`) |
 | `src/conc/` | Go-style concurrency: thread pool (`conc_go`), `conc_parallel_for`, wait groups, mutexes, channels, `conc_select` (`conc.h`) |
-| `src/platform/` | Win32 window, events (mouse, wheel, keys, text), cursors, clipboard, Vulkan surface hook (`plat.h`) |
+| `src/platform/` | Win32 and X11 windows, events (mouse, wheel, keys, text), cursors, clipboard, Vulkan surface hook (`plat.h`) |
 | `src/display_list/` | drawing commands (`display_list.h`) and their GPU encoding |
 | `src/render/` | Vulkan renderer (`render.h`, no Vulkan types exposed); headless mode for tests and screenshots |
 | `tests/` | CTest suites; `tests/support/ut.h` is the test framework |
 | `examples/<name>/` | one folder per example, built as `example_<name>` |
-| `scripts/` | PowerShell helpers |
+| `scripts/` | helpers to test and to run examples: PowerShell on Windows, `.sh` on Linux |
 
 ## Memory checking
 
-Every test runs between two CRT debug-heap snapshots; any block still
+On Windows every test runs between two CRT debug-heap snapshots; any block still
 allocated after a passing test fails it and is dumped with its allocation
 number. The debug heap is also validated every 64 allocations and after
-each test. The ASan preset builds everything with `/fsanitize=address`, and the
+each test. On Linux the `linux-asan` preset has that part: LeakSanitizer
+looks for leaks after every test. The ASan presets build everything with
+AddressSanitizer (on Linux UndefinedBehaviorSanitizer too), and the
 `asan_canary` test must crash, which proves the sanitizer is active. Vulkan
 tests run with `VK_LAYER_KHRONOS_validation` and synchronization validation,
 and fail on any validation error or warning.
@@ -90,7 +112,7 @@ and fail on any validation error or warning.
 the whole pipeline: HTML, CSS, layout, real text (FreeType, HarfBuzz,
 SheenBidi, libunibreak), images, events, form editing and a CSS reload.
 It checks three things: every allocation goes through the hook (the debug
-CRT sees none); everything is given back; and with allocation 1, 2, 3, ...
+CRT, or a replaced `malloc` on Linux, sees none); everything is given back; and with allocation 1, 2, 3, ...
 failing in turn (all of them, about 2,000 runs), nothing crashes and
 nothing leaks. That sweep found four bugs in lexbor's error paths, fixed
 by the pinned patch. Arena memory comes from the OS rather than the
@@ -228,7 +250,7 @@ placing a flex item lays its lines out once.
 ```c
 text_global_init();                           /* once, at startup */
 text_options o = {0};
-o.use_system_fonts = 1;                       /* C:\Windows\Fonts */
+o.use_system_fonts = 1;                       /* the installed fonts */
 o.pool = pool;                                /* optional: parallel rasterizing */
 text_system *ts;
 text_create(&o, &ts);
@@ -257,7 +279,11 @@ if (text_atlas_dirty(ts, &px, &w, &h, &y0, &y1)) {
   and Segoe UI. A character missing from the chosen font comes from the
   next font in the list that has it, then from a fallback list (Segoe UI,
   Arial, Segoe UI Symbol, Segoe UI Emoji, Microsoft YaHei, Yu Gothic,
-  Malgun Gothic, Nirmala UI, ...). Combining marks stay with their base character's font.
+  Malgun Gothic, Nirmala UI, ...). On Linux fontconfig lists the fonts,
+  says what the generic families are, and picks the fallback font for a
+  character; where Arial, Times New Roman, Courier New, Calibri or Cambria
+  is missing, the free font with the same metrics (Liberation, Carlito,
+  Caladea) stands in, as in browsers. Combining marks stay with their base character's font.
 - **Shaping.** HarfBuzz, per run of one font and one script, so Arabic
   joins, Indic scripts reorder, and kerning and ligatures apply. Shaped
   runs are cached.
@@ -309,7 +335,7 @@ while (plat_next_event(window, &ev))
 page_update(pg, width, height, &changed);       /* restyle + relayout */
 ```
 
-- A watcher thread waits on `ReadDirectoryChangesW` for the page's folder
+- A watcher thread waits on `ReadDirectoryChangesW` (inotify on Linux) for the page's folder
   tree and collects changes until none has come for the debounce delay
   (editors often save in several writes, or write a temporary file and
   rename it). Then it calls back once; `plat_wake` makes the UI thread's
@@ -444,7 +470,20 @@ ui_set_value(u, field, "Ada");                         /* no events */
   callback (natural size, with or without an aspect ratio) and a paint
   callback for the content box; the ui and `ui_app` install theirs.
 
-## Embedding: htmlui.dll
+## Linux notes
+
+- Windows are X11 windows. They work on X.Org and, through Xwayland, on
+  Wayland desktops; there, with fractional scaling, the compositor may
+  stretch them, which looks slightly soft. A native Wayland backend would
+  fit behind `plat.h`.
+- The scale comes from `Xft.dpi`, which desktops set, and follows changes.
+- Shortcuts go by the letter on the key, so Ctrl+A is where the layout has
+  A (French included); dead keys and input methods (XIM: IBus, Fcitx) give
+  text.
+- The wheel moves in whole notches (no smooth touchpad scrolling yet).
+- File names are case-sensitive: `href="App.css"` does not find `app.css`.
+
+## Embedding: htmlui.dll, libhtmlui.so
 
 The library also builds as one DLL with a frozen C ABI, for applications
 and for other languages (Java FFM, Python ctypes, C#, ...):

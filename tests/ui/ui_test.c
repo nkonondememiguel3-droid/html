@@ -6,47 +6,27 @@
  */
 #include "ui.h"
 #include "style.h"
+#include "ui_os.h"
 #include "ut.h"
 
 #include <stdio.h>
 #include <string.h>
 
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#include <windows.h>
-
-static char dir[MAX_PATH];
+static char dir[OS_PATH_MAX];
 static ui *u;
 static char trace[1024]; /* what handlers saw, as "name:target>current " */
-
-static void remove_dir(void) {
-  char pattern[MAX_PATH];
-  snprintf(pattern, sizeof pattern, "%s\\*", dir);
-  WIN32_FIND_DATAA fd;
-  HANDLE h = FindFirstFileA(pattern, &fd);
-  if (h != INVALID_HANDLE_VALUE) {
-    do {
-      char child[MAX_PATH];
-      snprintf(child, sizeof child, "%s\\%s", dir, fd.cFileName);
-      DeleteFileA(child);
-    } while (FindNextFileA(h, &fd));
-    FindClose(h);
-  }
-  RemoveDirectoryA(dir);
-}
 
 static void teardown(void) {
   ui_destroy(u);
   u = NULL;
   if (dir[0])
-    remove_dir();
+    os_remove_tree(dir);
   dir[0] = '\0';
 }
 
 static void write_page(const char *body) {
-  char path[MAX_PATH];
-  snprintf(path, sizeof path, "%s\\index.html", dir);
+  char path[OS_PATH_MAX];
+  snprintf(path, sizeof path, "%s/index.html", dir);
   FILE *f = fopen(path, "wb");
   UT_ASSERT_NOT_NULL(f);
   fprintf(f,
@@ -60,15 +40,10 @@ static void write_page(const char *body) {
 
 static void setup(const char *body) {
   teardown();
-  char tmp[MAX_PATH];
-  GetTempPathA(sizeof tmp, tmp);
-  static int serial;
-  snprintf(dir, sizeof dir, "%sui_ui_%lu_%d", tmp, GetCurrentProcessId(),
-           ++serial);
-  UT_ASSERT(CreateDirectoryA(dir, NULL));
+  UT_ASSERT(os_make_temp_dir("ui_ui", dir, sizeof dir));
   write_page(body);
-  char path[MAX_PATH];
-  snprintf(path, sizeof path, "%s\\index.html", dir);
+  char path[OS_PATH_MAX];
+  snprintf(path, sizeof path, "%s/index.html", dir);
   UT_ASSERT_EQ_INT(UI_OK, ui_create(path, NULL, &u));
   UT_ASSERT_EQ_INT(UI_OK, ui_update(u, 800, 600, NULL));
   trace[0] = '\0';

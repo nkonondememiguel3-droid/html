@@ -94,7 +94,8 @@ static void show_summary(todo *t) {
 }
 
 static void show_status(todo *t, const char *msg) {
-  snprintf(t->status, sizeof t->status, "%s", msg);
+  if (msg != t->status)
+    snprintf(t->status, sizeof t->status, "%s", msg);
   dom_node *s = dom_get_by_id(doc_of(t), "status");
   if (s != NULL)
     dom_set_text(s, t->status, strlen(t->status));
@@ -366,11 +367,15 @@ static int selftest(const char *screenshot) {
   /* hover changes the button colour on screen */
   float ax, ay;
   centre(&t, dom_get_by_id(d, "add"), &ax, &ay);
+  /* beside the label, whose width depends on the installed fonts */
+  layout_box_info add = {0};
+  layout_box(page_layout(ui_page(u)), dom_get_by_id(d, "add"), &add);
+  int px = (int)add.border_box.x + 6;
   ui_app_read_pixels(t.app, g_px, sizeof g_px);
-  uint32_t before = pixel((int)ax - 40, (int)ay);
+  uint32_t before = pixel(px, (int)ay);
   send(&t, PLAT_EV_MOUSE_MOVE, ax, ay, 0, 0);
   ui_app_read_pixels(t.app, g_px, sizeof g_px);
-  CHECK(before == 0x2F5BEA && pixel((int)ax - 40, (int)ay) == 0x2448C4,
+  CHECK(before == 0x2F5BEA && pixel(px, (int)ay) == 0x2448C4,
         ":hover restyles #add");
 
   click_on(&t, dom_get_by_id(d, "add"));

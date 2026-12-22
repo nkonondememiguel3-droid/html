@@ -30,7 +30,7 @@ add_subdirectory(src/display_list)
 # Vulkan renderer (no Vulkan types in its public header)
 add_subdirectory(src/render)
 add_subdirectory(src/ui)
-# htmlui.dll: the library behind one frozen C ABI, for embedding
+# htmlui.dll / libhtmlui.so: the library behind one frozen C ABI, for embedding
 add_subdirectory(src/embed)
 
 # Command-line tool: parse an HTML file and print it back.

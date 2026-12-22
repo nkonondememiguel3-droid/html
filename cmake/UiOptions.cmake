@@ -10,6 +10,9 @@ option(UI_WARNINGS_AS_ERRORS   "Treat warnings in first-party code as errors" ON
 option(UI_ENABLE_ASAN          "Build everything with AddressSanitizer" OFF)
 option(UI_VULKAN_VALIDATION    "Enable Vulkan validation layers (debug builds)" ON)
 
+# Static libraries end up in the shared htmlui library too.
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+
 if(UI_ENABLE_ASAN)
   if(MSVC)
     # /RTC* and incremental linking are incompatible with MSVC's ASan.
@@ -25,7 +28,8 @@ if(UI_ENABLE_ASAN)
       message(FATAL_ERROR "ASan runtime not found at ${UI_ASAN_RUNTIME}")
     endif()
   else()
-    add_compile_options(-fsanitize=address,undefined -fno-omit-frame-pointer)
+    add_compile_options(-fsanitize=address,undefined -fno-sanitize-recover=undefined
+                        -fno-omit-frame-pointer)
     add_link_options(-fsanitize=address,undefined)
   endif()
 endif()
@@ -49,7 +53,12 @@ function(ui_target_defaults target)
     endif()
   else()
     target_compile_options(${target} PRIVATE -Wall -Wextra -Wpedantic
-      -Wshadow -Wconversion -Wno-sign-conversion)
+      -Wshadow -Wconversion -Wno-sign-conversion
+      -Wno-missing-field-initializers # {first} zeroes the rest, on purpose
+      # long paths are cut on purpose, and then not found
+      $<$<C_COMPILER_ID:GNU>:-Wno-format-truncation>)
+    # C11 alone hides POSIX (ui_os.h, inotify, eventfd)
+    target_compile_definitions(${target} PRIVATE _GNU_SOURCE)
     if(UI_WARNINGS_AS_ERRORS)
       target_compile_options(${target} PRIVATE -Werror)
     endif()

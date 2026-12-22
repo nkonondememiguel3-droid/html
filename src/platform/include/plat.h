@@ -2,12 +2,19 @@
  * plat.h - native windows, input events and the Vulkan surface hook.
  *
  * This is the only interface to the operating system. It does not include
- * <windows.h> or <vulkan/vulkan.h>; the Win32 backend is the only
- * implementation for now, and X11, Wayland and Cocoa can be added behind the
- * same header later. There is no global state: every call takes the window it
- * acts on, so several windows can coexist.
+ * <windows.h>, <X11/Xlib.h> or <vulkan/vulkan.h>. Two backends implement it:
+ * win32/, and x11/ for Linux (Wayland desktops run it through Xwayland);
+ * Wayland and Cocoa can be added behind the same header later. Every call
+ * takes the window it acts on, so several windows can coexist.
  *
  * Threading: a window must be created, pumped and destroyed on one thread.
+ *
+ * On X11 the first window installs an X error handler, since Xlib's own
+ * ends the process (errors of connections that are not ours still reach the
+ * handler set before), and, if the program never called setlocale, sets
+ * LC_CTYPE from the environment, which input methods need. Changes to a
+ * window go through the window manager, so their events arrive a little
+ * after the call.
  */
 #ifndef PLAT_H
 #define PLAT_H
@@ -104,8 +111,10 @@ typedef enum plat_window_state {
 
 typedef struct plat_window plat_window;
 
-/* Called while the OS runs a modal loop (the user dragging the window border)
- * and our event pump is blocked, so the app can redraw at the new size. */
+/* Called when the window must be redrawn at once: on Windows while the OS
+ * runs a modal loop (the user dragging the window border) and our event pump
+ * is blocked; on X11, from the pump, when part of the window was uncovered
+ * and lost its pixels. */
 typedef void (*plat_refresh_fn)(plat_window *window, void *userdata);
 
 typedef struct plat_window_desc {
@@ -155,7 +164,8 @@ int plat_should_close(const plat_window *window);
 plat_status plat_set_cursor(plat_window *window, int cursor);
 
 /* The system clipboard's text, UTF-8 with '\n' line breaks (CRLF on the
- * clipboard). Setting an empty text empties the clipboard. get returns a
+ * Windows clipboard). On X11 the text lives in the window that set it: it
+ * goes with it unless a clipboard manager keeps a copy. Setting an empty text empties the clipboard. get returns a
  * copy to free with ui_mem_free, or NULL when the clipboard holds no
  * text. */
 plat_status plat_clipboard_set_text(plat_window *window, const char *utf8,
@@ -169,7 +179,8 @@ char *plat_clipboard_get_text(plat_window *window);
 void plat_wake(plat_window *window);
 void plat_request_close(plat_window *window);
 
-/* The native handle (HWND on Windows), for embedding and tests. */
+/* The native handle (HWND on Windows, the Window id on X11), for embedding
+ * and tests. */
 void *plat_window_native(const plat_window *window);
 
 /* Number of events dropped because the queue was full. */
@@ -188,7 +199,8 @@ const char *const *plat_vk_instance_extensions(uint32_t *count);
 int plat_vk_create_surface(plat_window *window, void *vk_instance,
                            void *vk_surface_out);
 
-/* The last OS error code recorded by a failing call (GetLastError()). */
+/* The last OS error code recorded by a failing call (GetLastError(), an X
+ * error code). */
 uint32_t plat_last_os_error(const plat_window *window);
 
 #ifdef __cplusplus

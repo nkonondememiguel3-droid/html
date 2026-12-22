@@ -4,38 +4,18 @@
  */
 #include "text.h"
 #include "ui_app.h"
+#include "ui_os.h"
 #include "ut.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#include <windows.h>
-
 enum { W = 200, H = 300 };
 
-static char dir[MAX_PATH];
+static char dir[OS_PATH_MAX];
 static ui_app *app;
 static uint8_t px[W * H * 4];
-
-static void remove_dir(void) {
-  char pattern[MAX_PATH];
-  snprintf(pattern, sizeof pattern, "%s\\*", dir);
-  WIN32_FIND_DATAA fd;
-  HANDLE h = FindFirstFileA(pattern, &fd);
-  if (h != INVALID_HANDLE_VALUE) {
-    do {
-      char child[MAX_PATH];
-      snprintf(child, sizeof child, "%s\\%s", dir, fd.cFileName);
-      DeleteFileA(child);
-    } while (FindNextFileA(h, &fd));
-    FindClose(h);
-  }
-  RemoveDirectoryA(dir);
-}
 
 static void teardown(void) {
   if (app != NULL) {
@@ -46,13 +26,13 @@ static void teardown(void) {
   ui_app_destroy(app);
   app = NULL;
   if (dir[0])
-    remove_dir();
+    os_remove_tree(dir);
   dir[0] = '\0';
 }
 
 static void write_file(const char *name, const char *text) {
-  char path[MAX_PATH];
-  snprintf(path, sizeof path, "%s\\%s", dir, name);
+  char path[OS_PATH_MAX];
+  snprintf(path, sizeof path, "%s/%s", dir, name);
   FILE *f = fopen(path, "wb");
   UT_ASSERT_NOT_NULL(f);
   fputs(text, f);
@@ -93,8 +73,8 @@ static void write_bmp(const char *name, int w, int h, uint32_t left,
       p[1] = (uint8_t)(c >> 8);
       p[2] = (uint8_t)(c >> 16);
     }
-  char path[MAX_PATH];
-  snprintf(path, sizeof path, "%s\\%s", dir, name);
+  char path[OS_PATH_MAX];
+  snprintf(path, sizeof path, "%s/%s", dir, name);
   FILE *f = fopen(path, "wb");
   UT_ASSERT_NOT_NULL(f);
   fwrite(b, 1, size, f);
@@ -107,18 +87,13 @@ static int atlas_size; /* for the next setup; 0: the default */
 static void setup_page(int hot_reload, const char *html,
                        void (*files)(void)) {
   teardown();
-  char tmp[MAX_PATH];
-  GetTempPathA(sizeof tmp, tmp);
-  static int serial;
-  snprintf(dir, sizeof dir, "%sui_app_%lu_%d", tmp, GetCurrentProcessId(),
-           ++serial);
-  UT_ASSERT(CreateDirectoryA(dir, NULL));
+  UT_ASSERT(os_make_temp_dir("ui_app", dir, sizeof dir));
   write_file("app.css", k_css);
   write_file("index.html", html);
   if (files != NULL)
     files();
-  char path[MAX_PATH];
-  snprintf(path, sizeof path, "%s\\index.html", dir);
+  char path[OS_PATH_MAX];
+  snprintf(path, sizeof path, "%s/index.html", dir);
   ui_app_options o = {0};
   o.html_path = path;
   o.headless = 1;
@@ -185,14 +160,14 @@ UT_TEST(saved_files_reload_and_redraw) {
   setup(1);
   frame();
   UT_ASSERT_EQ_UINT(0xFF0000, rgb(10, 10));
-  Sleep(50); /* let the watcher settle before the save */
+  os_sleep_ms(50); /* let the watcher settle before the save */
   char css[512];
   snprintf(css, sizeof css, "%s#box { background: rgb(255, 255, 0) }\n",
            k_css);
   write_file("app.css", css);
   int seen = 0;
   for (int i = 0; i < 200 && !seen; ++i) {
-    Sleep(10);
+    os_sleep_ms(10);
     frame();
     seen = rgb(10, 10) == 0xFFFF00;
   }
@@ -203,8 +178,8 @@ UT_TEST(saved_files_reload_and_redraw) {
   teardown();
 }
 
-static DWORD WINAPI invalidate_later(LPVOID ud) {
-  Sleep(10);
+static OS_THREAD_FN(invalidate_later, ud) {
+  os_sleep_ms(10);
   ui_app_invalidate(ud);
   return 0;
 }
@@ -214,10 +189,9 @@ UT_TEST(invalidate_from_another_thread_draws_a_frame) {
   frame();
   ui *u = ui_app_ui(app);
   dom_set_text(dom_get_by_id(ui_document(u), "g"), "x", 1);
-  HANDLE t = CreateThread(NULL, 0, invalidate_later, app, 0, NULL);
-  UT_ASSERT_NOT_NULL(t);
-  WaitForSingleObject(t, INFINITE);
-  CloseHandle(t);
+  os_thread t;
+  UT_ASSERT(os_thread_start(&t, invalidate_later, app));
+  os_thread_join(t);
   frame();
   ui_app_stats s;
   ui_app_get_stats(app, &s);
@@ -281,11 +255,11 @@ UT_TEST(saved_images_reload) {
   setup_page(1, k_img_html, picture_files);
   frame();
   UT_ASSERT_EQ_UINT(0xFF0000, rgb(5, 120));
-  Sleep(50);
+  os_sleep_ms(50);
   write_bmp("pic.bmp", 2, 4, 0x00FF00, 0x00FF00); /* a new size too */
   int seen = 0;
   for (int i = 0; i < 200 && !seen; ++i) {
-    Sleep(10);
+    os_sleep_ms(10);
     frame();
     seen = rgb(5, 120) == 0x00FF00;
   }

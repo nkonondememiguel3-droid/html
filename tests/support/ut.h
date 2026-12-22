@@ -5,7 +5,8 @@
  * debug heap snapshots the heap before and after the test, and any block
  * still allocated afterwards fails the test and is dumped with its allocation
  * number (use _CrtSetBreakAlloc(n) to break on it). Under AddressSanitizer
- * the sanitizer reports memory errors instead.
+ * the sanitizer reports memory errors instead, and on Linux its leak checker
+ * runs after every test.
  *
  * Usage:
  *   UT_TEST(adds_numbers) { UT_ASSERT_EQ_INT(4, 2 + 2); }
@@ -34,6 +35,10 @@ typedef struct ut_case {
 /* Runs every case; returns 0 when all pass, 1 otherwise (CTest exit code). */
 int ut_run(const char *suite, const ut_case *cases, size_t count);
 
+/* What a test program returns when nothing in it can run here; CTest then
+ * lists it as skipped. */
+#define UT_SKIP_CODE 77
+
 /* Optional: called after every test, including failed ones (a failed
  * assertion skips the rest of the test body), before the leak check. Use
  * it to free shared fixtures so one failure cannot leak into the next
@@ -41,9 +46,9 @@ int ut_run(const char *suite, const ut_case *cases, size_t count);
 void ut_set_teardown(ut_fn fn);
 
 /* Internal: record a failure and abort the current test. */
-void ut_fail(const char *file, int line, const char *fmt, ...);
+_Noreturn void ut_fail(const char *file, int line, const char *fmt, ...);
 /* Internal: mark the current test as skipped and abort it. */
-void ut_skip(const char *file, int line, const char *reason);
+_Noreturn void ut_skip(const char *file, int line, const char *reason);
 
 #define UT_ASSERT(cond)                                                        \
   do {                                                                         \

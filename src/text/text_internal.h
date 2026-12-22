@@ -66,6 +66,7 @@ typedef struct face_rec {
   int index;      /* face index inside the file (.ttc) */
   char *family;   /* typographic family name, UTF-8 */
   uint16_t weight;
+  uint8_t width;  /* 1 (ultra-condensed) .. 5 (normal) .. 9 */
   uint8_t italic, fixed;
   FT_Face ft;     /* main-thread FreeType face */
   hb_font_t *hb;  /* scaled to font units */
@@ -81,7 +82,7 @@ typedef struct chain {
 } chain;
 
 typedef struct sys_font {
-  char *name; /* lower-case registry name, " (TrueType)" stripped */
+  char *name; /* lower case; see fonts_sys_matches */
   char *path;
 } sys_font;
 
@@ -94,7 +95,8 @@ typedef struct font_db {
   chain *chains;
   uint32_t nchains, capchains;
   sys_font *sys;
-  uint32_t nsys;
+  uint32_t nsys, capsys;
+  void *sys_ctx; /* the system backend's own state */
   char **searched; /* system families already looked up */
   uint32_t nsearched, capsearched;
   int use_system;
@@ -116,6 +118,22 @@ const chain *fonts_chain(font_db *db, FT_Library lib, const char *families,
 uint32_t fonts_face_for(font_db *db, FT_Library lib, const chain *c,
                         uint32_t cp, uint16_t weight, int italic);
 int fonts_has_glyph(const face_rec *f, uint32_t cp);
+/* Adds a file to the catalogue of system fonts (copies both strings). */
+void fonts_sys_add(font_db *db, const char *name, const char *path);
+
+/* --- the system's fonts (text_sysfonts_*.c) ------------------------------ */
+
+/* Lists the installed fonts with fonts_sys_add. */
+void fonts_sys_open(font_db *db);
+void fonts_sys_close(font_db *db);
+/* Could the catalogue entry `name` be a face of `family`? */
+int fonts_sys_matches(const char *name, const char *family);
+/* The installed family a generic name ("serif") or a stand-in is for;
+ * NULL when `name` means itself. Valid until the next call. */
+const char *fonts_sys_alias(font_db *db, const char *name);
+/* The k-th family to try for a character no other font has; NULL ends the
+ * list. Valid until the next call. */
+const char *fonts_sys_fallback(font_db *db, uint32_t k, uint32_t cp);
 
 /* --- atlas (text_atlas.c) ----------------------------------------------- */
 

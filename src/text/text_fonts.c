@@ -2,12 +2,13 @@
  * text_fonts.c - font files, family matching and fallback.
  *
  * Registered fonts (text_add_font_file) are opened at once. System fonts
- * are only catalogued from the registry (name -> file); a file is opened
- * the first time its family is asked for, either directly or while
- * looking for a fallback.
+ * are only catalogued (name -> file) by text_sysfonts_win32.c or
+ * text_sysfonts_fontconfig.c; a file is opened the first time its family
+ * is asked for, either directly or while looking for a fallback.
  */
 #include "ui_mem.h"
 #include "text_internal.h"
+#include "ui_os.h"
 
 #include FT_TRUETYPE_TABLES_H
 #include FT_SFNT_NAMES_H
@@ -17,11 +18,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#include <windows.h>
 
 /* --- small helpers ------------------------------------------------------ */
 
@@ -55,36 +51,43 @@ static int ieq(const char *a, const char *b) {
   return *a == *b;
 }
 
-static char *utf8_from_wide(const wchar_t *w, int n) {
-  int len = WideCharToMultiByte(CP_UTF8, 0, w, n, NULL, 0, NULL, NULL);
-  char *s = ui_mem_malloc((size_t)len + 1);
-  if (s == NULL)
-    return NULL;
-  WideCharToMultiByte(CP_UTF8, 0, w, n, s, len, NULL, NULL);
-  s[len] = '\0';
-  return s;
-}
-
-static int file_exists(const char *path) {
-  wchar_t w[1024];
-  if (MultiByteToWideChar(CP_UTF8, 0, path, -1, w, 1024) == 0)
-    return 0;
-  DWORD a = GetFileAttributesW(w);
-  return a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY);
-}
-
 /* --- reading a face ----------------------------------------------------- */
 
 /* UTF-16BE name record to UTF-8. */
 static char *name_to_utf8(const FT_SfntName *n) {
-  int count = (int)(n->string_len / 2);
-  wchar_t *w = ui_mem_malloc(((size_t)count + 1) * sizeof *w);
-  if (w == NULL)
+  size_t count = n->string_len / 2, o = 0;
+  char *s = ui_mem_malloc(count * 3 + 1);
+  if (s == NULL)
     return NULL;
-  for (int i = 0; i < count; ++i)
-    w[i] = (wchar_t)(n->string[2 * i] << 8 | n->string[2 * i + 1]);
-  char *s = utf8_from_wide(w, count);
-  ui_mem_free(w);
+  for (size_t i = 0; i < count; ++i) {
+    uint32_t c = (uint32_t)n->string[2 * i] << 8 | n->string[2 * i + 1];
+    if (c >= 0xD800 && c <= 0xDBFF && i + 1 < count) {
+      uint32_t lo =
+          (uint32_t)n->string[2 * i + 2] << 8 | n->string[2 * i + 3];
+      if (lo >= 0xDC00 && lo <= 0xDFFF) {
+        c = 0x10000 + ((c - 0xD800) << 10) + (lo - 0xDC00);
+        ++i;
+      }
+    }
+    if (c >= 0xD800 && c <= 0xDFFF)
+      c = 0xFFFD;
+    if (c < 0x80) {
+      s[o++] = (char)c;
+    } else if (c < 0x800) {
+      s[o++] = (char)(0xC0 | c >> 6);
+      s[o++] = (char)(0x80 | (c & 0x3F));
+    } else if (c < 0x10000) {
+      s[o++] = (char)(0xE0 | c >> 12);
+      s[o++] = (char)(0x80 | (c >> 6 & 0x3F));
+      s[o++] = (char)(0x80 | (c & 0x3F));
+    } else { /* two units, so up to 6 bytes of room */
+      s[o++] = (char)(0xF0 | c >> 18);
+      s[o++] = (char)(0x80 | (c >> 12 & 0x3F));
+      s[o++] = (char)(0x80 | (c >> 6 & 0x3F));
+      s[o++] = (char)(0x80 | (c & 0x3F));
+    }
+  }
+  s[o] = '\0';
   return s;
 }
 
@@ -126,9 +129,12 @@ static void read_style(face_rec *f) {
   const TT_OS2 *os2 = FT_Get_Sfnt_Table(ft, FT_SFNT_OS2);
   f->weight = (ft->style_flags & FT_STYLE_FLAG_BOLD) ? 700 : 400;
   f->italic = (ft->style_flags & FT_STYLE_FLAG_ITALIC) != 0;
+  f->width = 5;
   if (os2 != NULL && os2->version != 0xFFFF) {
     if (os2->usWeightClass >= 1 && os2->usWeightClass <= 1000)
       f->weight = os2->usWeightClass;
+    if (os2->usWidthClass >= 1 && os2->usWidthClass <= 9)
+      f->width = (uint8_t)os2->usWidthClass;
     if (os2->fsSelection & (1 | 512)) /* italic or oblique */
       f->italic = 1;
   }
@@ -151,7 +157,7 @@ text_status fonts_add_file(font_db *db, FT_Library lib, const char *path,
   for (uint32_t i = 0; i < db->nfiles; ++i)
     if (strcmp(db->files[i].path, path) == 0)
       return TEXT_OK; /* already loaded */
-  if (!file_exists(path))
+  if (!os_file_exists(path))
     return TEXT_ERR_IO;
   hb_blob_t *blob = hb_blob_create_from_file_or_fail(path);
   if (blob == NULL)
@@ -220,52 +226,23 @@ text_status fonts_add_file(font_db *db, FT_Library lib, const char *path,
 
 /* --- system catalogue --------------------------------------------------- */
 
-static void catalogue_key(font_db *db, HKEY root, const wchar_t *fonts_dir) {
-  HKEY key;
-  if (RegOpenKeyExW(root,
-                    L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Fonts",
-                    0, KEY_READ, &key) != ERROR_SUCCESS)
+void fonts_sys_add(font_db *db, const char *name, const char *path) {
+  if (!grow((void **)&db->sys, &db->capsys, db->nsys + 1, sizeof *db->sys))
     return;
-  uint32_t cap = db->nsys;
-  for (DWORD i = 0;; ++i) {
-    wchar_t name[512], value[1024];
-    DWORD nlen = 512, vbytes = sizeof value, type;
-    LONG r = RegEnumValueW(key, i, name, &nlen, NULL, &type, (BYTE *)value,
-                           &vbytes);
-    if (r == ERROR_NO_MORE_ITEMS)
-      break;
-    if (r != ERROR_SUCCESS || type != REG_SZ)
-      continue;
-    value[vbytes / sizeof(wchar_t) < 1024 ? vbytes / sizeof(wchar_t) : 1023] =
-        0;
-    wchar_t full[1300];
-    if (wcschr(value, L'\\') != NULL)
-      wcsncpy(full, value, 1299);
-    else
-      _snwprintf(full, 1299, L"%ls\\%ls", fonts_dir, value);
-    full[1299] = 0;
-    /* "Segoe UI Bold (TrueType)" -> "segoe ui bold" */
-    wchar_t *paren = wcsstr(name, L" (");
-    if (paren != NULL)
-      *paren = 0;
-    char *n8 = utf8_from_wide(name, -1);
-    char *p8 = utf8_from_wide(full, -1);
-    if (n8 == NULL || p8 == NULL ||
-        !grow((void **)&db->sys, &cap, db->nsys + 1, sizeof *db->sys)) {
-      ui_mem_free(n8);
-      ui_mem_free(p8);
-      continue;
-    }
-    for (char *c = n8; *c; ++c)
-      *c = (char)tolower((unsigned char)*c);
-    db->sys[db->nsys].name = n8;
-    db->sys[db->nsys].path = p8;
-    ++db->nsys;
+  char *n = dup_str(name, strlen(name)), *p = dup_str(path, strlen(path));
+  if (n == NULL || p == NULL) {
+    ui_mem_free(n);
+    ui_mem_free(p);
+    return;
   }
-  RegCloseKey(key);
+  for (char *c = n; *c; ++c)
+    *c = (char)tolower((unsigned char)*c);
+  db->sys[db->nsys].name = n;
+  db->sys[db->nsys].path = p;
+  ++db->nsys;
 }
 
-/* Opens every system file whose registry name could hold `family`. */
+/* Opens every system file whose catalogue name could hold `family`. */
 static void load_system_family(font_db *db, FT_Library lib,
                                const char *family) {
   if (!db->use_system)
@@ -280,41 +257,23 @@ static void load_system_family(font_db *db, FT_Library lib,
     return;
   }
   db->searched[db->nsearched++] = copy;
-  size_t fl = strlen(family);
-  for (uint32_t i = 0; i < db->nsys; ++i) {
-    const char *n = db->sys[i].name;
-    /* "cambria & cambria math": try each part */
-    for (const char *part = n; part != NULL;) {
-      if (_strnicmp(part, family, fl) == 0 &&
-          (part[fl] == '\0' || part[fl] == ' ')) {
-        fonts_add_file(db, lib, db->sys[i].path, 0);
-        break;
-      }
-      part = strstr(part, " & ");
-      if (part != NULL)
-        part += 3;
-    }
-  }
+  for (uint32_t i = 0; i < db->nsys; ++i)
+    if (fonts_sys_matches(db->sys[i].name, family))
+      fonts_add_file(db, lib, db->sys[i].path, 0);
 }
 
 text_status fonts_init(font_db *db, FT_Library lib, int use_system) {
   (void)lib;
   memset(db, 0, sizeof *db);
   db->use_system = use_system;
-  if (use_system) {
-    wchar_t windir[MAX_PATH], dir[MAX_PATH + 8];
-    UINT n = GetWindowsDirectoryW(windir, MAX_PATH);
-    if (n == 0 || n >= MAX_PATH)
-      wcscpy(windir, L"C:\\Windows");
-    _snwprintf(dir, MAX_PATH + 7, L"%ls\\Fonts", windir);
-    dir[MAX_PATH + 7] = 0;
-    catalogue_key(db, HKEY_LOCAL_MACHINE, dir);
-    catalogue_key(db, HKEY_CURRENT_USER, dir);
-  }
+  if (use_system)
+    fonts_sys_open(db);
   return TEXT_OK;
 }
 
 void fonts_free(font_db *db) {
+  if (db->use_system)
+    fonts_sys_close(db);
   for (uint32_t i = 0; i < db->nfaces; ++i) {
     hb_font_destroy(db->faces[i].hb);
     FT_Done_Face(db->faces[i].ft);
@@ -368,17 +327,19 @@ static int weight_rank(uint16_t want, uint16_t w) {
   return 2000 + (want - w);
 }
 
-/* Best face of `family` for the style; UINT32_MAX if none is loaded. */
-static uint32_t best_in_family(const font_db *db, const char *family,
-                               uint16_t weight, int italic) {
+/* Best face of `family` for the style, among those with a glyph for `cp`
+ * unless that is 0; UINT32_MAX if there is none. */
+static uint32_t best_with_glyph(const font_db *db, const char *family,
+                                uint16_t weight, int italic, uint32_t cp) {
   uint32_t best = UINT32_MAX;
   int best_score = 1 << 30;
   for (uint32_t i = 0; i < db->nfaces; ++i) {
     const face_rec *f = &db->faces[i];
-    if (!ieq(f->family, family))
+    if (!ieq(f->family, family) || (cp != 0 && !fonts_has_glyph(f, cp)))
       continue;
     int score = weight_rank(weight, f->weight) +
-                ((f->italic != 0) != (italic != 0) ? 100000 : 0);
+                ((f->italic != 0) != (italic != 0) ? 100000 : 0) +
+                (f->width > 5 ? f->width - 5 : 5 - f->width) * 1000000;
     if (score < best_score) {
       best_score = score;
       best = i;
@@ -387,19 +348,21 @@ static uint32_t best_in_family(const font_db *db, const char *family,
   return best;
 }
 
-static const char *const k_fallback[] = {
-    "Segoe UI",       "Arial",           "Segoe UI Symbol",
-    "Segoe UI Emoji", "Microsoft YaHei", "Yu Gothic",
-    "Malgun Gothic",  "Nirmala UI",      "Leelawadee UI",
-    "Ebrima",         "Gadugi",          "Microsoft Himalaya",
-    "Mongolian Baiti", "Segoe UI Historic", "Microsoft JhengHei",
-    "SimSun",         "Tahoma",          "Segoe UI Variable"};
+/* Best face of `family` for the style; UINT32_MAX if none is loaded. */
+static uint32_t best_in_family(const font_db *db, const char *family,
+                               uint16_t weight, int italic) {
+  return best_with_glyph(db, family, weight, italic, 0);
+}
 
+/* `needle` in lower case. */
 static int contains_ci(const char *hay, const char *needle) {
-  size_t n = strlen(needle);
-  for (; *hay; ++hay)
-    if (_strnicmp(hay, needle, n) == 0)
+  for (; *hay; ++hay) {
+    size_t i = 0;
+    while (needle[i] && tolower((unsigned char)hay[i]) == needle[i])
+      ++i;
+    if (needle[i] == '\0')
       return 1;
+  }
   return 0;
 }
 
@@ -424,22 +387,9 @@ static uint32_t generic_from_loaded(const font_db *db, const char *generic,
   return UINT32_MAX;
 }
 
-static const char *system_generic(const char *g) {
-  static const char *const map[][2] = {
-      {"serif", "Times New Roman"}, {"sans-serif", "Arial"},
-      {"monospace", "Consolas"},    {"cursive", "Comic Sans MS"},
-      {"fantasy", "Impact"},        {"system-ui", "Segoe UI"},
-      {"ui-sans-serif", "Segoe UI"}, {"ui-monospace", "Consolas"},
-      {"ui-serif", "Times New Roman"}};
-  for (size_t i = 0; i < sizeof map / sizeof map[0]; ++i)
-    if (ieq(g, map[i][0]))
-      return map[i][1];
-  return NULL;
-}
-
 static uint32_t resolve_family(font_db *db, FT_Library lib, const char *name,
                                uint16_t weight, int italic) {
-  const char *sys = db->use_system ? system_generic(name) : NULL;
+  const char *sys = db->use_system ? fonts_sys_alias(db, name) : NULL;
   if (sys != NULL) {
     load_system_family(db, lib, sys);
     uint32_t f = best_in_family(db, sys, weight, italic);
@@ -588,19 +538,15 @@ uint32_t fonts_face_for(font_db *db, FT_Library lib, const chain *c,
   uint32_t found = UINT32_MAX;
   /* Registered fonts, best style of each family, in the order added. */
   for (uint32_t i = 0; i < db->registered && found == UINT32_MAX; ++i) {
-    uint32_t f = best_in_family(db, db->faces[i].family, weight, italic);
-    if (f != UINT32_MAX && fonts_has_glyph(&db->faces[f], cp))
-      found = f;
-    else if (fonts_has_glyph(&db->faces[i], cp))
-      found = i;
+    found = best_with_glyph(db, db->faces[i].family, weight, italic, cp);
   }
-  for (size_t k = 0; found == UINT32_MAX && db->use_system &&
-                     k < sizeof k_fallback / sizeof k_fallback[0];
+  const char *family;
+  for (uint32_t k = 0; found == UINT32_MAX && db->use_system &&
+                       (family = fonts_sys_fallback(db, k, cp)) != NULL;
        ++k) {
-    load_system_family(db, lib, k_fallback[k]);
-    uint32_t f = best_in_family(db, k_fallback[k], weight, italic);
-    if (f != UINT32_MAX && fonts_has_glyph(&db->faces[f], cp))
-      found = f;
+    load_system_family(db, lib, family);
+    /* the italic of a family may lack scripts its upright has */
+    found = best_with_glyph(db, family, weight, italic, cp);
   }
   if (found == UINT32_MAX)
     found = c->faces[0];

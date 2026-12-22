@@ -16,6 +16,19 @@
 #define UT_CRT_LEAK_CHECK 0
 #endif
 
+/* LeakSanitizer plays the CRT debug heap's part on Linux. */
+#if defined(__has_feature)
+#if __has_feature(address_sanitizer) && !defined(__SANITIZE_ADDRESS__)
+#define __SANITIZE_ADDRESS__ 1 /* clang */
+#endif
+#endif
+#if defined(__SANITIZE_ADDRESS__) && defined(__linux__)
+#define UT_LSAN 1
+#include <sanitizer/lsan_interface.h>
+#else
+#define UT_LSAN 0
+#endif
+
 typedef enum { UT_PASS, UT_FAILED, UT_SKIPPED } ut_result;
 
 static jmp_buf ut_jump;
@@ -27,7 +40,7 @@ int ut_str_eq_(const char *a, const char *b) {
   return strcmp(a, b) == 0;
 }
 
-void ut_fail(const char *file, int line, const char *fmt, ...) {
+_Noreturn void ut_fail(const char *file, int line, const char *fmt, ...) {
   va_list ap;
   fprintf(stderr, "    %s(%d): ", file, line);
   va_start(ap, fmt);
@@ -38,7 +51,7 @@ void ut_fail(const char *file, int line, const char *fmt, ...) {
   longjmp(ut_jump, 1);
 }
 
-void ut_skip(const char *file, int line, const char *reason) {
+_Noreturn void ut_skip(const char *file, int line, const char *reason) {
   fprintf(stderr, "    %s(%d): skipped: %s\n", file, line, reason);
   ut_current = UT_SKIPPED;
   longjmp(ut_jump, 1);
@@ -74,7 +87,7 @@ static ut_fn ut_teardown_fn;
 void ut_set_teardown(ut_fn fn) { ut_teardown_fn = fn; }
 
 int ut_run(const char *suite, const ut_case *cases, size_t count) {
-  size_t passed = 0, failed = 0, skipped = 0;
+  volatile size_t passed = 0, failed = 0, skipped = 0; /* kept by longjmp */
   ut_setup_crt();
   printf("[suite] %s (%zu tests)\n", suite, count);
 
@@ -107,6 +120,12 @@ int ut_run(const char *suite, const ut_case *cases, size_t count) {
         fprintf(stderr, "    memory leak detected in %s:\n", cases[i].name);
         _CrtMemDumpStatistics(&diff);
         _CrtMemDumpAllObjectsSince(&before);
+        ut_current = UT_FAILED;
+      }
+#endif
+#if UT_LSAN
+      if (__lsan_do_recoverable_leak_check() != 0) {
+        fprintf(stderr, "    memory leak detected in %s\n", cases[i].name);
         ut_current = UT_FAILED;
       }
 #endif

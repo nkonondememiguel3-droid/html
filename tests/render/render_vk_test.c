@@ -1,14 +1,16 @@
 /*
- * Integration tests: the renderer on a real Win32 window and GPU, with the
+ * Integration tests: the renderer on a real window and GPU, with the
  * Khronos validation layer on. Every test asserts that validation reported
  * no errors and no warnings. Tests skip (not fail) on machines without a
  * Vulkan 1.3 device.
  */
 #include "plat.h"
 #include "render.h"
+#include "ui_os.h"
 #include "ut.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 typedef struct {
@@ -54,9 +56,26 @@ static void pump(plat_window *w) {
   }
 }
 
+/* X11 changes a window when the window manager gets to it: pumps until the
+ * window has `width` (0 while minimized), or for 2 s. */
+static void pump_until_width(plat_window *w, int32_t width) {
+  for (int i = 0; i < 200; ++i) {
+    int32_t now, h;
+    pump(w);
+    plat_window_size(w, &now, &h);
+    if (now == width)
+      return;
+    os_sleep_ms(10);
+  }
+}
+
 /* Creates a window and renderer; skips the test if no usable GPU. */
 static void setup(fixture *f, int32_t w, int32_t h, int visible) {
   memset(f, 0, sizeof *f);
+#ifndef _WIN32
+  if (getenv("DISPLAY") == NULL)
+    UT_SKIP("no display");
+#endif
   plat_window_desc wd = {0};
   wd.title = "render test";
   wd.width = w;
@@ -94,6 +113,7 @@ static void assert_validation_clean(fixture *f) {
   UT_ASSERT_MSG(f->log.errors == 0 && f->log.warnings == 0,
                 "validation: %d errors, %d warnings; first: %s", f->log.errors,
                 f->log.warnings, f->log.first);
+  UT_ASSERT_MSG(s.validation_enabled, "the validation layer is not installed");
   UT_ASSERT_EQ_UINT(0, s.validation_errors);
 }
 
@@ -167,6 +187,7 @@ UT_TEST(resize_recreates_swapchain) {
   for (size_t i = 0; i < sizeof sizes / sizeof sizes[0]; ++i) {
     UT_ASSERT_EQ_INT(PLAT_OK,
                      plat_window_set_size(f.window, sizes[i][0], sizes[i][1]));
+    pump_until_width(f.window, sizes[i][0]);
     render_notify_resize(f.r);
     for (int k = 0; k < 3; ++k)
       UT_ASSERT(frame(&f));
@@ -187,6 +208,7 @@ UT_TEST(resize_without_notification_is_detected) {
   setup(&f, 300, 200, 1);
   UT_ASSERT(frame(&f));
   UT_ASSERT_EQ_INT(PLAT_OK, plat_window_set_size(f.window, 410, 310));
+  pump_until_width(f.window, 410);
   for (int k = 0; k < 3; ++k)
     frame(&f);
   render_stats s;
@@ -203,7 +225,11 @@ UT_TEST(minimized_window_skips_frames) {
   UT_ASSERT(frame(&f));
   UT_ASSERT_EQ_INT(PLAT_OK,
                    plat_window_set_state(f.window, PLAT_WINDOW_MINIMIZED));
-  pump(f.window);
+  pump_until_width(f.window, 0);
+  if (plat_window_get_state(f.window) != PLAT_WINDOW_MINIMIZED) {
+    teardown(&f);
+    UT_SKIP("nothing here minimizes windows");
+  }
   UT_ASSERT_EQ_INT(0, frame(&f));
   UT_ASSERT_EQ_INT(0, frame(&f));
   render_stats s;
@@ -211,7 +237,7 @@ UT_TEST(minimized_window_skips_frames) {
   UT_ASSERT_EQ_UINT(2, s.frames_skipped);
   UT_ASSERT_EQ_INT(PLAT_OK,
                    plat_window_set_state(f.window, PLAT_WINDOW_NORMAL));
-  pump(f.window);
+  pump_until_width(f.window, 300);
   UT_ASSERT(frame(&f));
   render_get_stats(f.r, &s);
   UT_ASSERT_EQ_UINT(300, s.width);

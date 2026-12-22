@@ -1,9 +1,10 @@
 /*
  * htmlui.h - the header an application or a language binding includes.
  *
- * The library ships as one DLL (htmlui.dll) with this ABI, frozen at
- * version 1: what these headers declare keeps its names, signatures,
- * struct layouts and enum values for every 1.x release. New functions
+ * The library ships as one DLL (htmlui.dll; libhtmlui.so on Linux) with
+ * this ABI, frozen at version 1: what these headers declare keeps its
+ * names, signatures, struct layouts and enum values for every 1.x release.
+ * New functions
  * may be added in a minor release; anything else is a new major version.
  * Check htmlui_version() against HTMLUI_VERSION_MAJOR at startup.
  *

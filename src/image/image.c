@@ -23,15 +23,12 @@
 #include "stb_image.h"
 #include "webp/decode.h"
 
+#include "ui_os.h" /* after jpeglib.h: both define basic types */
+
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#include <windows.h>
 
 /* --- decoding --------------------------------------------------------------- */
 
@@ -244,44 +241,20 @@ image_status image_decode(const void *data, size_t size, image *out) {
   return decode_stb(data, size, out);
 }
 
-static wchar_t *widen(const char *utf8) {
-  int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, utf8, -1, NULL,
-                              0);
-  if (n <= 0)
-    return NULL;
-  wchar_t *w = ui_mem_malloc((size_t)n * sizeof *w);
-  if (w != NULL)
-    MultiByteToWideChar(CP_UTF8, 0, utf8, -1, w, n);
-  return w;
-}
-
 image_status image_load_file(const char *path, image *out) {
   if (out != NULL)
     memset(out, 0, sizeof *out);
   if (path == NULL || out == NULL)
     return IMAGE_ERR_INVALID_ARG;
-  wchar_t *wpath = widen(path);
-  if (wpath == NULL)
-    return IMAGE_ERR_IO;
-  HANDLE f = CreateFileW(wpath, GENERIC_READ,
-                         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                         NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-  ui_mem_free(wpath);
-  if (f == INVALID_HANDLE_VALUE)
-    return IMAGE_ERR_IO;
-  LARGE_INTEGER size;
-  image_status st = IMAGE_ERR_IO;
-  if (GetFileSizeEx(f, &size) && size.QuadPart > 0 &&
-      size.QuadPart < INT_MAX) {
-    DWORD n = (DWORD)size.QuadPart, got = 0;
-    void *buf = ui_mem_malloc(n);
-    if (buf == NULL)
-      st = IMAGE_ERR_NOMEM;
-    else if (ReadFile(f, buf, n, &got, NULL) && got == n)
-      st = image_decode(buf, n, out);
+  char *buf;
+  size_t n;
+  os_file_status fs = os_read_file(path, INT_MAX, &buf, &n);
+  if (fs != OS_FILE_OK || n == 0) {
     ui_mem_free(buf);
+    return fs == OS_FILE_NOMEM ? IMAGE_ERR_NOMEM : IMAGE_ERR_IO;
   }
-  CloseHandle(f);
+  image_status st = image_decode(buf, n, out);
+  ui_mem_free(buf);
   return st;
 }
 
@@ -339,9 +312,9 @@ image_status image_fit(image *img, uint32_t max_side) {
           ++n;
         }
       uint8_t *q = &dst[((size_t)y * nw + x) * 4];
-      q[0] = a ? (uint8_t)((r + a / 2) / a) : 0;
-      q[1] = a ? (uint8_t)((g + a / 2) / a) : 0;
-      q[2] = a ? (uint8_t)((b + a / 2) / a) : 0;
+      q[0] = (uint8_t)(a ? (r + a / 2) / a : 0);
+      q[1] = (uint8_t)(a ? (g + a / 2) / a : 0);
+      q[2] = (uint8_t)(a ? (b + a / 2) / a : 0);
       q[3] = (uint8_t)((a + n / 2) / n);
     }
   }

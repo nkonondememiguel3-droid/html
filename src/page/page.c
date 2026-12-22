@@ -1,13 +1,9 @@
 /*
  * page.c - files, reloading and bindings of a page.
  */
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
 #include "ui_mem.h"
 #include "page.h"
-
-#include <windows.h>
+#include "ui_os.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -65,7 +61,7 @@ static char *dup_n(const char *s, size_t n) {
   return d;
 }
 
-static char *dup(const char *s) { return dup_n(s, strlen(s)); }
+static char *dup_str(const char *s) { return dup_n(s, strlen(s)); }
 
 static void say(const page *p, const char *file, unsigned line, unsigned col,
                 const char *msg) {
@@ -75,64 +71,27 @@ static void say(const page *p, const char *file, unsigned line, unsigned col,
     fprintf(stderr, "%s:%u:%u: %s\n", file, line, col, msg);
 }
 
-/* Normalizes a relative path for comparison: '/' separators, no "./"
- * prefixes, lower-case ASCII (Windows file names ignore case). */
-static void norm(const char *in, char *out, size_t cap) {
-  size_t o = 0;
-  while (in[0] == '.' && (in[1] == '/' || in[1] == '\\'))
-    in += 2;
-  for (; *in && o + 1 < cap; ++in) {
-    char c = *in == '\\' ? '/' : *in;
-    if (c >= 'A' && c <= 'Z')
-      c = (char)(c - 'A' + 'a');
-    out[o++] = c;
-  }
-  out[o] = '\0';
-}
-
 static int same_path(const char *a, const char *b) {
-  char x[MAX_PATH * 3], y[MAX_PATH * 3];
-  norm(a, x, sizeof x);
-  norm(b, y, sizeof y);
+  char x[OS_PATH_MAX], y[OS_PATH_MAX];
+  os_path_key(a, x, sizeof x);
+  os_path_key(b, y, sizeof y);
   return strcmp(x, y) == 0;
 }
 
 /* Reads a file whole; retries briefly because an editor may still hold
  * it while saving. */
 static char *read_file(const page *p, const char *rel, size_t *len) {
-  char path[MAX_PATH * 3];
+  char path[OS_PATH_MAX];
   snprintf(path, sizeof path, "%s/%s", p->folder, rel);
-  wchar_t wpath[MAX_PATH * 2];
-  if (MultiByteToWideChar(CP_UTF8, 0, path, -1, wpath,
-                          (int)(sizeof wpath / sizeof wpath[0])) <= 0)
-    return NULL;
   for (int attempt = 0; attempt < 10; ++attempt) {
     if (attempt > 0)
-      Sleep(10);
-    HANDLE h = CreateFileW(wpath, GENERIC_READ,
-                           FILE_SHARE_READ | FILE_SHARE_WRITE |
-                               FILE_SHARE_DELETE,
-                           NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (h == INVALID_HANDLE_VALUE) {
-      DWORD e = GetLastError();
-      if (e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND)
-        return NULL;
-      continue; /* sharing violation and the like: try again */
-    }
-    LARGE_INTEGER size;
-    char *buf = NULL;
-    DWORD got = 0;
-    if (GetFileSizeEx(h, &size) && size.QuadPart < 256 * 1024 * 1024 &&
-        (buf = ui_mem_malloc((size_t)size.QuadPart + 1)) != NULL &&
-        ReadFile(h, buf, (DWORD)size.QuadPart, &got, NULL) &&
-        got == (DWORD)size.QuadPart) {
-      CloseHandle(h);
-      buf[got] = '\0';
-      *len = got;
+      os_sleep_ms(10);
+    char *buf;
+    os_file_status st = os_read_file(path, 256 * 1024 * 1024, &buf, len);
+    if (st == OS_FILE_OK)
       return buf;
-    }
-    ui_mem_free(buf);
-    CloseHandle(h);
+    if (st == OS_FILE_NOT_FOUND)
+      return NULL;
   }
   return NULL;
 }
@@ -168,7 +127,7 @@ static int has_token(const char *s, size_t len, const char *word) {
     size_t b = i;
     while (i < len && s[i] != ' ' && s[i] != '\t' && s[i] != '\n')
       ++i;
-    if (i - b == wl && _strnicmp(s + b, word, wl) == 0)
+    if (i - b == wl && os_strnicmp(s + b, word, wl) == 0)
       return 1;
   }
   return 0;
@@ -206,7 +165,7 @@ static page_status gen_build(page *p, gen *g, const char *html, size_t len) {
   for (dom_node *n = root; n != NULL; n = dom_next_in_tree(root, n)) {
     size_t tl = 0, rl = 0, hl = 0;
     const char *tag = dom_type(n) == DOM_NODE_ELEMENT ? dom_tag(n, &tl) : NULL;
-    if (tag == NULL || tl != 4 || _strnicmp(tag, "link", 4) != 0)
+    if (tag == NULL || tl != 4 || os_strnicmp(tag, "link", 4) != 0)
       continue;
     const char *rel = dom_attr(n, "rel", &rl);
     const char *href = dom_attr(n, "href", &hl);
@@ -345,8 +304,8 @@ page_status page_open(const char *html_path, const page_options *o,
   for (const char *c = html_path; *c; ++c)
     if (*c == '/' || *c == '\\')
       slash = c;
-  p->folder = slash ? dup_n(html_path, (size_t)(slash - html_path)) : dup(".");
-  p->html_name = dup(slash ? slash + 1 : html_path);
+  p->folder = slash ? dup_n(html_path, (size_t)(slash - html_path)) : dup_str(".");
+  p->html_name = dup_str(slash ? slash + 1 : html_path);
   if (p->folder == NULL || p->html_name == NULL) {
     page_close(p);
     return PAGE_ERR_NOMEM;
@@ -398,7 +357,7 @@ page_status page_add_stylesheet(page *p, const char *path) {
   if (ids == NULL)
     return PAGE_ERR_NOMEM;
   p->g.extra_ids = ids;
-  char *copy = dup(path);
+  char *copy = dup_str(path);
   if (copy == NULL)
     return PAGE_ERR_NOMEM;
   int id = load_sheet(p, &p->g, copy);
@@ -425,7 +384,7 @@ page_status page_bind(page *p, const char *selector, page_bind_fn fn,
     return PAGE_ERR_NOMEM;
   p->binds = v;
   binding *b = &p->binds[p->nbinds];
-  b->selector = dup(selector);
+  b->selector = dup_str(selector);
   if (b->selector == NULL)
     return PAGE_ERR_NOMEM;
   b->fn = fn;

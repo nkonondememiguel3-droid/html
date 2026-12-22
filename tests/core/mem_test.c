@@ -1,8 +1,8 @@
 /*
  * mem_test.c - the allocator hook.
  *
- * main installs a counting allocator (on the process heap, so the debug
- * CRT never sees its blocks) before anything else allocates. The
+ * main installs a counting allocator (on a heap where the C runtime's
+ * hooks never see its blocks) before anything else allocates. The
  * pipeline below touches every module and every third-party library:
  * lexbor (HTML, CSS, selectors), FreeType, HarfBuzz, SheenBidi,
  * libunibreak, libpng and zlib, libjpeg-turbo, libwebp and stb_image
@@ -20,20 +20,50 @@
 #include "ui.h"
 #include "ui_arena.h"
 #include "ui_mem.h"
+#include "ui_os.h"
 #include "ut.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
+
+#if defined(__has_feature)
+#if __has_feature(address_sanitizer) && !defined(__SANITIZE_ADDRESS__)
+#define __SANITIZE_ADDRESS__ 1 /* clang */
 #endif
-#include <windows.h>
+#endif
 #if defined(_DEBUG) && !defined(__SANITIZE_ADDRESS__)
 #include <crtdbg.h>
 #define CRT_HOOK 1
 #else
 #define CRT_HOOK 0
+#endif
+#if defined(__GLIBC__) && !defined(__SANITIZE_ADDRESS__)
+#define LIBC_HOOK 1 /* this file replaces malloc itself, below */
+#else
+#define LIBC_HOOK 0
+#endif
+
+/* --- the heap under it --------------------------------------------------- */
+
+#if defined(_WIN32)
+static void *raw_alloc(size_t n) { return HeapAlloc(GetProcessHeap(), 0, n); }
+static void *raw_realloc(void *p, size_t n) {
+  return HeapReAlloc(GetProcessHeap(), 0, p, n);
+}
+static void raw_free(void *p) { HeapFree(GetProcessHeap(), 0, p); }
+#elif LIBC_HOOK
+extern void *__libc_malloc(size_t n);
+extern void *__libc_calloc(size_t n, size_t size);
+extern void *__libc_realloc(void *p, size_t n);
+extern void __libc_free(void *p);
+static void *raw_alloc(size_t n) { return __libc_malloc(n); }
+static void *raw_realloc(void *p, size_t n) { return __libc_realloc(p, n); }
+static void raw_free(void *p) { __libc_free(p); }
+#else
+static void *raw_alloc(size_t n) { return malloc(n); }
+static void *raw_realloc(void *p, size_t n) { return realloc(p, n); }
+static void raw_free(void *p) { free(p); }
 #endif
 
 /* --- the counting allocator --------------------------------------------- */
@@ -51,7 +81,7 @@ static void *count_alloc(void *ud, size_t size) {
     ++g.failed;
     return NULL;
   }
-  void *p = HeapAlloc(GetProcessHeap(), 0, size);
+  void *p = raw_alloc(size);
   if (p != NULL)
     ++g.live;
   return p;
@@ -63,13 +93,13 @@ static void *count_realloc(void *ud, void *p, size_t size) {
     ++g.failed;
     return NULL;
   }
-  return HeapReAlloc(GetProcessHeap(), 0, p, size);
+  return raw_realloc(p, size);
 }
 
 static void count_free(void *ud, void *p) {
   (void)ud;
   --g.live;
-  HeapFree(GetProcessHeap(), 0, p);
+  raw_free(p);
 }
 
 static const ui_allocator counting = {count_alloc, count_realloc,
@@ -86,15 +116,30 @@ static int crt_hook(int type, void *data, size_t size, int use, long req,
     ++g_crt;
   return 1;
 }
+#elif LIBC_HOOK
+static volatile long g_crt;
+void *malloc(size_t n) {
+  os_atomic_add(&g_crt, 1);
+  return __libc_malloc(n);
+}
+void *calloc(size_t n, size_t size) {
+  os_atomic_add(&g_crt, 1);
+  return __libc_calloc(n, size);
+}
+void *realloc(void *p, size_t n) {
+  os_atomic_add(&g_crt, 1);
+  return __libc_realloc(p, n);
+}
+void free(void *p) { __libc_free(p); }
 #endif
 
 /* --- the pipeline -------------------------------------------------------- */
 
-static char dir[MAX_PATH], page_path[MAX_PATH];
+static char dir[OS_PATH_MAX], page_path[OS_PATH_MAX];
 
 static void write_file(const char *name, const char *text) {
-  char path[MAX_PATH];
-  snprintf(path, sizeof path, "%s\\%s", dir, name);
+  char path[OS_PATH_MAX];
+  snprintf(path, sizeof path, "%s/%s", dir, name);
   FILE *f = fopen(path, "wb");
   if (f != NULL) {
     fputs(text, f);
@@ -221,10 +266,14 @@ UT_TEST(everything_allocates_through_the_hook) {
 #if CRT_HOOK
   g_crt = 0;
   _CRT_ALLOC_HOOK old = _CrtSetAllocHook(crt_hook);
+#elif LIBC_HOOK
+  g_crt = 0;
 #endif
   int ok = pipeline(1);
 #if CRT_HOOK
   _CrtSetAllocHook(old);
+#endif
+#if CRT_HOOK || LIBC_HOOK
   UT_ASSERT_EQ_INT(0, g_crt); /* nothing went around the hook */
 #endif
   UT_ASSERT(ok);
@@ -325,16 +374,6 @@ UT_TEST(arena_exhaustion_fails_cleanly) {
   UT_ASSERT(failures > total / 2);
 }
 
-static void remove_dir(void) {
-  const char *names[] = {"index.html", "app.css"};
-  for (size_t i = 0; i < 2; ++i) {
-    char path[MAX_PATH];
-    snprintf(path, sizeof path, "%s\\%s", dir, names[i]);
-    DeleteFileA(path);
-  }
-  RemoveDirectoryA(dir);
-}
-
 int main(void) {
   /* first, before anything can allocate */
   if (ui_set_allocator(&counting) != UI_MEM_OK) {
@@ -342,11 +381,9 @@ int main(void) {
     return 1;
   }
   text_global_init(); /* HarfBuzz's tables, freed at exit */
-  char tmp[MAX_PATH];
-  GetTempPathA(sizeof tmp, tmp);
-  snprintf(dir, sizeof dir, "%sui_mem_%lu", tmp, GetCurrentProcessId());
-  CreateDirectoryA(dir, NULL);
-  snprintf(page_path, sizeof page_path, "%s\\index.html", dir);
+  if (!os_make_temp_dir("ui_mem", dir, sizeof dir))
+    return 1;
+  snprintf(page_path, sizeof page_path, "%s/index.html", dir);
   write_file("index.html",
              "<!doctype html><link rel=stylesheet href=app.css>"
              "<h1 id=t>Hello <b>world</b> \xD7\xA9\xD7\x9C\xD7\x95\xD7\x9D</h1>"
@@ -380,6 +417,6 @@ int main(void) {
   int rc = ut_run("mem", cases, UT_COUNT(cases));
   for (size_t i = 0; i < 3; ++i)
     ui_mem_free(g_files[i].data);
-  remove_dir();
+  os_remove_tree(dir);
   return rc;
 }

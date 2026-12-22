@@ -13,16 +13,12 @@
 #include "ui_images.h"
 #include "render.h"
 #include "text_layout.h"
+#include "ui_os.h"
 #include "watch.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#include <windows.h>
 
 #define DEBOUNCE_MS 30
 #define DEFAULT_W 1000
@@ -44,14 +40,14 @@ struct ui_app {
   int headless;
   int32_t hw, hh; /* headless size */
   float scale;
-  volatile LONG dirty; /* a frame is due; set from any thread */
+  volatile long dirty; /* a frame is due; set from any thread */
   int failed;
   uint64_t frames;
   unsigned reloads;
   int32_t cursor;
 };
 
-static void mark_dirty(ui_app *a) { InterlockedExchange(&a->dirty, 1); }
+static void mark_dirty(ui_app *a) { os_atomic_swap(&a->dirty, 1); }
 
 /* --- callbacks ------------------------------------------------------------ */
 
@@ -102,7 +98,7 @@ static void draw(ui_app *a) {
   physical_size(a, &pw, &ph);
   if (pw <= 0 || ph <= 0 || a->failed)
     return;
-  InterlockedExchange(&a->dirty, 0);
+  os_atomic_swap(&a->dirty, 0);
   if (!a->headless)
     a->scale = (float)plat_window_dpi(a->window) / 96.0f;
   ui_set_scale(a->ui, a->scale);

@@ -71,11 +71,22 @@ conc_status conc_parallel_for(conc_pool *pool, size_t n, size_t grain,
 /* 1 if the calling thread is one of pool's workers. */
 int conc_in_pool(const conc_pool *pool);
 
+/* Room for the system's lock and condition variable (ui_os.h), in
+ * pointers. */
+#ifdef _WIN32
+#define CONC_LOCK_WORDS 1
+#define CONC_COND_WORDS 1
+#else
+#define CONC_LOCK_WORDS 6
+#define CONC_COND_WORDS 6
+#endif
+
 /* --- wait group (zero-initialize, never copy while in use) -------------- */
 
 typedef struct conc_wg {
-  void *opaque_[2];
-  volatile long count_;
+  void *lock_[CONC_LOCK_WORDS];
+  void *cond_[CONC_COND_WORDS];
+  long count_;
 } conc_wg;
 
 void conc_wg_add(conc_wg *wg, long delta);
@@ -86,7 +97,7 @@ conc_status conc_wg_wait_timeout(conc_wg *wg, int timeout_ms);
 /* --- mutex (zero-initialize; not recursive) ----------------------------- */
 
 typedef struct conc_mutex {
-  void *opaque_;
+  void *opaque_[CONC_LOCK_WORDS];
 } conc_mutex;
 
 void conc_mutex_lock(conc_mutex *m);

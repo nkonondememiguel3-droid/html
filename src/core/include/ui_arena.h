@@ -10,7 +10,7 @@
  * builds, scratch of one style pass, one frame. Objects freed one by one
  * (DOM nodes, caches that evict) belong to ui_mem instead.
  *
- * The memory comes from the OS (VirtualAlloc), not from ui_set_allocator.
+ * The memory comes from the OS (VirtualAlloc, mmap), not from ui_set_allocator.
  * Under ASan, memory not handed out (and everything after a reset) is
  * poisoned, so stale pointers into an arena are caught.
  */

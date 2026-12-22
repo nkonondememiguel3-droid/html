@@ -8,7 +8,7 @@
  *   size_t n = watch_take(w, &paths);             // "app.css", "css/a.css"
  *   watch_destroy(w);
  *
- * A thread of its own waits on ReadDirectoryChangesW. Changes are
+ * A thread of its own waits for the system to report changes. They are
  * collected until none has arrived for the debounce delay (an editor's
  * save is often several writes, or a write to a temporary file and a
  * rename), then `notify` is called once, on the watcher thread.

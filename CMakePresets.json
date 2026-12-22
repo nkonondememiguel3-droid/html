@@ -16,12 +16,30 @@
       "displayName": "MSVC with AddressSanitizer",
       "binaryDir": "${sourceDir}/build/msvc-asan",
       "cacheVariables": { "UI_ENABLE_ASAN": "ON" }
+    },
+    {
+      "name": "linux",
+      "displayName": "Linux (Ninja), Debug + Release",
+      "generator": "Ninja Multi-Config",
+      "binaryDir": "${sourceDir}/build/linux",
+      "cacheVariables": { "CMAKE_CONFIGURATION_TYPES": "Debug;Release" },
+      "condition": { "type": "equals", "lhs": "${hostSystemName}", "rhs": "Linux" }
+    },
+    {
+      "name": "linux-asan",
+      "inherits": "linux",
+      "displayName": "Linux with Address, UB and leak sanitizers",
+      "binaryDir": "${sourceDir}/build/linux-asan",
+      "cacheVariables": { "UI_ENABLE_ASAN": "ON" }
     }
   ],
   "buildPresets": [
     { "name": "debug", "configurePreset": "msvc", "configuration": "Debug" },
     { "name": "release", "configurePreset": "msvc", "configuration": "Release" },
-    { "name": "asan", "configurePreset": "msvc-asan", "configuration": "Debug" }
+    { "name": "asan", "configurePreset": "msvc-asan", "configuration": "Debug" },
+    { "name": "linux-debug", "configurePreset": "linux", "configuration": "Debug" },
+    { "name": "linux-release", "configurePreset": "linux", "configuration": "Release" },
+    { "name": "linux-asan", "configurePreset": "linux-asan", "configuration": "Debug" }
   ],
   "testPresets": [
     {
@@ -34,6 +52,18 @@
     },
     {
       "name": "asan", "configurePreset": "msvc-asan", "configuration": "Debug",
+      "output": { "outputOnFailure": true }
+    },
+    {
+      "name": "linux-debug", "configurePreset": "linux", "configuration": "Debug",
+      "output": { "outputOnFailure": true }
+    },
+    {
+      "name": "linux-release", "configurePreset": "linux", "configuration": "Release",
+      "output": { "outputOnFailure": true }
+    },
+    {
+      "name": "linux-asan", "configurePreset": "linux-asan", "configuration": "Debug",
       "output": { "outputOnFailure": true }
     }
   ]

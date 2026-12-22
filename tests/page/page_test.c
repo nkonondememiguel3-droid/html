@@ -2,17 +2,13 @@
  * page_test.c - a page's files on disk, reloaded as they change.
  */
 #include "page.h"
+#include "ui_os.h"
 #include "ut.h"
 
 #include <stdio.h>
 #include <string.h>
 
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#include <windows.h>
-
-static char dir[MAX_PATH];
+static char dir[OS_PATH_MAX];
 static page *pg;
 static char logbuf[4096];
 static int nlogs;
@@ -26,33 +22,17 @@ static void on_log(const char *file, unsigned line, unsigned col,
            col, msg);
 }
 
-static void remove_dir(void) {
-  char pattern[MAX_PATH];
-  snprintf(pattern, sizeof pattern, "%s\\*", dir);
-  WIN32_FIND_DATAA fd;
-  HANDLE h = FindFirstFileA(pattern, &fd);
-  if (h != INVALID_HANDLE_VALUE) {
-    do {
-      char child[MAX_PATH];
-      snprintf(child, sizeof child, "%s\\%s", dir, fd.cFileName);
-      DeleteFileA(child);
-    } while (FindNextFileA(h, &fd));
-    FindClose(h);
-  }
-  RemoveDirectoryA(dir);
-}
-
 static void teardown(void) {
   page_close(pg);
   pg = NULL;
   if (dir[0])
-    remove_dir();
+    os_remove_tree(dir);
   dir[0] = '\0';
 }
 
 static void write_file(const char *name, const char *text) {
-  char path[MAX_PATH];
-  snprintf(path, sizeof path, "%s\\%s", dir, name);
+  char path[OS_PATH_MAX];
+  snprintf(path, sizeof path, "%s/%s", dir, name);
   FILE *f = fopen(path, "wb");
   UT_ASSERT_NOT_NULL(f);
   fputs(text, f);
@@ -61,19 +41,14 @@ static void write_file(const char *name, const char *text) {
 
 static void make_dir(void) {
   teardown();
-  char tmp[MAX_PATH];
-  GetTempPathA(sizeof tmp, tmp);
-  static int serial;
-  snprintf(dir, sizeof dir, "%sui_page_%lu_%d", tmp, GetCurrentProcessId(),
-           ++serial);
-  UT_ASSERT(CreateDirectoryA(dir, NULL));
+  UT_ASSERT(os_make_temp_dir("ui_page", dir, sizeof dir));
   logbuf[0] = '\0';
   nlogs = 0;
 }
 
 static void open_page(void) {
-  char path[MAX_PATH];
-  snprintf(path, sizeof path, "%s\\index.html", dir);
+  char path[OS_PATH_MAX];
+  snprintf(path, sizeof path, "%s/index.html", dir);
   page_options o = {0};
   o.log = on_log;
   UT_ASSERT_EQ_INT(PAGE_OK, page_open(path, &o, &pg));
@@ -109,7 +84,7 @@ UT_TEST(rejects_bad_arguments) {
   page *x = (page *)1;
   UT_ASSERT_EQ_INT(PAGE_ERR_INVALID_ARG, page_open(NULL, NULL, &x));
   UT_ASSERT_NULL(x);
-  UT_ASSERT_EQ_INT(PAGE_ERR_IO, page_open("C:\\no\\such\\page.html", NULL,
+  UT_ASSERT_EQ_INT(PAGE_ERR_IO, page_open("no/such/page.html", NULL,
                                           &x));
   UT_ASSERT_NULL(x);
   page_close(NULL);
@@ -141,7 +116,12 @@ UT_TEST(a_changed_sheet_restyles_in_place) {
   UT_ASSERT(page_document(pg) == before); /* the document was kept */
   /* paths are matched like Windows does: any case, either slash */
   write_file("app.css", "#p { color: #00ff00 }");
+#ifdef _WIN32 /* file names ignore case there, and only there */
   UT_ASSERT_EQ_UINT(PAGE_RELOAD_CSS, page_file_changed(pg, ".\\APP.css"));
+#else
+  UT_ASSERT_EQ_UINT(PAGE_RELOAD_CSS, page_file_changed(pg, "./app.css"));
+  UT_ASSERT_EQ_UINT(0, page_file_changed(pg, "./APP.css"));
+#endif
   update();
   UT_ASSERT(is_rgb(cs("p")->color, 0, 255, 0));
   /* files the page does not use */
@@ -170,9 +150,9 @@ UT_TEST(a_missing_sheet_keeps_the_old_rules) {
   write_file("index.html", k_html);
   write_file("app.css", "#p { color: #ff0000 }");
   open_page();
-  char path[MAX_PATH];
-  snprintf(path, sizeof path, "%s\\app.css", dir);
-  DeleteFileA(path);
+  char path[OS_PATH_MAX];
+  snprintf(path, sizeof path, "%s/app.css", dir);
+  remove(path);
   UT_ASSERT_EQ_UINT(0, page_file_changed(pg, "app.css"));
   update();
   UT_ASSERT(is_rgb(cs("p")->color, 255, 0, 0));
@@ -234,8 +214,8 @@ static void on_reload(page *p, void *ud) {
 UT_TEST(on_reload_runs_before_the_bindings) {
   make_dir();
   write_file("index.html", k_html);
-  char path[MAX_PATH];
-  snprintf(path, sizeof path, "%s\\index.html", dir);
+  char path[OS_PATH_MAX];
+  snprintf(path, sizeof path, "%s/index.html", dir);
   page_options o = {0};
   o.log = on_log;
   o.on_reload = on_reload;
@@ -250,7 +230,7 @@ UT_TEST(on_reload_runs_before_the_bindings) {
   UT_ASSERT_EQ_INT(1, binds_at_reload); /* before re-binding */
   UT_ASSERT_EQ_INT(1, binds);           /* nothing matched afterwards */
   /* a failed reload replaces nothing, so no call */
-  DeleteFileA(path);
+  remove(path);
   UT_ASSERT_EQ_UINT(0, page_file_changed(pg, "index.html"));
   UT_ASSERT_EQ_INT(1, reload_calls);
   teardown();
@@ -281,9 +261,9 @@ UT_TEST(a_broken_html_reload_keeps_the_page) {
   write_file("index.html", k_html);
   write_file("app.css", "#p { color: #ff0000 }");
   open_page();
-  char path[MAX_PATH];
-  snprintf(path, sizeof path, "%s\\index.html", dir);
-  DeleteFileA(path);
+  char path[OS_PATH_MAX];
+  snprintf(path, sizeof path, "%s/index.html", dir);
+  remove(path);
   UT_ASSERT_EQ_UINT(0, page_file_changed(pg, "index.html"));
   update();
   UT_ASSERT(is_rgb(cs("p")->color, 255, 0, 0));

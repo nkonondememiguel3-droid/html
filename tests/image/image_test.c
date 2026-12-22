@@ -4,6 +4,7 @@
 #include "encoders.h"
 #include "image.h"
 #include "ui_mem.h"
+#include "ui_os.h"
 #include "ut.h"
 
 #include <stdio.h>
@@ -229,27 +230,24 @@ UT_TEST(oversized_jpeg_is_refused) {
 }
 
 UT_TEST(loads_files_by_utf8_path) {
-  char path[512];
-  const char *tmp = getenv("TEMP");
-  snprintf(path, sizeof path, "%s\\image_test_\xC3\xA9t\xC3\xA9.png",
-           tmp ? tmp : ".");
-  /* write with the wide API so the accented name is real */
-  FILE *f = NULL;
-  wchar_t wpath[512];
-  size_t n = 0;
-  for (const unsigned char *s = (const unsigned char *)path; *s; ++n) {
-    uint32_t c = *s++;
-    if (c >= 0xC0) {
-      c = (c & 0x1F) << 6 | (*s++ & 0x3F);
-    }
-    wpath[n] = (wchar_t)c;
-  }
-  wpath[n] = 0;
-  UT_ASSERT_EQ_INT(0, _wfopen_s(&f, wpath, L"wb"));
+  char dir[OS_PATH_MAX], path[OS_PATH_MAX];
+  UT_ASSERT(os_make_temp_dir("ui_image", dir, sizeof dir));
+  snprintf(path, sizeof path, "%s/image_test_\xC3\xA9t\xC3\xA9.png", dir);
+#ifdef _WIN32 /* the wide API, so the accented name is real */
+  wchar_t wpath[OS_PATH_MAX];
+  MultiByteToWideChar(CP_UTF8, 0, path, -1, wpath, OS_PATH_MAX);
+  FILE *f = _wfopen(wpath, L"wb");
+#else
+  FILE *f = fopen(path, "wb");
+#endif
+  UT_ASSERT_NOT_NULL(f);
   fwrite(k_png_rgba, 1, sizeof k_png_rgba, f);
   fclose(f);
   image_status st = image_load_file(path, &img);
+#ifdef _WIN32
   _wremove(wpath);
+#endif
+  os_remove_tree(dir);
   UT_ASSERT_EQ_INT(IMAGE_OK, st);
   UT_ASSERT_EQ_UINT(3, img.width);
   image_free(&img);

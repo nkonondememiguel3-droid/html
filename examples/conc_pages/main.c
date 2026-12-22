@@ -17,15 +17,12 @@
 #include "dom.h"
 #include "layout.h"
 #include "style.h"
+#include "ui_os.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#include <windows.h>
+#include <time.h>
 
 static const char k_css[] =
     "body { margin: 0; font-size: 14px; font-family: sans-serif }\n"
@@ -38,10 +35,9 @@ static const char k_css[] =
     ".card p { margin: 0; line-height: 1.4 }\n";
 
 static double now_ms(void) {
-  LARGE_INTEGER f, c;
-  QueryPerformanceFrequency(&f);
-  QueryPerformanceCounter(&c);
-  return (double)c.QuadPart * 1000.0 / (double)f.QuadPart;
+  struct timespec ts;
+  timespec_get(&ts, TIME_UTC);
+  return (double)ts.tv_sec * 1e3 + (double)ts.tv_nsec / 1e6;
 }
 
 /* Page `index` has a different number of cards and words, so the work
@@ -125,15 +121,15 @@ static void worker(void *arg) {
 /* parallel_for: compare the two runs in chunks across the pool. */
 typedef struct compare {
   const float *a, *b;
-  volatile LONG mismatches;
+  volatile long mismatches;
 } compare;
 
 static void compare_range(size_t begin, size_t end, void *arg) {
   compare *c = arg;
-  LONG bad = 0;
+  long bad = 0;
   for (size_t i = begin; i < end; ++i)
     bad += c->a[i] != c->b[i] || c->a[i] < 0;
-  InterlockedAdd(&c->mismatches, bad);
+  os_atomic_add(&c->mismatches, bad);
 }
 
 static int arg_int(int argc, char **argv, const char *name, int fallback) {

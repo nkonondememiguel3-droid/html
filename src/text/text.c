@@ -18,6 +18,7 @@
  */
 #include "ui_mem.h"
 #include "text_internal.h"
+#include "ui_os.h"
 
 #include FT_OUTLINE_H
 #include <linebreak.h>
@@ -25,11 +26,6 @@
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
-
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#include <windows.h>
 
 #define SHAPE_CACHE_MAX_GLYPHS (1u << 20)
 #define SHAPE_CACHE_MAX_TEXT (8u << 20)
@@ -95,12 +91,7 @@ struct text_system {
 
 /* --- process-wide setup ------------------------------------------------- */
 
-static INIT_ONCE g_once = INIT_ONCE_STATIC_INIT;
-
-static BOOL CALLBACK global_init_cb(PINIT_ONCE once, PVOID p, PVOID *ctx) {
-  (void)once;
-  (void)p;
-  (void)ctx;
+static void global_init(void) {
   init_linebreak();
   /* HarfBuzz builds these tables on first use and frees them at exit. */
   hb_language_get_default();
@@ -112,11 +103,16 @@ static BOOL CALLBACK global_init_cb(PINIT_ONCE once, PVOID p, PVOID *ctx) {
   hb_shape(font, buf, NULL, 0);
   hb_buffer_destroy(buf);
   hb_font_destroy(font);
-  return TRUE;
 }
 
 void text_global_init(void) {
-  InitOnceExecuteOnce(&g_once, global_init_cb, NULL, NULL);
+  static os_lock lock; /* zeroed: ready */
+  static int done;
+  os_lock_acquire(&lock);
+  if (!done)
+    global_init();
+  done = 1;
+  os_lock_release(&lock);
 }
 
 /* --- small helpers ------------------------------------------------------ */
@@ -339,14 +335,15 @@ static text_status shape_uncached(text_system *ts, const char *utf8,
     ts->cp[n] = utf8_next(utf8, len, &i);
     ++n;
   }
-  /* faces */
+  /* faces; spaces always from the first font, as layout, which measures
+   * them apart from the words, expects */
   for (size_t k = 0; k < n; ++k) {
     uint32_t cp = ts->cp[k];
     hb_script_t s = hb_unicode_script(uf, cp);
     ts->cpscript[k] = s;
     if (k > 0 && extends_cluster(cp)) {
       ts->cpface[k] = ts->cpface[k - 1];
-    } else if (k > 0 && weak_script(s) &&
+    } else if (k > 0 && weak_script(s) && cp != ' ' &&
                fonts_has_glyph(&ts->db.faces[ts->cpface[k - 1]], cp)) {
       ts->cpface[k] = ts->cpface[k - 1];
     } else {
@@ -548,9 +545,11 @@ text_status text_shape(text_system *ts, const char *utf8, size_t len,
   e->glyph_off = (uint32_t)ts->nglyphs;
   e->glyph_count = (uint32_t)ts->ntmp;
   e->width = w;
-  memcpy(ts->stext + ts->ntext, utf8, len);
+  if (len > 0)
+    memcpy(ts->stext + ts->ntext, utf8, len);
   ts->ntext += len;
-  memcpy(ts->sglyphs + ts->nglyphs, ts->tmp, ts->ntmp * sizeof *ts->tmp);
+  if (ts->ntmp > 0)
+    memcpy(ts->sglyphs + ts->nglyphs, ts->tmp, ts->ntmp * sizeof *ts->tmp);
   ts->nglyphs += ts->ntmp;
   *glyphs = ts->sglyphs + e->glyph_off;
   *count = e->glyph_count;

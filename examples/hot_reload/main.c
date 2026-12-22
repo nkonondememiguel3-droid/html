@@ -2,7 +2,7 @@
  * hot_reload - module 7 example: edit index.html or app.css while the
  * window is open and see the change right away.
  *
- * A watcher thread (ReadDirectoryChangesW) notices saves, waits 30 ms for
+ * A watcher thread notices saves, waits 30 ms for
  * the editor to finish, and wakes the UI thread with plat_wake. The page
  * then replaces the changed stylesheet in place, or rebuilds the document
  * for HTML changes; bindings put the application's state (counters kept
@@ -18,17 +18,13 @@
 #include "plat.h"
 #include "render.h"
 #include "text_layout.h"
+#include "ui_os.h"
 #include "watch.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
-
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#include <windows.h>
 
 #define DEBOUNCE_MS 30
 
@@ -320,23 +316,43 @@ out:
 
 /* --- self test ---------------------------------------------------------- */
 
-static HANDLE g_changed;
+static volatile long g_changed; /* set by the watcher */
 static void signal_changed(void *ud) {
   (void)ud;
-  SetEvent(g_changed);
+  os_atomic_swap(&g_changed, 1);
+}
+
+static int wait_changed(unsigned ms) {
+  uint64_t end = os_ticks_ms() + ms;
+  while (!os_atomic_swap(&g_changed, 0)) {
+    if (os_ticks_ms() >= end)
+      return 0;
+    os_sleep_ms(1);
+  }
+  return 1;
 }
 
 static int copy_file(const char *from_dir, const char *to_dir,
                      const char *name) {
-  char a[MAX_PATH], b[MAX_PATH];
-  snprintf(a, sizeof a, "%s\\%s", from_dir, name);
-  snprintf(b, sizeof b, "%s\\%s", to_dir, name);
-  return CopyFileA(a, b, FALSE) != 0;
+  char path[OS_PATH_MAX], buf[8192];
+  snprintf(path, sizeof path, "%s/%s", from_dir, name);
+  FILE *in = fopen(path, "rb");
+  if (in == NULL)
+    return 0;
+  size_t n = fread(buf, 1, sizeof buf, in);
+  int ok = feof(in) != 0; /* the example's files are small */
+  fclose(in);
+  snprintf(path, sizeof path, "%s/%s", to_dir, name);
+  FILE *out = fopen(path, "wb");
+  if (out == NULL)
+    return 0;
+  ok = fwrite(buf, 1, n, out) == n && ok;
+  return fclose(out) == 0 && ok;
 }
 
 static void save(const char *dir, const char *name, const char *text) {
-  char path[MAX_PATH];
-  snprintf(path, sizeof path, "%s\\%s", dir, name);
+  char path[OS_PATH_MAX];
+  snprintf(path, sizeof path, "%s/%s", dir, name);
   FILE *f = fopen(path, "wb");
   if (f != NULL) {
     fputs(text, f);
@@ -352,17 +368,17 @@ static void probe(app *a, uint8_t *px, int w, int x, int y, uint8_t rgb[3]) {
 
 static int selftest(void) {
   enum { W = 900, H = 560 };
-  char tmp[MAX_PATH], dir[MAX_PATH], html[MAX_PATH];
-  GetTempPathA(sizeof tmp, tmp);
-  snprintf(dir, sizeof dir, "%shot_reload_selftest_%lu", tmp,
-           GetCurrentProcessId());
-  CreateDirectoryA(dir, NULL);
-  if (!copy_file(".", dir, "index.html") || !copy_file(".", dir, "app.css")) {
-    fprintf(stderr, "selftest: run it from examples/hot_reload\n");
+  char dir[OS_PATH_MAX], html[OS_PATH_MAX];
+  if (!os_make_temp_dir("hot_reload_selftest", dir, sizeof dir)) {
+    fprintf(stderr, "selftest: no temporary folder\n");
     return 1;
   }
-  snprintf(html, sizeof html, "%s\\index.html", dir);
-  g_changed = CreateEventA(NULL, FALSE, FALSE, NULL);
+  if (!copy_file(".", dir, "index.html") || !copy_file(".", dir, "app.css")) {
+    fprintf(stderr, "selftest: run it from examples/hot_reload\n");
+    os_remove_tree(dir);
+    return 1;
+  }
+  snprintf(html, sizeof html, "%s/index.html", dir);
 
   static app a;
   memset(&a, 0, sizeof a);
@@ -404,10 +420,10 @@ static int selftest(void) {
     char edited[4200];
     snprintf(edited, sizeof edited, "%s\nheader { background: %s }\n", css,
              colors[i]);
-    ResetEvent(g_changed);
+    os_atomic_swap(&g_changed, 0);
     double t0 = now_ms();
     save(dir, "app.css", edited);
-    if (WaitForSingleObject(g_changed, 2000) != WAIT_OBJECT_0) {
+    if (!wait_changed(2000)) {
       fprintf(stderr, "selftest: the save was not noticed\n");
       ok = 0;
       break;
@@ -434,12 +450,12 @@ static int selftest(void) {
 
   /* a CSS error: reported in the page, the rest still applies */
   if (ok) {
-    ResetEvent(g_changed);
+    os_atomic_swap(&g_changed, 0);
     char broken[4200];
     snprintf(broken, sizeof broken,
              "%s\nheader { background: #123456; color: }\n", css);
     save(dir, "app.css", broken);
-    WaitForSingleObject(g_changed, 2000);
+    wait_changed(2000);
     apply_changes(&a);
     frame(&a, W, H);
     render_read_pixels(a.renderer, px, (size_t)W * H * 4);
@@ -455,13 +471,13 @@ static int selftest(void) {
   /* an HTML edit keeps the state shown by the bindings */
   if (ok) {
     unsigned reloads = a.reloads;
-    ResetEvent(g_changed);
+    os_atomic_swap(&g_changed, 0);
     save(dir, "index.html",
          "<link rel=stylesheet href=app.css><header><h1>Edited</h1>"
          "<span class=badge id=reloads></span></header>"
          "<p>Frames: <b id=frames></b></p>");
     double t0 = now_ms();
-    WaitForSingleObject(g_changed, 2000);
+    wait_changed(2000);
     apply_changes(&a);
     frame(&a, W, H);
     double t1 = now_ms();
@@ -488,18 +504,15 @@ out:
   render_destroy(a.renderer);
   app_close(&a);
   free(px);
-  CloseHandle(g_changed);
-  DeleteFileA(html);
-  char p2[MAX_PATH];
-  snprintf(p2, sizeof p2, "%s\\app.css", dir);
-  DeleteFileA(p2);
-  RemoveDirectoryA(dir);
+  os_remove_tree(dir);
   printf("selftest: %s\n", ok ? "passed" : "FAILED");
   return ok ? 0 : 1;
 }
 
 int main(int argc, char **argv) {
+#ifdef _WIN32
   SetConsoleOutputCP(CP_UTF8);
+#endif
   text_global_init();
   if (argc >= 2 && strcmp(argv[1], "--selftest") == 0)
     return selftest();

@@ -3,7 +3,7 @@
  *
  *   text_system *ts;
  *   text_options o = {0};
- *   o.use_system_fonts = 1;          // Windows font folder + fallback
+ *   o.use_system_fonts = 1;          // the installed fonts + fallback
  *   text_create(&o, &ts);
  *
  *   text_font f = {"Segoe UI, sans-serif", 16, 400, 0, 0};
@@ -52,7 +52,7 @@ typedef enum text_status {
 struct conc_pool;
 
 typedef struct text_options {
-  int use_system_fonts;   /* 1: resolve families from the Windows fonts */
+  int use_system_fonts;   /* 1: resolve families from the installed fonts */
   uint32_t atlas_size;    /* square atlas edge in px; 0 = 2048 */
   struct conc_pool *pool; /* optional: parallel shaping and rasterizing */
 } text_options;

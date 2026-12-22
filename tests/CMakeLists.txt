@@ -1,6 +1,19 @@
 add_library(ut STATIC support/ut.c)
 ui_target_defaults(ut NO_CORE)
-target_include_directories(ut PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/support)
+target_include_directories(ut PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/support
+  ${PROJECT_SOURCE_DIR}/src/core/include) # ui_os.h
+if(UNIX)
+  find_package(Threads REQUIRED)
+  target_link_libraries(ut PUBLIC Threads::Threads)
+endif()
+
+# The Vulkan SDK's validation layer, for shells that have not run the SDK's
+# setup-env.sh. (On Windows its installer registers the layer.)
+get_filename_component(sdk_bin "${Vulkan_GLSLC_EXECUTABLE}" DIRECTORY)
+set(UI_VK_LAYERS "${sdk_bin}/../share/vulkan/explicit_layer.d")
+if(NOT EXISTS "${UI_VK_LAYERS}/VkLayer_khronos_validation.json")
+  set(UI_VK_LAYERS "")
+endif()
 
 # ui_add_test(<name> SOURCES <files...> LIBS <targets...> [LABELS <labels...>])
 function(ui_add_test name)
@@ -10,7 +23,12 @@ function(ui_add_test name)
   ui_executable_runtime(${name})
   target_link_libraries(${name} PRIVATE ut ${T_LIBS})
   add_test(NAME ${name} COMMAND ${name})
-  set_tests_properties(${name} PROPERTIES TIMEOUT 120 LABELS "${T_LABELS}")
+  set_tests_properties(${name} PROPERTIES TIMEOUT 120
+    SKIP_RETURN_CODE 77 LABELS "${T_LABELS}")
+  if(UI_VK_LAYERS)
+    set_tests_properties(${name} PROPERTIES ENVIRONMENT_MODIFICATION
+      "VK_ADD_LAYER_PATH=path_list_append:${UI_VK_LAYERS}")
+  endif()
 endfunction()
 
 ui_add_test(strmap_test
@@ -59,11 +77,19 @@ ui_add_test(plat_util_test
   LIBS ui_platform ui_platform_internal
   LABELS unit)
 
-ui_add_test(plat_window_test
-  SOURCES platform/plat_window_test.c
-  LIBS ui_platform
-  LABELS integration)
-target_compile_definitions(plat_window_test PRIVATE _WIN32_WINNT=0x0A00)
+if(WIN32)
+  ui_add_test(plat_window_test
+    SOURCES platform/plat_window_test.c platform/plat_native_win32.c
+    LIBS ui_platform
+    LABELS integration)
+  target_compile_definitions(plat_window_test PRIVATE _WIN32_WINNT=0x0A00)
+else()
+  find_package(X11 REQUIRED)
+  ui_add_test(plat_window_test
+    SOURCES platform/plat_window_test.c platform/plat_native_x11.c
+    LIBS ui_platform X11::X11
+    LABELS integration)
+endif()
 
 ui_add_test(vk_choose_test
   SOURCES render/vk_choose_test.c
@@ -173,7 +199,7 @@ ui_add_test(text_layout_test
 target_compile_definitions(text_layout_test PRIVATE
   UI_TEST_FONT_DIR="${UI_TEST_FONT_DIR}")
 
-# htmlui.dll seen from outside: only htmlui.h and the DLL (no static
+# htmlui.dll (libhtmlui.so) seen from outside: only htmlui.h and the DLL (no static
 # library, so not even ut's allocator copy), next to the test.
 ui_add_test(abi_test
   SOURCES embed/abi_test.c
@@ -189,6 +215,8 @@ set(UI_PUBLIC_HEADERS
 string(REPLACE ";" "\\;" headers_arg "${UI_PUBLIC_HEADERS}")
 target_compile_definitions(abi_test PRIVATE
   "UI_PUBLIC_HEADERS=\"${headers_arg}\"")
-add_custom_command(TARGET abi_test POST_BUILD
-  COMMAND ${CMAKE_COMMAND} -E copy_if_different
-          $<TARGET_FILE:htmlui> $<TARGET_FILE_DIR:abi_test>)
+if(WIN32) # elsewhere the test finds the library through its rpath
+  add_custom_command(TARGET abi_test POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            $<TARGET_FILE:htmlui> $<TARGET_FILE_DIR:abi_test>)
+endif()
