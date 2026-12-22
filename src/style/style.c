@@ -5,6 +5,7 @@
 #include "ui_mem.h"
 #include "style.h"
 #include "css_calc.h"
+#include "css_grid.h"
 #include "css_sheet.h"
 #include "css_vars.h"
 #include "strmap.h"
@@ -15,9 +16,6 @@
 
 extern const char style_ua_css[];
 extern const size_t style_ua_css_len;
-
-/* Keyword idents for length-like properties; mirrors css_props.c. */
-enum { KW_AUTO = 1, KW_NONE = 2, KW_NORMAL = 3, KW_CONTENT = 4 };
 
 /* Cascade levels, lowest first. */
 enum { LVL_UA, LVL_AUTHOR, LVL_INLINE, LVL_AUTHOR_IMP, LVL_INLINE_IMP,
@@ -876,10 +874,10 @@ static style_length length_of(style_engine *e, const css_value *v,
     l.unit = STYLE_UNIT_NUMBER;
     break;
   case CSS_V_KEYWORD:
-    l.unit = v->ident == KW_AUTO      ? STYLE_UNIT_AUTO
-             : v->ident == KW_NONE    ? STYLE_UNIT_NONE
-             : v->ident == KW_NORMAL  ? STYLE_UNIT_NORMAL
-             : v->ident == KW_CONTENT ? STYLE_UNIT_CONTENT
+    l.unit = v->ident == CSS_KW_AUTO      ? STYLE_UNIT_AUTO
+             : v->ident == CSS_KW_NONE    ? STYLE_UNIT_NONE
+             : v->ident == CSS_KW_NORMAL  ? STYLE_UNIT_NORMAL
+             : v->ident == CSS_KW_CONTENT ? STYLE_UNIT_CONTENT
                                       : STYLE_UNIT_PX;
     break;
   default:
@@ -985,6 +983,21 @@ static void copy_prop(style_computed *to, const style_computed *from,
   case CSS_PROP_ROW_GAP: to->row_gap = from->row_gap; break;
   case CSS_PROP_COLUMN_GAP: to->column_gap = from->column_gap; break;
   case CSS_PROP_ORDER: to->order = from->order; break;
+  case CSS_PROP_JUSTIFY_ITEMS: to->justify_items = from->justify_items; break;
+  case CSS_PROP_JUSTIFY_SELF: to->justify_self = from->justify_self; break;
+  case CSS_PROP_GRID_TEMPLATE_ROWS: to->grid_template_rows = from->grid_template_rows; break;
+  case CSS_PROP_GRID_TEMPLATE_COLUMNS: to->grid_template_columns = from->grid_template_columns; break;
+  case CSS_PROP_GRID_TEMPLATE_AREAS: to->grid_template_areas = from->grid_template_areas; break;
+  case CSS_PROP_GRID_AUTO_ROWS: to->grid_auto_rows = from->grid_auto_rows; break;
+  case CSS_PROP_GRID_AUTO_COLUMNS: to->grid_auto_columns = from->grid_auto_columns; break;
+  case CSS_PROP_GRID_AUTO_FLOW: to->grid_auto_flow = from->grid_auto_flow; break;
+  case CSS_PROP_GRID_ROW_START:
+  case CSS_PROP_GRID_COLUMN_START:
+  case CSS_PROP_GRID_ROW_END:
+  case CSS_PROP_GRID_COLUMN_END:
+    to->grid_line[p - CSS_PROP_GRID_ROW_START] =
+        from->grid_line[p - CSS_PROP_GRID_ROW_START];
+    break;
   case CSS_PROP_COLOR: to->color = from->color; break;
   case CSS_PROP_BACKGROUND_COLOR: to->background_color = from->background_color; break;
   case CSS_PROP_OPACITY: to->opacity = from->opacity; break;
@@ -1005,6 +1018,110 @@ static void copy_prop(style_computed *to, const style_computed *from,
     break;
   case CSS_PROP_COUNT: break;
   }
+}
+
+/* --- grid values: everything they point to goes to the pool -------------- */
+
+static const char *grid_string(style_engine *e, const char *s) {
+  const char *t = intern(e, s);
+  if (t == NULL)
+    e->nomem = 1;
+  return t;
+}
+
+static void track_size(style_engine *e, style_track_size *out,
+                       const css_track_size *in, const units *u) {
+  out->kind = in->kind;
+  if (in->kind == STYLE_TRACK_FR) {
+    out->fr = in->size.number;
+  } else if (in->kind == STYLE_TRACK_LENGTH) {
+    style_length l = length_of(e, &in->size, u);
+    out->length.value = l.value; /* by field: the padding stays zero */
+    out->length.unit = l.unit;
+    out->length.calc = l.calc;
+  }
+}
+
+static const style_grid_tracks *grid_tracks(style_engine *e,
+                                            const css_value *v,
+                                            const units *u) {
+  if (v->kind != CSS_V_TRACKS)
+    return NULL; /* none, auto */
+  const css_tracks *in = v->tracks;
+  const style_grid_tracks *out = NULL;
+  size_t tsize = in->n * sizeof(style_track);
+  size_t nsize = in->nnames * sizeof(style_grid_name);
+  style_track *t = ui_mem_calloc(1, tsize + 1);
+  style_grid_name *names = ui_mem_calloc(1, nsize + 1);
+  if (t != NULL && names != NULL) {
+    for (uint32_t i = 0; i < in->n; ++i) {
+      track_size(e, &t[i].min, &in->t[i].min, u);
+      track_size(e, &t[i].max, &in->t[i].max, u);
+      t[i].fit = in->t[i].fit;
+    }
+    for (uint32_t i = 0; i < in->nnames; ++i) {
+      names[i].name = grid_string(e, in->names[i].name);
+      names[i].line = in->names[i].line;
+      names[i].in_repeat = in->names[i].in_repeat;
+    }
+    style_grid_tracks g;
+    memset(&g, 0, sizeof g);
+    g.n = in->n;
+    g.nnames = in->nnames;
+    g.rep_begin = in->rep_begin;
+    g.rep_end = in->rep_end;
+    g.rep_fit = in->rep_fit;
+    g.tracks = pooled(e, t, tsize);
+    g.names = in->nnames ? pooled(e, names, nsize) : NULL;
+    if (!e->nomem)
+      out = pooled(e, &g, sizeof g);
+  } else {
+    e->nomem = 1;
+  }
+  ui_mem_free(t);
+  ui_mem_free(names);
+  return out;
+}
+
+static const style_grid_areas *grid_areas(style_engine *e,
+                                          const css_value *v) {
+  if (v->kind != CSS_V_AREAS)
+    return NULL;
+  const style_grid_areas *in = v->areas;
+  const style_grid_areas *out = NULL;
+  size_t size = in->n * sizeof *in->areas;
+  style_grid_area *a = ui_mem_calloc(1, size + 1);
+  if (a == NULL) {
+    e->nomem = 1;
+    return NULL;
+  }
+  for (uint32_t i = 0; i < in->n; ++i) {
+    a[i].name = grid_string(e, in->areas[i].name);
+    a[i].row = in->areas[i].row;
+    a[i].row_end = in->areas[i].row_end;
+    a[i].col = in->areas[i].col;
+    a[i].col_end = in->areas[i].col_end;
+  }
+  style_grid_areas g;
+  memset(&g, 0, sizeof g);
+  g.n = in->n;
+  g.rows = in->rows;
+  g.cols = in->cols;
+  g.areas = in->n ? pooled(e, a, size) : NULL;
+  if (!e->nomem)
+    out = pooled(e, &g, sizeof g);
+  ui_mem_free(a);
+  return out;
+}
+
+static style_grid_line grid_line(style_engine *e, const css_value *v) {
+  style_grid_line l = {NULL, 0, 0};
+  if (v->kind == CSS_V_LINE) {
+    l = *v->line;
+    if (l.name != NULL)
+      l.name = grid_string(e, l.name);
+  }
+  return l;
 }
 
 /* Sets one property from a specified (non-global) value. */
@@ -1091,6 +1208,20 @@ static void apply_value(style_engine *e, style_computed *c,
     break;
   }
   case CSS_PROP_ORDER: c->order = (int)v->number; break;
+  case CSS_PROP_JUSTIFY_ITEMS: c->justify_items = (uint8_t)v->ident; break;
+  case CSS_PROP_JUSTIFY_SELF: c->justify_self = (uint8_t)v->ident; break;
+  case CSS_PROP_GRID_TEMPLATE_ROWS: c->grid_template_rows = grid_tracks(e, v, u); break;
+  case CSS_PROP_GRID_TEMPLATE_COLUMNS: c->grid_template_columns = grid_tracks(e, v, u); break;
+  case CSS_PROP_GRID_TEMPLATE_AREAS: c->grid_template_areas = grid_areas(e, v); break;
+  case CSS_PROP_GRID_AUTO_ROWS: c->grid_auto_rows = grid_tracks(e, v, u); break;
+  case CSS_PROP_GRID_AUTO_COLUMNS: c->grid_auto_columns = grid_tracks(e, v, u); break;
+  case CSS_PROP_GRID_AUTO_FLOW: c->grid_auto_flow = (uint8_t)v->ident; break;
+  case CSS_PROP_GRID_ROW_START:
+  case CSS_PROP_GRID_COLUMN_START:
+  case CSS_PROP_GRID_ROW_END:
+  case CSS_PROP_GRID_COLUMN_END:
+    c->grid_line[p - CSS_PROP_GRID_ROW_START] = grid_line(e, v);
+    break;
   case CSS_PROP_COLOR:
     c->color = color_value(v, parent ? parent->color : c->color);
     break;
@@ -1221,6 +1352,8 @@ static uint8_t blockify(uint8_t d) {
     return STYLE_DISPLAY_BLOCK;
   case STYLE_DISPLAY_INLINE_FLEX:
     return STYLE_DISPLAY_FLEX;
+  case STYLE_DISPLAY_INLINE_GRID:
+    return STYLE_DISPLAY_GRID;
   default:
     return d;
   }
@@ -1296,15 +1429,16 @@ static int restyle(style_engine *e, style_node *s, const style_node *ps) {
         c.border_style[i] == STYLE_BORDER_HIDDEN)
       c.border_width[i] = 0;
 
-  /* Blockification: the root, absolutely positioned boxes, and flex
-   * items. */
+  /* Blockification: the root, absolutely positioned boxes, and flex and
+   * grid items. */
   const dom_node *pn = dom_parent(s->node);
-  int parent_is_flex =
-      parent != NULL && (parent->display == STYLE_DISPLAY_FLEX ||
-                         parent->display == STYLE_DISPLAY_INLINE_FLEX);
+  int item = parent != NULL && (parent->display == STYLE_DISPLAY_FLEX ||
+                                parent->display == STYLE_DISPLAY_INLINE_FLEX ||
+                                parent->display == STYLE_DISPLAY_GRID ||
+                                parent->display == STYLE_DISPLAY_INLINE_GRID);
   if (dom_type(pn) == DOM_NODE_DOCUMENT ||
       c.position == STYLE_POSITION_ABSOLUTE ||
-      c.position == STYLE_POSITION_FIXED || parent_is_flex)
+      c.position == STYLE_POSITION_FIXED || item)
     c.display = blockify(c.display);
 
   if (e->nomem)

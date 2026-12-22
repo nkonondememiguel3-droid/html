@@ -396,6 +396,8 @@ int main(void) {
              ".a:hover,li:nth-child(2){color:red}"
              ":root{--gap:4px;--wide:calc(100% - var(--gap))}"
              "@media (min-width:350px){ul{width:var(--wide)}}"
+             "form{display:grid;grid:[x] 'a a' 'b c' / repeat(auto-fit,"
+             "minmax(90px,1fr))}button{grid-area:c;justify-self:end}"
              "ul{display:flex;gap:var(--gap);margin:var(--none,2px 3px)}");
   {
     uint8_t src[16 * 12 * 4];

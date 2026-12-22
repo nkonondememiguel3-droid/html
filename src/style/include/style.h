@@ -73,7 +73,8 @@ enum { STYLE_TOP_LEFT = 0, STYLE_TOP_RIGHT, STYLE_BOTTOM_RIGHT,
 typedef enum { STYLE_DISPLAY_INLINE = 0, STYLE_DISPLAY_BLOCK,
                STYLE_DISPLAY_INLINE_BLOCK, STYLE_DISPLAY_FLEX,
                STYLE_DISPLAY_INLINE_FLEX, STYLE_DISPLAY_LIST_ITEM,
-               STYLE_DISPLAY_NONE } style_display;
+               STYLE_DISPLAY_NONE, STYLE_DISPLAY_GRID,
+               STYLE_DISPLAY_INLINE_GRID } style_display;
 typedef enum { STYLE_POSITION_STATIC = 0, STYLE_POSITION_RELATIVE,
                STYLE_POSITION_ABSOLUTE, STYLE_POSITION_FIXED,
                STYLE_POSITION_STICKY } style_position;
@@ -122,6 +123,61 @@ typedef enum { STYLE_CURSOR_AUTO = 0, STYLE_CURSOR_DEFAULT,
 enum { STYLE_DECORATION_UNDERLINE = 1, STYLE_DECORATION_OVERLINE = 2,
        STYLE_DECORATION_LINE_THROUGH = 4 };
 
+/* --- grid --------------------------------------------------------------- */
+
+/* A track is as large as its min and max sizing functions let it be. */
+typedef enum { STYLE_TRACK_LENGTH = 0, /* length */
+               STYLE_TRACK_AUTO, STYLE_TRACK_MIN_CONTENT,
+               STYLE_TRACK_MAX_CONTENT,
+               STYLE_TRACK_FR /* fr; only as a maximum */ } style_track_kind;
+typedef struct style_track_size {
+  uint8_t kind; /* style_track_kind */
+  float fr;
+  style_length length;
+} style_track_size;
+typedef struct style_track {
+  style_track_size min, max;
+  uint8_t fit; /* fit-content(max.length) */
+} style_track;
+
+/* "[name]" at a line of a template: line 0 is before the first track. */
+typedef struct style_grid_name {
+  const char *name;
+  uint32_t line;
+  uint8_t in_repeat; /* written inside repeat(auto-fill/fit, ...) */
+} style_grid_name;
+
+/* A track list. Tracks [rep_begin, rep_end) are to be repeated as often as
+ * they fit (none if both are 0); auto-fit drops the copies left empty. */
+typedef struct style_grid_tracks {
+  const style_track *tracks;
+  const style_grid_name *names;
+  uint32_t n, nnames;
+  uint32_t rep_begin, rep_end;
+  uint8_t rep_fit;
+} style_grid_tracks;
+
+typedef struct style_grid_area {
+  const char *name;
+  uint32_t row, row_end, col, col_end; /* lines, from 0 */
+} style_grid_area;
+typedef struct style_grid_areas {
+  const style_grid_area *areas;
+  uint32_t n, rows, cols;
+} style_grid_areas;
+
+/* An edge of an item: all zero is auto; else line `number` (from 1, or -1
+ * at the end) counting only those called `name` if there is one, or, with
+ * `span`, that many tracks. */
+typedef struct style_grid_line {
+  const char *name;
+  int number;
+  uint8_t span;
+} style_grid_line;
+enum { STYLE_GRID_ROW_START = 0, STYLE_GRID_COLUMN_START, STYLE_GRID_ROW_END,
+       STYLE_GRID_COLUMN_END };
+enum { STYLE_GRID_FLOW_COLUMN = 1, STYLE_GRID_FLOW_DENSE = 2 }; /* bits */
+
 typedef struct style_computed {
   /* box */
   uint8_t display, position, box_sizing, visibility;
@@ -144,6 +200,14 @@ typedef struct style_computed {
   style_length flex_basis;
   style_length row_gap, column_gap;
   int order;
+
+  /* grid: engine-owned, NULL for none (templates) or auto (auto tracks) */
+  const style_grid_tracks *grid_template_rows, *grid_template_columns;
+  const style_grid_areas *grid_template_areas;
+  const style_grid_tracks *grid_auto_rows, *grid_auto_columns;
+  style_grid_line grid_line[4]; /* STYLE_GRID_ROW_START.. */
+  uint8_t grid_auto_flow;       /* STYLE_GRID_FLOW_* */
+  uint8_t justify_items, justify_self;
 
   /* paint */
   style_color color, background_color;

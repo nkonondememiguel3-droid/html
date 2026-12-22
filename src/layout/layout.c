@@ -1,6 +1,6 @@
 /*
- * layout.c - box tree construction, block/inline/flex layout,
- * positioning, paint order, hit testing.
+ * layout.c - box tree construction, block/inline/flex/grid
+ * layout, positioning, paint order, hit testing.
  *
  * Each layout_run rebuilds the box tree from the DOM and the computed
  * styles, lays it out top-down, then resolves absolute positions and
@@ -16,8 +16,7 @@
  *
  * Structure, after Taffy: the box tree is a layout tree of its own,
  * separate from the DOM and the styles; each box's children are laid
- * out by one algorithm chosen in lay_box (flow, inline, flex: grid would
- * be one more), and a box's inline layout is cached by the available
+ * out by one algorithm chosen in lay_box (flow, inline, flex, grid), and a box's inline layout is cached by the available
  * width it was computed for, so measuring and then placing a flex item
  * does not lay its lines out twice. Positions are stored relative to a reference box
  * (`posref`) during layout so parents can move children freely (margin
@@ -45,14 +44,18 @@ enum { T = STYLE_TOP, R = STYLE_RIGHT, B = STYLE_BOTTOM, L = STYLE_LEFT };
 
 /* --- boxes -------------------------------------------------------------- */
 
-enum { K_BLOCK, K_FLEX, K_INLINE, K_TEXT };
+enum { K_BLOCK, K_FLEX, K_GRID, K_INLINE, K_TEXT };
 
 /* The algorithm that lays out a box's children, after Taffy's
  * per-algorithm dispatch: each has a layout function (flow_layout,
- * ifc_layout, flex_layout) and an intrinsic-size function, chosen in one
- * place, lay_box and intrinsic_impl switching on algo_of. CSS grid would
- * be one more algorithm here, not a change to the others. */
-typedef enum layout_algo { ALGO_FLOW, ALGO_INLINE, ALGO_FLEX } layout_algo;
+ * ifc_layout, flex_layout, grid_layout) and an intrinsic-size function,
+ * chosen in one place, lay_box and intrinsic_impl switching on algo_of. */
+typedef enum layout_algo {
+  ALGO_FLOW,
+  ALGO_INLINE,
+  ALGO_FLEX,
+  ALGO_GRID
+} layout_algo;
 
 typedef struct mc {
   float pos, neg; /* collapsed margin: largest positive + most negative */
@@ -118,7 +121,8 @@ typedef struct box {
   uint8_t ins_def[4];
   float cbw, cbh; /* abspos: containing block padding box size */
 
-  uint8_t kind, atomic, inline_kids, is_abs, flex_item, through, clips;
+  uint8_t kind, atomic, inline_kids, is_abs, through, clips;
+  uint8_t flex_item; /* or grid item */
   uint8_t replaced, no_ratio;
   float nat_w, nat_h; /* replaced: natural size, negative when none */
   uint8_t has_fb, has_lb, intr_ready, has_geom, in_fixed, has_clip;
@@ -407,6 +411,8 @@ static void resolve_edges(box *b, float cbw) {
 static layout_algo algo_of(const box *b) {
   if (b->kind == K_FLEX)
     return ALGO_FLEX;
+  if (b->kind == K_GRID)
+    return ALGO_GRID;
   return b->inline_kids ? ALGO_INLINE : ALGO_FLOW;
 }
 
@@ -416,7 +422,7 @@ static int positioned(const box *b) {
 }
 
 static int bfc_root(const layout_engine *e, const box *b) {
-  return b->kind == K_FLEX || b->atomic || b->is_abs || b->flex_item ||
+  return b->kind == K_FLEX || b->kind == K_GRID || b->atomic || b->is_abs || b->flex_item ||
          b->cs->overflow_x != STYLE_OVERFLOW_VISIBLE ||
          b->cs->overflow_y != STYLE_OVERFLOW_VISIBLE || b == e->root;
 }
@@ -763,6 +769,8 @@ static const style_computed *anon_style(layout_engine *e,
   s->flex_shrink = 1;
   s->flex_basis = autol;
   s->order = 0;
+  memset(s->grid_line, 0, sizeof s->grid_line);
+  s->justify_self = STYLE_ALIGN_AUTO;
   s->align_self = STYLE_ALIGN_AUTO;
   style_color clear = {0, 0, 0, 0};
   s->background_color = clear;
@@ -788,8 +796,8 @@ static int collapsible_blank(const box *b) {
 }
 
 static int block_level(const box *b) {
-  return !b->is_abs && (b->kind == K_BLOCK || b->kind == K_FLEX) &&
-         !b->atomic;
+  return !b->is_abs && !b->atomic &&
+         (b->kind == K_BLOCK || b->kind == K_FLEX || b->kind == K_GRID);
 }
 
 static void to_roman(unsigned n, int upper, char *out) {
@@ -944,6 +952,13 @@ static box *build_element(layout_engine *e, dom_node *el, box *pos_anc) {
     kind = K_FLEX;
     atomic = 1;
     break;
+  case STYLE_DISPLAY_GRID:
+    kind = K_GRID;
+    break;
+  case STYLE_DISPLAY_INLINE_GRID:
+    kind = K_GRID;
+    atomic = 1;
+    break;
   default:
     break;
   }
@@ -1031,8 +1046,8 @@ static void fixup(layout_engine *e, box *p) {
   }
   /* Rebuild the child list: block-level children stay, runs of inline
    * content are wrapped in anonymous blocks (or dropped when blank). In
-   * a flex container every in-flow child becomes a flex item. */
-  int flex = p->kind == K_FLEX;
+   * a flex or grid container every in-flow child becomes an item. */
+  int flex = p->kind == K_FLEX || p->kind == K_GRID;
   p->first = p->last = NULL;
   size_t i = 0;
   while (i < n) {
@@ -1447,6 +1462,9 @@ static void flex_intrinsic(layout_engine *e, box *b, float *lo, float *hi) {
   }
 }
 
+/* ... of a grid container (with grid_layout below). */
+static void grid_intrinsic(layout_engine *e, box *b, float *lo, float *hi);
+
 /* ... of block children stacked in normal flow. */
 static void flow_intrinsic(layout_engine *e, box *b, float *lo, float *hi) {
   for (box *c = b->first; c; c = c->next) {
@@ -1487,6 +1505,9 @@ static void intrinsic_impl(layout_engine *e, box *b, int use_width,
     switch (algo_of(b)) {
     case ALGO_FLEX:
       flex_intrinsic(e, b, &lo, &hi);
+      break;
+    case ALGO_GRID:
+      grid_intrinsic(e, b, &lo, &hi);
       break;
     case ALGO_INLINE:
       ifc_intrinsic(e, b, &lo, &hi);
@@ -2516,6 +2537,999 @@ static float flex_layout(layout_engine *e, box *b, float cw, float ch) {
   return main_def ? main : used_max;
 }
 
+/* --- grid layout -------------------------------------------------------- */
+
+/* CSS Grid 1, in the spec's steps: place the items on the lines (section
+ * 8), size the columns, then the rows with the heights the items take in
+ * those columns (section 12), then align the items in their areas (10).
+ * Lines and tracks are numbered from 0 at the first track, implicit ones
+ * before the template included. Not implemented: subgrid, baseline
+ * alignment (it is start), and areas as containing blocks of absolutely
+ * positioned children. */
+
+typedef struct gitem {
+  box *b;
+  int from[2], to[2]; /* the area, in lines: [0] columns, [1] rows */
+} gitem;
+
+typedef struct gtrack {
+  const style_track *def;
+  float base, limit; /* limit INF: none */
+  float grow, plan;  /* scratch: increase for one item, for all */
+  uint8_t growable;  /* its limit was endless until this round */
+  float pos;
+  uint8_t empty; /* an auto-fit repetition without items: no size, no gap */
+} gtrack;
+
+/* One axis of the container's template, repetitions counted. */
+typedef struct gaxis {
+  const style_grid_tracks *tmpl, *autos;
+  const style_grid_areas *areas;
+  int axis;     /* 0 columns, 1 rows */
+  int reps;     /* copies of the auto-repeated tracks */
+  int explicit_n; /* tracks of the explicit grid */
+  int tmpl_n;     /* those the template sizes; areas may make more */
+} gaxis;
+
+enum { G_COLS, G_ROWS };
+enum { GMAX_LINE = 1000 }; /* lines beyond are pulled in, as browsers do */
+
+/* A size known before layout: px, or a percentage of a definite base. */
+static int track_spec(const style_track_size *s, float base, float *out) {
+  return s->kind == STYLE_TRACK_LENGTH && spec(s->length, base, out);
+}
+
+/* `size` is the container's, -1 if it follows from the content; then `least`
+ * is what it will be at least (-1: unknown). */
+static void axis_init(gaxis *a, const box *b, int axis, float size,
+                      float least, float gap) {
+  const style_computed *cs = b->cs;
+  memset(a, 0, sizeof *a);
+  a->axis = axis;
+  a->tmpl = axis ? cs->grid_template_rows : cs->grid_template_columns;
+  a->autos = axis ? cs->grid_auto_rows : cs->grid_auto_columns;
+  a->areas = cs->grid_template_areas;
+  if (a->tmpl != NULL) {
+    int rep = (int)(a->tmpl->rep_end - a->tmpl->rep_begin);
+    a->tmpl_n = (int)a->tmpl->n;
+    if (rep > 0) {
+      /* as many copies as fit: the fixed side of each track counts */
+      float fixed = 0, one = 0, v;
+      for (uint32_t i = 0; i < a->tmpl->n; ++i) {
+        const style_track *t = &a->tmpl->tracks[i];
+        float w = 0;
+        if (track_spec(&t->max, size, &v))
+          w = v;
+        if (track_spec(&t->min, size, &v))
+          w = maxf(w, v);
+        w += gap;
+        if (i >= a->tmpl->rep_begin && i < a->tmpl->rep_end)
+          one += w;
+        else
+          fixed += w;
+      }
+      a->reps = 1;
+      if (size >= 0 && one > 0) {
+        float fit = (size + gap - fixed + EPS) / one;
+        a->reps = fit < 1 ? 1 : fit * (float)rep > GMAX_LINE ? GMAX_LINE / rep
+                                                             : (int)fit;
+      } else if (least >= 0 && one > 0) { /* enough to fill it */
+        float fill = ceilf((least + gap - fixed - EPS) / one);
+        a->reps = fill < 1 ? 1 : fill * (float)rep > GMAX_LINE
+                                   ? GMAX_LINE / rep
+                                   : (int)fill;
+      }
+      a->tmpl_n += (a->reps - 1) * rep;
+    }
+  }
+  a->explicit_n = a->tmpl_n;
+  if (a->areas != NULL) {
+    int n = (int)(axis ? a->areas->rows : a->areas->cols);
+    if (n > a->explicit_n)
+      a->explicit_n = n;
+  }
+}
+
+/* The track definition for explicit track i, or an implicit one. */
+static const style_track *track_def(const gaxis *a, int i) {
+  static const style_track automatic = {
+      .min = {.kind = STYLE_TRACK_AUTO}, .max = {.kind = STYLE_TRACK_AUTO}};
+  if (i >= 0 && i < a->tmpl_n) {
+    int b = (int)a->tmpl->rep_begin,
+        rep = (int)a->tmpl->rep_end - b;
+    if (rep > 0 && i >= b)
+      i = i < b + a->reps * rep ? b + (i - b) % rep : i - (a->reps - 1) * rep;
+    return &a->tmpl->tracks[i];
+  }
+  if (a->autos == NULL)
+    return &automatic;
+  /* the pattern goes on after the explicit tracks, and backwards before */
+  int n = (int)a->autos->n;
+  int k = i < 0 ? n - 1 - (-1 - i) % n : (i - a->tmpl_n) % n;
+  return &a->autos->tracks[k];
+}
+
+/* Is explicit track i one of the auto-fit copies? */
+static int auto_fit_track(const gaxis *a, int i) {
+  if (a->tmpl == NULL || !a->tmpl->rep_fit)
+    return 0;
+  int b = (int)a->tmpl->rep_begin, rep = (int)a->tmpl->rep_end - b;
+  return i >= b && i < b + a->reps * rep;
+}
+
+/* Does explicit line `line` have this name? An area "x" names its edges
+ * "x-start" and "x-end". */
+static int line_named(const gaxis *a, int line, const char *name) {
+  const style_grid_tracks *t = a->tmpl;
+  if (t != NULL) {
+    int b = (int)t->rep_begin, rep = (int)t->rep_end - b;
+    for (uint32_t i = 0; i < t->nnames; ++i) {
+      const style_grid_name *n = &t->names[i];
+      if (strcmp(n->name, name) != 0)
+        continue;
+      int at = (int)n->line;
+      if (n->in_repeat) {
+        if (line >= at && (line - at) % rep == 0 && (line - at) / rep < a->reps)
+          return 1;
+      } else {
+        if (rep > 0 && at >= (int)t->rep_end)
+          at += (a->reps - 1) * rep;
+        if (at == line)
+          return 1;
+      }
+    }
+  }
+  size_t len = strlen(name);
+  for (uint32_t i = 0; a->areas != NULL && i < a->areas->n; ++i) {
+    const style_grid_area *r = &a->areas->areas[i];
+    size_t rl = strlen(r->name);
+    if (rl >= len || memcmp(r->name, name, rl) != 0)
+      continue;
+    int from = (int)(a->axis ? r->row : r->col),
+        to = (int)(a->axis ? r->row_end : r->col_end);
+    if ((strcmp(name + rl, "-start") == 0 && line == from) ||
+        (strcmp(name + rl, "-end") == 0 && line == to))
+      return 1;
+  }
+  return 0;
+}
+
+/* The n-th line called `name` going from `line` (exclusive) in direction
+ * `dir`. Implicit lines count as having every name. */
+static int nth_named(const gaxis *a, const char *name, int line, int dir,
+                     int n) {
+  while (n > 0) {
+    line += dir;
+    if (line < 0 || line > a->explicit_n)
+      return line + dir * (n - 1); /* all that follow match */
+    n -= line_named(a, line, name);
+  }
+  return line;
+}
+
+/* The line an edge names (not auto, not a span). `end`: it is the item's
+ * end edge. */
+static int find_line(const gaxis *a, const style_grid_line *l, int end) {
+  if (l->name == NULL)
+    return l->number > 0 ? l->number - 1 : a->explicit_n + 1 + l->number;
+  if (l->number == 0) { /* just a name: an area's edge, if there is one */
+    char edge[256];
+    snprintf(edge, sizeof edge, "%s%s", l->name, end ? "-end" : "-start");
+    for (int i = 0; i <= a->explicit_n; ++i)
+      if (line_named(a, i, edge))
+        return i;
+  }
+  int n = l->number ? l->number : 1;
+  return n > 0 ? nth_named(a, l->name, -1, 1, n)
+               : nth_named(a, l->name, a->explicit_n + 1, -1, -n);
+}
+
+static int clamp_line(int l) {
+  return l < -GMAX_LINE ? -GMAX_LINE : l > GMAX_LINE ? GMAX_LINE : l;
+}
+
+/* Resolves an item's edges on one axis. Returns 1 when it has a definite
+ * place; otherwise [0, span) is all that is known. */
+static int item_lines(const gaxis *a, const style_computed *cs, int *from,
+                      int *to) {
+  const style_grid_line *s =
+      &cs->grid_line[a->axis ? STYLE_GRID_ROW_START : STYLE_GRID_COLUMN_START];
+  const style_grid_line *t =
+      &cs->grid_line[a->axis ? STYLE_GRID_ROW_END : STYLE_GRID_COLUMN_END];
+  int sauto = s->name == NULL && s->number == 0;
+  int tauto = t->name == NULL && t->number == 0;
+  int sdef = !sauto && !s->span, tdef = !tauto && !t->span;
+  if (!sdef && !tdef) {
+    /* two spans: the first counts; a named one has nothing to go by */
+    const style_grid_line *sp = s->span ? s : t;
+    *from = 0;
+    *to = sp->span && sp->name == NULL ? sp->number : 1;
+    if (*to > GMAX_LINE)
+      *to = GMAX_LINE;
+    return 0;
+  }
+  if (sdef)
+    *from = find_line(a, s, 0);
+  if (tdef)
+    *to = find_line(a, t, 1);
+  if (!sdef)
+    *from = s->span && s->name ? nth_named(a, s->name, *to, -1, s->number)
+                               : *to - (s->span ? s->number : 1);
+  if (!tdef)
+    *to = t->span && t->name ? nth_named(a, t->name, *from, 1, t->number)
+                             : *from + (t->span ? t->number : 1);
+  if (sdef && tdef && *from > *to) {
+    int x = *from;
+    *from = *to;
+    *to = x;
+  }
+  *from = clamp_line(*from);
+  *to = clamp_line(*to);
+  if (*to <= *from) {
+    if (*from == GMAX_LINE)
+      --*from;
+    *to = *from + 1;
+  }
+  return 1;
+}
+
+/* The cells taken so far, minor-axis tracks per major-axis track. */
+typedef struct gcells {
+  uint8_t *used;
+  size_t cap;
+  int minor, majors;
+} gcells;
+
+static int cells_grow(layout_engine *e, gcells *c, int majors) {
+  if (majors <= c->majors)
+    return 1;
+  if (!agrow(e, (void **)&c->used, &c->cap, (size_t)majors * (size_t)c->minor,
+             1))
+    return 0;
+  c->majors = majors;
+  return 1;
+}
+
+static int cells_free(const gcells *c, int mi, int mspan, int ma, int span) {
+  for (int j = ma; j < ma + span && j < c->majors; ++j)
+    for (int i = mi; i < mi + mspan; ++i)
+      if (c->used[(size_t)j * (size_t)c->minor + (size_t)i])
+        return 0;
+  return 1;
+}
+
+static int cells_take(layout_engine *e, gcells *c, const gitem *it, int mi) {
+  if (!cells_grow(e, c, it->to[!mi]))
+    return 0;
+  for (int j = it->from[!mi]; j < it->to[!mi]; ++j)
+    memset(c->used + (size_t)j * (size_t)c->minor + it->from[mi], 1,
+           (size_t)(it->to[mi] - it->from[mi]));
+  return 1;
+}
+
+/* Places every item. first[] receives how many implicit tracks come before
+ * the explicit grid, count[] the tracks in all; the items' lines are moved
+ * to start at 0. */
+static int grid_place(layout_engine *e, const box *b, gitem *items, size_t n,
+                      const gaxis ax[2], int first[2], int count[2]) {
+  int column = (b->cs->grid_auto_flow & STYLE_GRID_FLOW_COLUMN) != 0;
+  int dense = (b->cs->grid_auto_flow & STYLE_GRID_FLOW_DENSE) != 0;
+  int mi = column ? G_ROWS : G_COLS, ma = !mi; /* minor, major axis */
+  uint8_t *known = arena_alloc(e, n * 2);
+  if (known == NULL)
+    return 0;
+  /* (a major axis without a template has only the tracks its items are in) */
+  int lo[2], hi[2];
+  for (int k = 0; k < 2; ++k) {
+    lo[k] = 0;
+    hi[k] = k == mi || ax[k].explicit_n > 0 ? ax[k].explicit_n : -GMAX_LINE;
+  }
+  for (size_t i = 0; i < n; ++i)
+    for (int k = 0; k < 2; ++k) {
+      gitem *it = &items[i];
+      known[2 * i + (size_t)k] = (uint8_t)item_lines(
+          &ax[k], it->b->cs, &it->from[k], &it->to[k]);
+      if (known[2 * i + (size_t)k]) {
+        lo[k] = it->from[k] < lo[k] ? it->from[k] : lo[k];
+        hi[k] = it->to[k] > hi[k] ? it->to[k] : hi[k];
+      }
+    }
+  for (int k = 0; k < 2; ++k) {
+    first[k] = -lo[k];
+    if (hi[k] < lo[k])
+      hi[k] = lo[k];
+    count[k] = hi[k] - lo[k];
+    for (size_t i = 0; i < n; ++i)
+      if (known[2 * i + (size_t)k]) {
+        items[i].from[k] -= lo[k];
+        items[i].to[k] -= lo[k];
+      }
+  }
+#define KNOWN(i, k) known[2 * (i) + (size_t)(k)]
+  /* the minor axis is as long as the longest item needs; items locked to a
+   * major track may still make it longer */
+  for (size_t i = 0; i < n; ++i)
+    if (!KNOWN(i, mi) && items[i].to[mi] > count[mi])
+      count[mi] = items[i].to[mi];
+  if (count[mi] == 0)
+    count[mi] = 1;
+  int longest = count[mi];
+  for (size_t i = 0; i < n; ++i)
+    if (KNOWN(i, ma) && !KNOWN(i, mi))
+      longest += items[i].to[mi];
+  if (longest > 4 * GMAX_LINE)
+    longest = 4 * GMAX_LINE;
+  gcells c = {NULL, 0, longest, 0};
+  if (!cells_grow(e, &c, count[ma] > 0 ? count[ma] : 1))
+    return 0;
+  /* 1. both axes given */
+  for (size_t i = 0; i < n; ++i)
+    if (KNOWN(i, 0) && KNOWN(i, 1) && !cells_take(e, &c, &items[i], mi))
+      return 0;
+  /* 2. the major one given: the first gap in that track */
+  for (size_t i = 0; i < n; ++i) {
+    gitem *it = &items[i];
+    if (!KNOWN(i, ma) || KNOWN(i, mi))
+      continue;
+    int span = it->to[mi], at = 0;
+    if (!dense) /* after those this step put there before */
+      for (size_t j = 0; j < i; ++j)
+        if (KNOWN(j, ma) && !KNOWN(j, mi) && items[j].from[ma] == it->from[ma])
+          at = items[j].to[mi] > at ? items[j].to[mi] : at;
+    while (at + span < c.minor &&
+           !cells_free(&c, at, span, it->from[ma], it->to[ma] - it->from[ma]))
+      ++at;
+    if (at + span > c.minor)
+      at = c.minor - span; /* thousands of columns: overlap */
+    it->from[mi] = at;
+    it->to[mi] = at + span;
+    count[mi] = it->to[mi] > count[mi] ? it->to[mi] : count[mi];
+    if (!cells_take(e, &c, it, mi))
+      return 0;
+  }
+  /* 3. the rest, along a cursor that only a dense grid moves back */
+  int cma = 0, cmi = 0;
+  for (size_t i = 0; i < n; ++i) {
+    gitem *it = &items[i];
+    if (KNOWN(i, ma))
+      continue;
+    int span = it->to[ma];
+    if (dense)
+      cma = cmi = 0;
+    if (KNOWN(i, mi)) {
+      if (!dense && it->from[mi] < cmi)
+        ++cma;
+      cmi = it->from[mi];
+      while (!cells_free(&c, cmi, it->to[mi] - it->from[mi], cma, span))
+        ++cma;
+    } else {
+      int mspan = it->to[mi];
+      while (cmi + mspan > count[mi] || !cells_free(&c, cmi, mspan, cma, span))
+        if (++cmi + mspan > count[mi]) {
+          cmi = 0;
+          ++cma;
+        }
+      it->from[mi] = cmi;
+      it->to[mi] = cmi + mspan;
+    }
+    it->from[ma] = cma;
+    it->to[ma] = cma + span;
+    if (it->to[ma] > count[ma])
+      count[ma] = it->to[ma];
+    if (!cells_take(e, &c, it, mi))
+      return 0;
+  }
+#undef KNOWN
+  return 1;
+}
+
+/* --- track sizing --- */
+
+/* What is asked of the sizes: fill a definite size, or be as small or as
+ * large as the content makes them. */
+typedef enum { FIT_SIZE, FIT_MIN, FIT_MAX } gfit;
+
+typedef struct gsizing {
+  gtrack *t;
+  int n;
+  float avail; /* -1: indefinite */
+  float gap;
+  gfit fit;
+  /* the min- and max-content sizes (margin box) of each item */
+  const float *lo, *hi;
+  float *least; /* the minimum contribution */
+  const float *edges; /* its part that is margin, border and padding if the
+                       * minimum is automatic, else all of it */
+  const gitem *items;
+  size_t nitems;
+  int axis;
+} gsizing;
+
+static float gaps_between(const gsizing *s, int from, int to) {
+  int k = 0;
+  for (int i = from; i < to; ++i)
+    k += !s->t[i].empty;
+  return k > 1 ? s->gap * (float)(k - 1) : 0;
+}
+
+static int intrinsic_size(const gsizing *s, const style_track_size *z) {
+  float v;
+  return z->kind != STYLE_TRACK_FR && !track_spec(z, s->avail, &v);
+}
+
+static int flexible(const gtrack *t) {
+  return t->def->max.kind == STYLE_TRACK_FR;
+}
+
+/* Content sizes reach the tracks in five steps (12.5): three raise the base
+ * sizes, two the limits. */
+enum { P_LEAST, P_MIN_MIN, P_MIN_MAX, P_LIMIT_MIN, P_LIMIT_MAX, P_STEPS };
+
+static int step_takes(const gsizing *s, const gtrack *t, int step) {
+  const style_track_size *lo = &t->def->min, *hi = &t->def->max;
+  if (t->empty)
+    return 0;
+  switch (step) {
+  case P_LEAST:
+    return intrinsic_size(s, lo);
+  case P_MIN_MIN:
+    return lo->kind == STYLE_TRACK_MIN_CONTENT ||
+           lo->kind == STYLE_TRACK_MAX_CONTENT;
+  case P_MIN_MAX:
+    return lo->kind == STYLE_TRACK_MAX_CONTENT;
+  case P_LIMIT_MIN:
+    return t->def->fit || intrinsic_size(s, hi);
+  default:
+    return t->def->fit ||
+           (intrinsic_size(s, hi) && hi->kind != STYLE_TRACK_MIN_CONTENT);
+  }
+}
+
+/* Spreads `extra` evenly over tracks [from, to) that `take` marks, into
+ * .grow, up to each one's room while any has some. Returns what is left. */
+static float spread(gtrack *t, int from, int to, const uint8_t *take,
+                    float extra, int limits) {
+  for (;;) {
+    int open = 0;
+    float least = INF;
+#define ROOM(k)                                                                \
+  (limits ? (t[k].limit >= INF || t[k].growable ? INF : 0) - t[k].grow         \
+          : t[k].limit - t[k].base - t[k].grow)
+    for (int k = from; k < to; ++k)
+      if (take[k] && ROOM(k) > 1e-4f) {
+        ++open;
+        least = minf(least, ROOM(k));
+      }
+    if (open == 0 || extra <= 1e-4f)
+      return extra;
+    float each = minf(least, extra / (float)open);
+    for (int k = from; k < to; ++k)
+      if (take[k] && ROOM(k) > 1e-4f)
+        t[k].grow += each;
+    extra -= each * (float)open;
+#undef ROOM
+  }
+}
+
+/* Plans what one item adds to the tracks it spans in a step. */
+static void plan_item(gsizing *s, size_t i, int step, uint8_t *take) {
+  int from = s->items[i].from[s->axis], to = s->items[i].to[s->axis];
+  int limits = step >= P_LIMIT_MIN, flex = 0, any = 0, content = 0;
+  float have = gaps_between(s, from, to), frs = 0;
+  for (int k = from; k < to; ++k)
+    flex |= flexible(&s->t[k]);
+  for (int k = from; k < to; ++k) {
+    gtrack *t = &s->t[k];
+    t->grow = 0;
+    have += limits && t->limit < INF ? t->limit : t->base;
+    take[k] = step_takes(s, t, step) && (!flex || flexible(t));
+    any += take[k];
+    if (take[k]) {
+      frs += flexible(t) ? t->def->max.fr : 0;
+      t->plan = maxf(t->plan, 0); /* asked, if only for nothing */
+    }
+    content |= take[k] && (t->def->fit || intrinsic_size(s, &t->def->max));
+  }
+  float need = step == P_LEAST ? s->least[i]
+               : step == P_MIN_MIN || step == P_LIMIT_MIN ? s->lo[i]
+                                                          : s->hi[i];
+  float extra = need - have;
+  if (!any || extra <= 0)
+    return;
+  if (frs > 0) { /* in proportion to the flex factors */
+    for (int k = from; k < to; ++k)
+      if (take[k])
+        s->t[k].grow = extra * s->t[k].def->max.fr / frs;
+  } else if ((extra = spread(s->t, from, to, take, extra, limits)) > 1e-4f) {
+    /* past their limits: those sized by content first */
+    int n = 0;
+    for (int k = from; k < to; ++k) {
+      if (!limits && content &&
+          !(s->t[k].def->fit || intrinsic_size(s, &s->t[k].def->max)))
+        take[k] = 0;
+      n += take[k];
+    }
+    for (int k = from; k < to; ++k)
+      if (take[k])
+        s->t[k].grow += extra / (float)n;
+  }
+  for (int k = from; k < to; ++k)
+    s->t[k].plan = maxf(s->t[k].plan, s->t[k].grow);
+}
+
+/* One round of the five steps: for the items in one track, then for those
+ * spanning `span` tracks and no flexible one, then (span 0) for all wider
+ * ones that touch a flexible track. */
+static void fit_items(gsizing *s, int span, uint8_t *take) {
+  for (int step = 0; step < P_STEPS; ++step) {
+    for (int k = 0; k < s->n; ++k)
+      s->t[k].plan = -1;
+    for (size_t i = 0; i < s->nitems; ++i) {
+      int from = s->items[i].from[s->axis], to = s->items[i].to[s->axis];
+      int flex = 0;
+      if (span != 0 ? to - from != span : to - from == 1)
+        continue;
+      for (int k = from; k < to; ++k)
+        flex |= flexible(&s->t[k]);
+      if (span == 1 || flex == (span == 0))
+        plan_item(s, i, step, take);
+    }
+    for (int k = 0; k < s->n; ++k) {
+      gtrack *t = &s->t[k];
+      if (t->plan < 0)
+        continue;
+      if (step < P_LIMIT_MIN) {
+        t->base += t->plan;
+      } else if (step_takes(s, t, step)) {
+        float arg = 0;
+        if (t->limit >= INF) {
+          t->limit = t->base;
+          t->growable = step == P_LIMIT_MIN;
+        }
+        t->limit += t->plan;
+        if (t->def->fit && track_spec(&t->def->max, s->avail, &arg))
+          t->limit = minf(t->limit, maxf(arg, t->base));
+      }
+      t->limit = maxf(t->limit, t->base);
+    }
+  }
+  for (int k = 0; k < s->n; ++k)
+    s->t[k].growable = 0;
+}
+
+/* The size of 1fr that makes the tracks [from, to) fill `space`. */
+static float fr_size(const gsizing *s, int from, int to, float space,
+                     uint8_t *inflexible) {
+  for (int k = from; k < to; ++k)
+    inflexible[k] = !flexible(&s->t[k]) || s->t[k].empty;
+  for (;;) {
+    float left = space - gaps_between(s, from, to), sum = 0;
+    for (int k = from; k < to; ++k)
+      if (inflexible[k])
+        left -= s->t[k].base;
+      else
+        sum += s->t[k].def->max.fr;
+    float fr = maxf(0, left) / maxf(sum, 1);
+    int again = 0;
+    for (int k = from; k < to; ++k)
+      if (!inflexible[k] && fr * s->t[k].def->max.fr < s->t[k].base - EPS)
+        again = inflexible[k] = 1; /* its content needs more */
+    if (!again)
+      return fr;
+  }
+}
+
+static float tracks_total(const gsizing *s) {
+  float sum = gaps_between(s, 0, s->n);
+  for (int i = 0; i < s->n; ++i)
+    sum += s->t[i].base;
+  return sum;
+}
+
+/* Section 12.3 to 12.8. `stretch`: auto tracks share what is left. */
+static void size_tracks(layout_engine *e, gsizing *s, int stretch) {
+  uint8_t *take = arena_alloc(e, ((size_t)s->n + 1) * 2);
+  if (take == NULL)
+    return;
+  uint8_t *span_used = take + s->n + 1;
+  int flex = 0, longest = 0;
+  for (int k = 0; k < s->n; ++k) {
+    gtrack *t = &s->t[k];
+    float v = 0;
+    t->base = t->limit = t->grow = t->plan = 0;
+    t->growable = 0;
+    if (t->empty)
+      continue;
+    if (track_spec(&t->def->min, s->avail, &v))
+      t->base = maxf(0, v);
+    if (!t->def->fit && track_spec(&t->def->max, s->avail, &v))
+      t->limit = maxf(t->base, v);
+    else
+      t->limit = INF;
+    flex |= flexible(t);
+  }
+  for (size_t i = 0; i < s->nitems; ++i) {
+    int from = s->items[i].from[s->axis], to = s->items[i].to[s->axis];
+    longest = to - from > longest ? to - from : longest;
+    span_used[to - from] = 1;
+    /* an automatic minimum does not push tracks past fixed maximums */
+    float cap = gaps_between(s, from, to), v;
+    int fixed = 1;
+    for (int k = from; k < to; ++k)
+      if (to - from > 1 && flexible(&s->t[k]))
+        s->least[i] = s->edges[i]; /* nor widen several when one can flex */
+    for (int k = from; k < to && fixed; ++k) {
+      fixed = !s->t[k].def->fit && track_spec(&s->t[k].def->max, s->avail, &v);
+      cap += fixed ? v : 0;
+    }
+    if (fixed)
+      s->least[i] = maxf(minf(s->least[i], cap), s->edges[i]);
+  }
+  /* content sizes: items in one track first, then ever wider ones; those
+   * that touch a flexible track last */
+  for (int span = 1; span <= longest; ++span)
+    if (span_used[span])
+      fit_items(s, span, take);
+  if (flex)
+    fit_items(s, 0, take);
+  float sum = gaps_between(s, 0, s->n);
+  for (int k = 0; k < s->n; ++k) {
+    gtrack *t = &s->t[k];
+    if (t->limit >= INF)
+      t->limit = t->base;
+    sum += t->base;
+  }
+  /* grow up to the limits */
+  if (s->fit == FIT_MAX || (s->fit == FIT_SIZE && s->avail < 0)) {
+    for (int k = 0; k < s->n; ++k)
+      s->t[k].base = s->t[k].limit;
+  } else if (s->fit == FIT_SIZE && s->avail > sum) {
+    memset(take, 1, (size_t)s->n);
+    for (int k = 0; k < s->n; ++k)
+      s->t[k].grow = 0;
+    spread(s->t, 0, s->n, take, s->avail - sum, 0);
+    for (int k = 0; k < s->n; ++k)
+      s->t[k].base += s->t[k].grow;
+  }
+  /* fr */
+  if (flex && s->fit != FIT_MIN) {
+    float fr = 0;
+    if (s->avail >= 0) {
+      fr = fr_size(s, 0, s->n, s->avail, take);
+    } else { /* as large as the content asks for */
+      for (int k = 0; k < s->n; ++k)
+        if (flexible(&s->t[k]))
+          fr = maxf(fr, s->t[k].base / maxf(1, s->t[k].def->max.fr));
+      for (size_t i = 0; i < s->nitems; ++i) {
+        int from = s->items[i].from[s->axis], to = s->items[i].to[s->axis];
+        int f = 0;
+        for (int k = from; k < to; ++k)
+          f |= flexible(&s->t[k]);
+        if (f)
+          fr = maxf(fr, fr_size(s, from, to, s->hi[i], take));
+      }
+    }
+    for (int k = 0; k < s->n; ++k)
+      if (flexible(&s->t[k]) && !s->t[k].empty)
+        s->t[k].base = maxf(s->t[k].base, fr * s->t[k].def->max.fr);
+  }
+  if (stretch && s->avail >= 0 && s->fit == FIT_SIZE) {
+    float left = s->avail - tracks_total(s);
+    int autos = 0;
+    for (int k = 0; k < s->n; ++k)
+      autos += !s->t[k].empty && !s->t[k].def->fit &&
+               s->t[k].def->max.kind == STYLE_TRACK_AUTO;
+    for (int k = 0; k < s->n && left > 0 && autos > 0; ++k)
+      if (!s->t[k].empty && !s->t[k].def->fit &&
+          s->t[k].def->max.kind == STYLE_TRACK_AUTO)
+        s->t[k].base += left / (float)autos;
+  }
+}
+
+/* A container's grid: its items placed, its tracks set up. */
+typedef struct grid {
+  gitem *items;
+  size_t n;
+  gtrack *t[2];
+  int count[2];
+  float gap[2];
+} grid;
+
+static int grid_setup(layout_engine *e, box *b, float cw, float ch, grid *g) {
+  memset(g, 0, sizeof *g);
+  for (box *c = b->first; c; c = c->next)
+    g->n += !c->is_abs;
+  g->gap[G_COLS] = maxf(0, resolve(b->cs->column_gap, cw));
+  g->gap[G_ROWS] = maxf(0, resolve(b->cs->row_gap, ch));
+  float least = -1;
+  if (spec(b->cs->min_height, -1, &least))
+    least = maxf(0, to_border_h(b, least) - pb_v(b));
+  gaxis ax[2];
+  axis_init(&ax[0], b, G_COLS, cw, -1, g->gap[G_COLS]);
+  axis_init(&ax[1], b, G_ROWS, ch, least, g->gap[G_ROWS]);
+  g->items = arena_alloc(e, (g->n + 1) * sizeof *g->items);
+  if (g->items == NULL)
+    return 0;
+  size_t k = 0;
+  for (box *c = b->first; c; c = c->next)
+    if (!c->is_abs) { /* sorted by `order` (stable) */
+      size_t q = k++;
+      while (q > 0 && g->items[q - 1].b->cs->order > c->cs->order) {
+        g->items[q] = g->items[q - 1];
+        --q;
+      }
+      g->items[q].b = c;
+    }
+  int first[2];
+  if (!grid_place(e, b, g->items, g->n, ax, first, g->count))
+    return 0;
+  for (int a = 0; a < 2; ++a) {
+    g->t[a] = arena_alloc(e, ((size_t)g->count[a] + 1) * sizeof *g->t[a]);
+    if (g->t[a] == NULL)
+      return 0;
+    for (int i = 0; i < g->count[a]; ++i) {
+      g->t[a][i].def = track_def(&ax[a], i - first[a]);
+      g->t[a][i].empty = (uint8_t)auto_fit_track(&ax[a], i - first[a]);
+    }
+    for (size_t i = 0; i < g->n; ++i)
+      for (int j = g->items[i].from[a]; j < g->items[i].to[a]; ++j)
+        g->t[a][j].empty = 0;
+  }
+  return 1;
+}
+
+static int scrolls_over(const box *b) {
+  return b->cs->overflow_x != STYLE_OVERFLOW_VISIBLE ||
+         b->cs->overflow_y != STYLE_OVERFLOW_VISIBLE;
+}
+
+/* Sizes the columns; cw -1 for the container's own content sizes. */
+static void grid_columns(layout_engine *e, const box *b, grid *g, float cw,
+                         gfit fit) {
+  float *lo = arena_alloc(e, (g->n * 4 + 1) * sizeof *lo);
+  if (lo == NULL)
+    return;
+  float *hi = lo + g->n, *least = hi + g->n, *edges = least + g->n;
+  for (size_t i = 0; i < g->n; ++i) {
+    box *c = g->items[i].b;
+    const style_computed *cs = c->cs;
+    float m = edge_px(c, L) + edge_px(c, R);
+    intrinsic(e, c, &lo[i], &hi[i]);
+    lo[i] += m;
+    hi[i] += m;
+    least[i] = edges[i] = lo[i];
+    if (cs->width.unit != STYLE_UNIT_PX && !c->replaced) {
+      float v;
+      resolve_edges(c, -1);
+      edges[i] = m + pb_h(c);
+      if (spec(cs->min_width, -1, &v)) /* that instead of the content */
+        least[i] = edges[i] = m + to_border_w(c, v);
+      else if (scrolls_over(c)) /* it can scroll: no automatic minimum */
+        least[i] = edges[i];
+    }
+  }
+  uint8_t jc = b->cs->justify_content;
+  gsizing s = {g->t[G_COLS], g->count[G_COLS], cw,    g->gap[G_COLS], fit, lo,
+               hi,           least,            edges, g->items,       g->n,
+               G_COLS};
+  size_tracks(e, &s, jc == STYLE_ALIGN_NORMAL || jc == STYLE_ALIGN_STRETCH);
+}
+
+static void grid_intrinsic(layout_engine *e, box *b, float *lo, float *hi) {
+  for (int max = 0; max < 2 && !e->nomem; ++max) {
+    grid g;
+    if (!grid_setup(e, b, -1, -1, &g))
+      return;
+    grid_columns(e, b, &g, -1, max ? FIT_MAX : FIT_MIN);
+    float sum = 0;
+    int k = 0;
+    for (int i = 0; i < g.count[G_COLS]; ++i)
+      if (!g.t[G_COLS][i].empty) {
+        sum += g.t[G_COLS][i].base;
+        ++k;
+      }
+    *(max ? hi : lo) = sum + (k > 1 ? g.gap[G_COLS] * (float)(k - 1) : 0);
+  }
+}
+
+/* Gives each track its position within `size` (-1: no room to spare).
+ * Returns the end of the last one. */
+static float place_tracks(gtrack *t, int n, float gap, float size,
+                          uint8_t align) {
+  float total = 0;
+  int k = 0;
+  for (int i = 0; i < n; ++i)
+    if (!t[i].empty) {
+      total += t[i].base;
+      ++k;
+    }
+  if (k > 1)
+    total += gap * (float)(k - 1);
+  float left = size >= 0 ? size - total : 0, at = 0, between = 0;
+  switch (align) {
+  case STYLE_ALIGN_END:
+    at = left;
+    break;
+  case STYLE_ALIGN_CENTER:
+    at = left / 2;
+    break;
+  case STYLE_ALIGN_SPACE_BETWEEN:
+    if (left > 0 && k > 1)
+      between = left / (float)(k - 1);
+    break;
+  case STYLE_ALIGN_SPACE_AROUND:
+    if (left > 0 && k > 0) {
+      between = left / (float)k;
+      at = between / 2;
+    }
+    break;
+  case STYLE_ALIGN_SPACE_EVENLY:
+    if (left > 0)
+      at = between = left / (float)(k + 1);
+    break;
+  default:
+    break;
+  }
+  float end = at;
+  for (int i = 0; i < n; ++i) {
+    t[i].pos = at;
+    if (t[i].empty)
+      continue;
+    end = at + t[i].base;
+    at = end + gap + between;
+  }
+  return end;
+}
+
+/* The start and size of tracks [from, to). */
+static float area_of(const gtrack *t, int from, int to, float *size) {
+  *size = t[to - 1].pos + t[to - 1].base - t[from].pos;
+  return t[from].pos;
+}
+
+static uint8_t item_align(uint8_t self, uint8_t items, const box *c) {
+  uint8_t a = self == STYLE_ALIGN_AUTO ? items : self;
+  if (a == STYLE_ALIGN_NORMAL) /* pictures keep their size */
+    a = c->replaced ? STYLE_ALIGN_START : STYLE_ALIGN_STRETCH;
+  return a;
+}
+
+/* The offset of an item in its area on one axis; `s` and `n` are the sides
+ * its margins are on. */
+static float align_offset(const box *c, float room, uint8_t align, int s,
+                          int n) {
+  if (c->mauto[s] || c->mauto[n]) {
+    room = maxf(room, 0);
+    return c->mauto[s] && c->mauto[n] ? room / 2 : c->mauto[s] ? room : 0;
+  }
+  return align == STYLE_ALIGN_END      ? room
+         : align == STYLE_ALIGN_CENTER ? room / 2
+                                       : 0;
+}
+
+/* An item's border-box width in an area `aw` wide. */
+static float item_width(layout_engine *e, const box *b, box *c, float aw) {
+  resolve_edges(c, aw);
+  float room = aw - c->m[L] - c->m[R], v;
+  if (item_align(c->cs->justify_self, b->cs->justify_items, c) ==
+          STYLE_ALIGN_STRETCH &&
+      !c->mauto[L] && !c->mauto[R] && !c->replaced &&
+      !spec(c->cs->width, aw, &v))
+    return clamp_w(c, room, aw);
+  return fit_width(e, c, aw, room);
+}
+
+/* h: the items' heights, margins included. */
+static void grid_rows(layout_engine *e, const box *b, grid *g, float ch,
+                      const float *h) {
+  float *least = arena_alloc(e, (g->n * 2 + 1) * sizeof *least);
+  if (least == NULL)
+    return;
+  float *edges = least + g->n;
+  for (size_t i = 0; i < g->n; ++i) {
+    const box *c = g->items[i].b;
+    least[i] = edges[i] = h[i];
+    if (c->cs->height.unit != STYLE_UNIT_PX && !c->replaced) {
+      float v;
+      edges[i] = c->m[T] + c->m[B] + pb_v(c);
+      if (spec(c->cs->min_height, -1, &v))
+        least[i] = edges[i] = c->m[T] + c->m[B] + to_border_h(c, v);
+      else if (scrolls_over(c))
+        least[i] = edges[i];
+    }
+  }
+  uint8_t ac = b->cs->align_content;
+  gsizing s = {g->t[G_ROWS], g->count[G_ROWS], ch,    g->gap[G_ROWS],
+               FIT_SIZE,     h,                h,     least,
+               edges,        g->items,         g->n,  G_ROWS};
+  size_tracks(e, &s, ac == STYLE_ALIGN_NORMAL || ac == STYLE_ALIGN_STRETCH);
+}
+
+static int of_percent(const style_track_size *z) {
+  return z->kind == STYLE_TRACK_LENGTH && z->length.unit != STYLE_UNIT_PX;
+}
+
+static float grid_layout(layout_engine *e, box *b, float cw, float ch) {
+  float cx = b->bd[L] + b->pd[L], cy = b->bd[T] + b->pd[T];
+  for (box *c = b->first; c; c = c->next) {
+    c->posref = b;
+    if (c->is_abs) {
+      c->sref = b;
+      c->sx = cx;
+      c->sy = cy;
+    }
+  }
+  grid g;
+  if (!grid_setup(e, b, cw, ch, &g))
+    return 0;
+  gtrack *cols = g.t[G_COLS], *rows = g.t[G_ROWS];
+  grid_columns(e, b, &g, cw, FIT_SIZE);
+  place_tracks(cols, g.count[G_COLS], g.gap[G_COLS], cw,
+               b->cs->justify_content);
+
+  /* heights in the columns' widths make the rows */
+  float *h = arena_alloc(e, (g.n * 2 + 1) * sizeof *h);
+  if (h == NULL)
+    return 0;
+  float *w = h + g.n;
+  for (size_t i = 0; i < g.n && !e->nomem; ++i) {
+    box *c = g.items[i].b;
+    float aw;
+    area_of(cols, g.items[i].from[G_COLS], g.items[i].to[G_COLS], &aw);
+    w[i] = item_width(e, b, c, aw);
+    lay_box(e, c, aw, -1, w[i], -1);
+    h[i] = c->h + c->m[T] + c->m[B];
+  }
+  grid_rows(e, b, &g, ch, h);
+  float total = place_tracks(rows, g.count[G_ROWS], g.gap[G_ROWS], ch,
+                             b->cs->align_content);
+  if (ch < 0) {
+    /* min-height: 100vh and the like is room for fr and auto rows; and rows
+     * of a percentage take it of the height that came out */
+    float least = 0;
+    int again = 0;
+    if (spec(b->cs->min_height, -1, &least)) {
+      least = to_border_h(b, least) - pb_v(b);
+      again = total < least;
+    }
+    for (int k = 0; k < g.count[G_ROWS]; ++k)
+      again |= of_percent(&rows[k].def->min) || of_percent(&rows[k].def->max);
+    if (again) {
+      total = maxf(total, least);
+      grid_rows(e, b, &g, total, h);
+      place_tracks(rows, g.count[G_ROWS], g.gap[G_ROWS], total,
+                   b->cs->align_content);
+    }
+  }
+
+  /* the items in their areas */
+  int rtl = b->cs->direction == STYLE_DIR_RTL;
+  for (size_t i = 0; i < g.n && !e->nomem; ++i) {
+    const gitem *it = &g.items[i];
+    box *c = it->b;
+    float aw, ah;
+    float ax = area_of(cols, it->from[G_COLS], it->to[G_COLS], &aw);
+    float ay = area_of(rows, it->from[G_ROWS], it->to[G_ROWS], &ah);
+    uint8_t ji = item_align(c->cs->justify_self, b->cs->justify_items, c);
+    uint8_t ai = item_align(c->cs->align_self, b->cs->align_items, c);
+    float fh = -1, v;
+    if (ai == STYLE_ALIGN_STRETCH && !c->mauto[T] && !c->mauto[B] &&
+        !c->replaced && !spec(c->cs->height, ah, &v))
+      fh = clamp_h(c, maxf(0, ah - c->m[T] - c->m[B]), ah);
+    lay_box(e, c, aw, ah, w[i], fh);
+    float ox = align_offset(c, aw - c->w - c->m[L] - c->m[R], ji, rtl ? R : L,
+                            rtl ? L : R);
+    c->x = rtl ? cx + cw - ax - ox - c->m[R] - c->w : cx + ax + ox + c->m[L];
+    c->y = cy + ay +
+           align_offset(c, ah - c->h - c->m[T] - c->m[B], ai, T, B) + c->m[T];
+    if (!b->has_fb && c->has_fb) {
+      b->fb = b->lb = c->y + c->fb;
+      b->has_fb = b->has_lb = 1;
+    }
+  }
+  return ch >= 0 ? ch : total;
+}
+
 /* --- the box algorithm -------------------------------------------------- */
 
 static void lay_box(layout_engine *e, box *b, float cbw, float cbh,
@@ -2589,6 +3603,11 @@ static void lay_box(layout_engine *e, box *b, float cbw, float cbh,
   switch (algo_of(b)) {
   case ALGO_FLEX:
     content = flex_layout(e, b, cw, ch);
+    b->mt = mc_of(b->m[T]);
+    b->mb = mc_of(b->m[B]);
+    break;
+  case ALGO_GRID:
+    content = grid_layout(e, b, cw, ch);
     b->mt = mc_of(b->m[T]);
     b->mb = mc_of(b->m[B]);
     break;

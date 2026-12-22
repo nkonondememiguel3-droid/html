@@ -389,6 +389,106 @@ UT_TEST(media_with_variables) {
   NEAR(100, cs("p")->width.value);
 }
 
+/* --- grid values --------------------------------------------------------------- */
+
+static int refused(const char *decl) {
+  char css[512];
+  snprintf(css, sizeof css, "#p { %s }", decl);
+  setup(css, "<p id=p>x");
+  return strstr(logs, "invalid value") != NULL;
+}
+
+UT_TEST(grid_templates) {
+  setup("#p { grid-template-columns: [a] 10px [b c] repeat(2, 1fr [d]) "
+        "minmax(1em, calc(50% + 1px)) fit-content(20%); font-size: 10px }",
+        "<p id=p>x");
+  const style_grid_tracks *t = cs("p")->grid_template_columns;
+  UT_ASSERT_EQ_STR("", logs);
+  UT_ASSERT_NOT_NULL(t);
+  UT_ASSERT_EQ_UINT(5, t->n);
+  UT_ASSERT_EQ_INT(STYLE_TRACK_FR, t->tracks[2].max.kind);
+  UT_ASSERT_EQ_INT(STYLE_TRACK_AUTO, t->tracks[2].min.kind);
+  NEAR(10, t->tracks[3].min.length.value);
+  NEAR(101, style_length_px(t->tracks[3].max.length, 200));
+  UT_ASSERT(t->tracks[4].fit);
+  UT_ASSERT_EQ_UINT(5, t->nnames); /* a, b, c, d, d */
+  UT_ASSERT_EQ_STR("d", t->names[4].name);
+  UT_ASSERT_EQ_UINT(3, t->names[4].line);
+  UT_ASSERT_NULL(cs("p")->grid_template_rows);
+}
+
+UT_TEST(grid_shorthands) {
+  setup("#p { grid: 'a a' 10px 'b c' / 1fr 2fr; grid-area: b }",
+        "<p id=p>x");
+  const style_computed *c = cs("p");
+  UT_ASSERT_EQ_STR("", logs);
+  UT_ASSERT_EQ_UINT(2, c->grid_template_rows->n);
+  UT_ASSERT_EQ_UINT(2, c->grid_template_columns->n);
+  UT_ASSERT_EQ_UINT(3, c->grid_template_areas->n);
+  UT_ASSERT_EQ_UINT(2, c->grid_template_areas->areas[0].col_end);
+  for (int i = 0; i < 4; ++i)
+    UT_ASSERT_EQ_STR("b", c->grid_line[i].name);
+  setup("#p { grid: auto-flow dense 20px / repeat(3, 1fr);"
+        "     grid-row: span 2; grid-column: 2 / -1; place-items: center end }",
+        "<p id=p>x");
+  c = cs("p");
+  UT_ASSERT_EQ_STR("", logs);
+  UT_ASSERT_EQ_INT(STYLE_GRID_FLOW_DENSE, c->grid_auto_flow);
+  UT_ASSERT_EQ_UINT(1, c->grid_auto_rows->n);
+  UT_ASSERT_EQ_UINT(3, c->grid_template_columns->n);
+  UT_ASSERT(c->grid_line[STYLE_GRID_ROW_START].span);
+  UT_ASSERT_EQ_INT(0, c->grid_line[STYLE_GRID_ROW_END].number); /* auto */
+  UT_ASSERT_EQ_INT(-1, c->grid_line[STYLE_GRID_COLUMN_END].number);
+  UT_ASSERT_EQ_INT(STYLE_ALIGN_CENTER, c->align_items);
+  UT_ASSERT_EQ_INT(STYLE_ALIGN_END, c->justify_items);
+  setup("#p { grid: 1fr / auto-flow }", "<p id=p>x");
+  UT_ASSERT_EQ_INT(STYLE_GRID_FLOW_COLUMN, cs("p")->grid_auto_flow);
+}
+
+UT_TEST(grid_values_with_variables_and_media) {
+  setup("#p { --cols: 3; grid-template-columns: repeat(var(--cols), 1fr) }"
+        "@media (max-width: 500px) { #p { --cols: 1 } }",
+        "<p id=p>x");
+  UT_ASSERT_EQ_UINT(3, cs("p")->grid_template_columns->n);
+  style_set_viewport(eng, 400, 600);
+  compute();
+  UT_ASSERT_EQ_UINT(1, cs("p")->grid_template_columns->n);
+}
+
+UT_TEST(bad_grid_values_are_refused) {
+  static const char *const bad[] = {
+      "grid-template-columns: 1fr -2fr",
+      "grid-template-columns: minmax(1fr, 2px)",
+      "grid-template-columns: minmax(1px)",
+      "grid-template-columns: repeat(0, 1px)",
+      "grid-template-columns: repeat(2)",
+      "grid-template-columns: repeat(auto-fill, 1fr)",
+      "grid-template-columns: repeat(auto-fill, 1px) auto",
+      "grid-template-columns: repeat(auto-fill, 1px) repeat(auto-fit, 1px)",
+      "grid-template-columns: [a",
+      "grid-template-columns: [span] 1px",
+      "grid-template-columns: [a]",
+      "grid-template-columns: subgrid",
+      "grid-auto-rows: [a] 1px",
+      "grid-template-areas: 'a b' 'a'",
+      "grid-template-areas: 'a b a'",
+      "grid-template-areas: 'a a' 'a b'",
+      "grid-template-areas: 'a b' 'b a'",
+      "grid-template-areas: 'a a' 'b a'",
+      "grid-template-areas: ''",
+      "grid-row: 0",
+      "grid-row: span",
+      "grid-row: span -1",
+      "grid-row: 1 / 2 / 3",
+      "grid-row: 1.5",
+      "grid-area: 1 / 2 / 3 / 4 / 5",
+      "grid-auto-flow: dense dense",
+      "grid: 1px",
+      "justify-items: auto"};
+  for (size_t i = 0; i < UT_COUNT(bad); ++i)
+    UT_ASSERT_MSG(refused(bad[i]), "'%s' was accepted", bad[i]);
+}
+
 int main(void) {
   static const ut_case cases[] = {
       UT_CASE(calc_adds_and_scales),
@@ -412,6 +512,10 @@ int main(void) {
       UT_CASE(invalid_media_queries_are_reported),
       UT_CASE(media_rules_keep_their_place_in_the_cascade),
       UT_CASE(media_with_variables),
+      UT_CASE(grid_templates),
+      UT_CASE(grid_shorthands),
+      UT_CASE(grid_values_with_variables_and_media),
+      UT_CASE(bad_grid_values_are_refused),
   };
   ut_set_teardown(teardown);
   return ut_run("css_values", cases, UT_COUNT(cases));

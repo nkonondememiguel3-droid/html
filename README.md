@@ -49,6 +49,7 @@ and a Vulkan 1.3 renderer draws it in a native window, on Windows and Linux.
 ./scripts/run-example.ps1 profile                        # images and forms
 ./scripts/run-example.ps1 profile --selftest             # typing, clicks, submit, headless
 ./scripts/run-example.ps1 profile --screenshot p.ppm     # the self-test's last frame
+./scripts/run-example.ps1 dashboard                      # grid, var(), calc(), @media
 ./scripts/run-example.ps1 java_notes                     # htmlui.dll driven from Java
 ./scripts/run-example.ps1 java_notes --selftest          # the same, headless
 ./scripts/run-example.ps1 conc_pages -Config Release     # parallel layout of 400 pages
@@ -81,7 +82,7 @@ Or directly: `cmake --preset linux`, `cmake --build --preset linux-debug`,
 | `src/embed/` | `htmlui.dll` / `libhtmlui.so`: the whole library behind one frozen C ABI (`htmlui.h`, exports in `htmlui.def`) |
 | `src/dom/` | document tree over lexbor (`dom.h`, no lexbor types exposed): parsing, navigation, attributes, classes, id/class lookup, edits, dirty flags |
 | `src/style/` | CSS tokenizer, properties and shorthands, selectors, stylesheet parser, and the cascade engine (`style.h`): computed styles with incremental restyling |
-| `src/layout/` | box tree, block flow with margin collapsing, line breaking, inline-block, flexbox, positioning, paint order, hit testing (`layout.h`) |
+| `src/layout/` | box tree, block flow with margin collapsing, line breaking, inline-block, flexbox, grid, positioning, paint order, hit testing (`layout.h`) |
 | `src/text/` | fonts (files and the installed ones: the Windows font folder, fontconfig on Linux; CSS weight matching, per-character fallback), HarfBuzz shaping, bidi and line breaks, glyph atlas (`text.h`) |
 | `src/text_layout/` | plugs the text system into layout (measurer, bidi, UAX #14) and painting (`text_layout.h`) |
 | `src/watch/` | folder watcher for hot reload: ReadDirectoryChangesW or inotify on its own thread, debounced (`watch.h`) |
@@ -191,8 +192,24 @@ combinators, `:hover :active :focus :focus-within :checked :disabled
 families, `:not() :is() :where()`, and `!important`. The cascade orders
 user-agent, author and inline declarations, applies inheritance and the
 `inherit`/`initial`/`unset` keywords, and resolves `em rem vw vh vmin vmax`
-and `currentColor`. Not yet: `@media` and other at-rules, `var()`, `calc()`,
-pseudo-elements, CSS nesting. They are skipped and reported to the log.
+and `currentColor`. Not yet: at-rules other than `@media`, pseudo-elements,
+CSS nesting, `env()`, `attr()`. They are skipped and reported to the log.
+
+- **Custom properties** (`--accent: teal`, `var(--accent, fallback)`)
+  cascade and inherit like any property, may refer to each other, and work
+  in shorthands, in math and in grid templates. Changing one, by class,
+  `style=""` or an `@media` block, restyles what is below it. Names are
+  case-sensitive, and those that refer to themselves in a circle have no
+  value.
+- **Math:** `calc()`, `min()`, `max()` and `clamp()`, nested as you like,
+  wherever a length, percentage or number goes. Percentages mixed with
+  lengths wait for layout: `style_length` then has the unit
+  `STYLE_UNIT_CALC`, and `style_length_px` gives the pixels for a base.
+- **`@media`:** width, height, aspect-ratio (with `min-`/`max-`, or as
+  `400px <= width < 800px`), orientation, hover, pointer,
+  `prefers-color-scheme` (always light for now) and
+  `prefers-reduced-motion`, with `and`, `or`, `not` and lists; blocks can be
+  nested. They are looked at again when the window changes size.
 
 ## Layout and painting
 
@@ -218,14 +235,25 @@ collapsing), inline formatting (line breaking, `white-space`,
 `text-align`, `line-height`, inline boxes with padding and borders,
 inline-block), flexbox (direction, wrap, grow/shrink/basis with min/max
 clamping, content-based minimum sizes, `justify-content`, `align-*`,
-`gap`, `order`, auto margins), `position` relative/absolute/fixed, overflow
+`gap`, `order`, auto margins), grid (below), `position` relative/absolute/fixed, overflow
 clipping, `z-index`, opacity, list markers, `direction` with bidi
 reordering per line. As in browsers, the root's background (or body's, if
 the root has none) fills the whole window. Text is measured through a callback
 (`layout_set_measurer`); `text_layout.h` provides one with real fonts. Not yet:
-floats, tables, grid, baseline alignment in flex, `vertical-align`,
+floats, tables, baseline alignment in flex and grid, `vertical-align`,
 scrolling containers, incremental relayout (each change relays out the
 whole page).
+
+**Grid.** `grid-template-columns` / `-rows` with lengths, percentages, `fr`,
+`auto`, `min-content`, `max-content`, `minmax()`, `fit-content()`,
+`repeat()` with a number, `auto-fill` or `auto-fit`, and named lines;
+`grid-template-areas`; `grid-auto-rows` / `-columns` / `-flow` (`dense`
+too); items placed by line, name, area or `span`; the shorthands `grid`,
+`grid-template`, `grid-area`, `grid-row`, `grid-column` and `place-*`;
+`justify-*` and `align-*`, gaps, `order`, right-to-left. Not yet:
+`subgrid`, baseline alignment, and grid areas as the containing block of
+absolutely positioned children. `examples/dashboard` uses all four: grid,
+variables, math and `@media`.
 
 The engine follows two layout libraries' designs. From Clay: all memory of
 a run in arenas, reset rather than freed; boxes in one flat array in
@@ -234,7 +262,7 @@ measurer must depend only on the text and the font properties: family,
 size, weight, style, letter-spacing; setting a measurer drops the cache).
 From Taffy: a layout tree of its own, separate from the DOM and the
 styles; one dispatch point choosing the algorithm that lays out a box's
-children (flow, inline, flex; grid will be one more); and a per-box cache
+children (flow, inline, flex, grid); and a per-box cache
 of inline layout keyed on the available width, so measuring and then
 placing a flex item lays its lines out once.
 

@@ -67,6 +67,19 @@ typedef enum css_prop {
   CSS_PROP_ROW_GAP,
   CSS_PROP_COLUMN_GAP,
   CSS_PROP_ORDER,
+  CSS_PROP_JUSTIFY_ITEMS,
+  CSS_PROP_JUSTIFY_SELF,
+  /* the grid properties: css_grid_prop needs them in one piece */
+  CSS_PROP_GRID_TEMPLATE_ROWS,
+  CSS_PROP_GRID_TEMPLATE_COLUMNS,
+  CSS_PROP_GRID_TEMPLATE_AREAS,
+  CSS_PROP_GRID_AUTO_ROWS,
+  CSS_PROP_GRID_AUTO_COLUMNS,
+  CSS_PROP_GRID_AUTO_FLOW,
+  CSS_PROP_GRID_ROW_START, /* .. in the order of style_computed.grid_line */
+  CSS_PROP_GRID_COLUMN_START,
+  CSS_PROP_GRID_ROW_END,
+  CSS_PROP_GRID_COLUMN_END,
   CSS_PROP_COLOR,
   CSS_PROP_BACKGROUND_COLOR,
   CSS_PROP_OPACITY,
@@ -106,8 +119,14 @@ typedef enum css_value_kind {
   CSS_V_BOLDER,
   CSS_V_LIGHTER,
   CSS_V_CALC,  /* calc; unit = 1: negative results count as 0 */
-  CSS_V_TOKENS /* tokens: not parsed yet, for var() */
+  CSS_V_TOKENS, /* tokens: not parsed yet, for var() */
+  CSS_V_TRACKS, /* tracks */
+  CSS_V_AREAS,  /* areas */
+  CSS_V_LINE    /* line */
 } css_value_kind;
+
+/* Keyword idents shared by length-like properties (css_value.ident). */
+enum { CSS_KW_AUTO = 1, CSS_KW_NONE, CSS_KW_NORMAL, CSS_KW_CONTENT };
 
 typedef enum css_unit {
   CSS_UNIT_PX = 0,
@@ -141,6 +160,9 @@ typedef struct css_value {
     const char *str;
     const struct style_calc *calc;
     const css_tokens_value *tokens; /* any kind, for a custom property */
+    const struct css_tracks *tracks; /* css_grid.h */
+    const struct style_grid_areas *areas;
+    const struct style_grid_line *line;
   };
 } css_value;
 
@@ -180,6 +202,9 @@ css_parse_result css_parse_declaration(const char *name, size_t name_len,
                                        css_decl_list *out, css_arena **arena);
 
 void css_decl_list_free(css_decl_list *list);
+
+/* A non-negative length or percentage in one token. */
+int css_parse_length_percent(const css_token *t, css_value *v);
 
 /* Whether `name` is a property or shorthand this parser implements. */
 int css_property_known(const char *name, size_t len);

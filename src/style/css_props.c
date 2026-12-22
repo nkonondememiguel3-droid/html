@@ -4,15 +4,13 @@
 #include "ui_mem.h"
 #include "css_props.h"
 #include "css_calc.h"
+#include "css_grid.h"
 #include "css_vars.h"
 #include "style.h"
 
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
-
-/* Keyword idents shared by length-like properties (css_value.ident). */
-enum { KW_NONE_SET = 0, KW_AUTO, KW_NONE, KW_NORMAL, KW_CONTENT };
 
 /* --- arena -------------------------------------------------------------- */
 
@@ -503,6 +501,11 @@ static int parse_length(const comp *c, unsigned flags, css_value *v) {
   return 1;
 }
 
+int css_parse_length_percent(const css_token *t, css_value *v) {
+  comp c = {t, t + 1};
+  return parse_length(&c, LEN_PERCENT, v);
+}
+
 /* A number of at least `min`; math below it is raised to it. */
 static int parse_number(const comp *c, double min, float *out) {
   if (!is_single(c) || c->b->type != CSS_TOK_NUMBER)
@@ -580,6 +583,8 @@ static const kwmap k_display[] = {
     {"flex", STYLE_DISPLAY_FLEX},
     {"inline-flex", STYLE_DISPLAY_INLINE_FLEX},
     {"list-item", STYLE_DISPLAY_LIST_ITEM},
+    {"grid", STYLE_DISPLAY_GRID},
+    {"inline-grid", STYLE_DISPLAY_INLINE_GRID},
     {"none", STYLE_DISPLAY_NONE},
     {"flow-root", STYLE_DISPLAY_BLOCK},
     {NULL, 0}};
@@ -646,6 +651,14 @@ static const kwmap k_align_self[] = {
     {"start", STYLE_ALIGN_START},       {"self-start", STYLE_ALIGN_START},
     {"flex-end", STYLE_ALIGN_END},      {"end", STYLE_ALIGN_END},
     {"self-end", STYLE_ALIGN_END},      {"center", STYLE_ALIGN_CENTER},
+    {"baseline", STYLE_ALIGN_BASELINE}, {NULL, 0}};
+static const kwmap k_justify_self[] = {
+    {"auto", STYLE_ALIGN_AUTO},         {"normal", STYLE_ALIGN_NORMAL},
+    {"stretch", STYLE_ALIGN_STRETCH},   {"flex-start", STYLE_ALIGN_START},
+    {"start", STYLE_ALIGN_START},       {"self-start", STYLE_ALIGN_START},
+    {"left", STYLE_ALIGN_START},        {"flex-end", STYLE_ALIGN_END},
+    {"end", STYLE_ALIGN_END},           {"self-end", STYLE_ALIGN_END},
+    {"right", STYLE_ALIGN_END},         {"center", STYLE_ALIGN_CENTER},
     {"baseline", STYLE_ALIGN_BASELINE}, {NULL, 0}};
 static const kwmap k_align_content[] = {
     {"normal", STYLE_ALIGN_NORMAL},
@@ -737,7 +750,8 @@ typedef enum {
   K_FONT_WEIGHT,
   K_LINE_HEIGHT,
   K_LETTER_SPACING,
-  K_TEXT_DECORATION
+  K_TEXT_DECORATION,
+  K_GRID /* css_grid.c */
 } prop_kind;
 
 typedef struct {
@@ -816,6 +830,19 @@ static const prop_info k_props[CSS_PROP_COUNT] = {
     [CSS_PROP_ROW_GAP] = {"row-gap", K_GAP, 0, NULL},
     [CSS_PROP_COLUMN_GAP] = {"column-gap", K_GAP, 0, NULL},
     [CSS_PROP_ORDER] = {"order", K_INT, 0, NULL},
+    [CSS_PROP_JUSTIFY_ITEMS] = {"justify-items", K_KEYWORD, 0,
+                                k_justify_self + 1}, /* no auto */
+    [CSS_PROP_JUSTIFY_SELF] = {"justify-self", K_KEYWORD, 0, k_justify_self},
+    [CSS_PROP_GRID_TEMPLATE_ROWS] = {"grid-template-rows", K_GRID, 0, NULL},
+    [CSS_PROP_GRID_TEMPLATE_COLUMNS] = {"grid-template-columns", K_GRID, 0, NULL},
+    [CSS_PROP_GRID_TEMPLATE_AREAS] = {"grid-template-areas", K_GRID, 0, NULL},
+    [CSS_PROP_GRID_AUTO_ROWS] = {"grid-auto-rows", K_GRID, 0, NULL},
+    [CSS_PROP_GRID_AUTO_COLUMNS] = {"grid-auto-columns", K_GRID, 0, NULL},
+    [CSS_PROP_GRID_AUTO_FLOW] = {"grid-auto-flow", K_GRID, 0, NULL},
+    [CSS_PROP_GRID_ROW_START] = {"grid-row-start", K_GRID, 0, NULL},
+    [CSS_PROP_GRID_COLUMN_START] = {"grid-column-start", K_GRID, 0, NULL},
+    [CSS_PROP_GRID_ROW_END] = {"grid-row-end", K_GRID, 0, NULL},
+    [CSS_PROP_GRID_COLUMN_END] = {"grid-column-end", K_GRID, 0, NULL},
     [CSS_PROP_COLOR] = {"color", K_COLOR, 1, NULL},
     [CSS_PROP_BACKGROUND_COLOR] = {"background-color", K_COLOR, 0, NULL},
     [CSS_PROP_OPACITY] = {"opacity", K_OPACITY, 0, NULL},
@@ -860,14 +887,25 @@ css_value css_prop_initial(css_prop prop) {
   case CSS_PROP_LEFT:
   case CSS_PROP_Z_INDEX:
   case CSS_PROP_FLEX_BASIS:
-    return kw(KW_AUTO);
+  case CSS_PROP_GRID_AUTO_ROWS:
+  case CSS_PROP_GRID_AUTO_COLUMNS:
+  case CSS_PROP_GRID_ROW_START:
+  case CSS_PROP_GRID_COLUMN_START:
+  case CSS_PROP_GRID_ROW_END:
+  case CSS_PROP_GRID_COLUMN_END:
+    return kw(CSS_KW_AUTO);
   case CSS_PROP_MAX_WIDTH:
   case CSS_PROP_MAX_HEIGHT:
-    return kw(KW_NONE);
+  case CSS_PROP_GRID_TEMPLATE_ROWS:
+  case CSS_PROP_GRID_TEMPLATE_COLUMNS:
+  case CSS_PROP_GRID_TEMPLATE_AREAS:
+    return kw(CSS_KW_NONE);
+  case CSS_PROP_GRID_AUTO_FLOW:
+    return kw(0);
   case CSS_PROP_ROW_GAP:
   case CSS_PROP_COLUMN_GAP:
   case CSS_PROP_LINE_HEIGHT:
-    return kw(KW_NORMAL);
+    return kw(CSS_KW_NORMAL);
   case CSS_PROP_BORDER_TOP_WIDTH:
   case CSS_PROP_BORDER_RIGHT_WIDTH:
   case CSS_PROP_BORDER_BOTTOM_WIDTH:
@@ -881,7 +919,9 @@ css_value css_prop_initial(css_prop prop) {
   case CSS_PROP_JUSTIFY_CONTENT:
   case CSS_PROP_ALIGN_ITEMS:
   case CSS_PROP_ALIGN_CONTENT:
+  case CSS_PROP_JUSTIFY_ITEMS:
     return kw(STYLE_ALIGN_NORMAL);
+  case CSS_PROP_JUSTIFY_SELF:
   case CSS_PROP_ALIGN_SELF:
     return kw(STYLE_ALIGN_AUTO);
   case CSS_PROP_FLEX_GROW:
@@ -1017,7 +1057,7 @@ static int parse_font_weight(const comp *c, css_value *v) {
 
 static int parse_line_height(const comp *c, css_value *v) {
   if (comp_is_ident(c, "normal")) {
-    *v = kw(KW_NORMAL);
+    *v = kw(CSS_KW_NORMAL);
     return 1;
   }
   float n;
@@ -1103,20 +1143,20 @@ static pv parse_kind(css_prop prop, const comp *c, size_t n, css_value *v,
   case K_SIZE:
   case K_MIN_SIZE:
     if (comp_is_ident(c, "auto")) {
-      *v = kw(KW_AUTO);
+      *v = kw(CSS_KW_AUTO);
       return PV_OK;
     }
     return parse_length(c, LEN_PERCENT, v) ? PV_OK : PV_INVALID;
   case K_MAX_SIZE:
     if (comp_is_ident(c, "none")) {
-      *v = kw(KW_NONE);
+      *v = kw(CSS_KW_NONE);
       return PV_OK;
     }
     return parse_length(c, LEN_PERCENT, v) ? PV_OK : PV_INVALID;
   case K_MARGIN:
   case K_INSET:
     if (comp_is_ident(c, "auto")) {
-      *v = kw(KW_AUTO);
+      *v = kw(CSS_KW_AUTO);
       return PV_OK;
     }
     return parse_length(c, LEN_PERCENT | LEN_NEGATIVE, v) ? PV_OK
@@ -1148,7 +1188,7 @@ static pv parse_kind(css_prop prop, const comp *c, size_t n, css_value *v,
   }
   case K_INT_AUTO:
     if (comp_is_ident(c, "auto")) {
-      *v = kw(KW_AUTO);
+      *v = kw(CSS_KW_AUTO);
       return PV_OK;
     }
     /* fall through */
@@ -1160,17 +1200,17 @@ static pv parse_kind(css_prop prop, const comp *c, size_t n, css_value *v,
     return PV_OK;
   case K_FLEX_BASIS:
     if (comp_is_ident(c, "auto")) {
-      *v = kw(KW_AUTO);
+      *v = kw(CSS_KW_AUTO);
       return PV_OK;
     }
     if (comp_is_ident(c, "content")) {
-      *v = kw(KW_CONTENT);
+      *v = kw(CSS_KW_CONTENT);
       return PV_OK;
     }
     return parse_length(c, LEN_PERCENT, v) ? PV_OK : PV_INVALID;
   case K_GAP:
     if (comp_is_ident(c, "normal")) {
-      *v = kw(KW_NORMAL);
+      *v = kw(CSS_KW_NORMAL);
       return PV_OK;
     }
     return parse_length(c, LEN_PERCENT, v) ? PV_OK : PV_INVALID;
@@ -1188,6 +1228,7 @@ static pv parse_kind(css_prop prop, const comp *c, size_t n, css_value *v,
     return parse_length(c, LEN_NEGATIVE, v) ? PV_OK : PV_INVALID;
   case K_FONT_FAMILY:
   case K_TEXT_DECORATION:
+  case K_GRID:
     break;
   }
   return PV_INVALID;
@@ -1243,7 +1284,9 @@ enum {
   SH_BACKGROUND,
   SH_FONT,
   SH_TEXT_DECORATION,
-  SH_LIST_STYLE
+  SH_LIST_STYLE,
+  SH_PLACE, /* align-x justify-x? */
+  SH_GRID   /* + css_grid_shorthand */
 };
 
 #define BOX(p) CSS_PROP_##p##_TOP, CSS_PROP_##p##_RIGHT, \
@@ -1310,6 +1353,29 @@ static const shorthand k_shorthands[] = {
      SH_TEXT_DECORATION},
     {"list-style", {CSS_PROP_LIST_STYLE_TYPE, CSS_PROP_LIST_STYLE_POSITION},
      2, SH_LIST_STYLE},
+    {"grid-gap", {CSS_PROP_ROW_GAP, CSS_PROP_COLUMN_GAP}, 2, SH_GAP},
+    {"place-items", {CSS_PROP_ALIGN_ITEMS, CSS_PROP_JUSTIFY_ITEMS}, 2,
+     SH_PLACE},
+    {"place-self", {CSS_PROP_ALIGN_SELF, CSS_PROP_JUSTIFY_SELF}, 2, SH_PLACE},
+    {"place-content", {CSS_PROP_ALIGN_CONTENT, CSS_PROP_JUSTIFY_CONTENT}, 2,
+     SH_PLACE},
+    {"grid-row", {CSS_PROP_GRID_ROW_START, CSS_PROP_GRID_ROW_END}, 2,
+     SH_GRID + CSS_GRID_LINES2},
+    {"grid-column", {CSS_PROP_GRID_COLUMN_START, CSS_PROP_GRID_COLUMN_END}, 2,
+     SH_GRID + CSS_GRID_LINES2},
+    {"grid-area",
+     {CSS_PROP_GRID_ROW_START, CSS_PROP_GRID_COLUMN_START,
+      CSS_PROP_GRID_ROW_END, CSS_PROP_GRID_COLUMN_END},
+     4, SH_GRID + CSS_GRID_AREA},
+    {"grid-template",
+     {CSS_PROP_GRID_TEMPLATE_ROWS, CSS_PROP_GRID_TEMPLATE_COLUMNS,
+      CSS_PROP_GRID_TEMPLATE_AREAS},
+     3, SH_GRID + CSS_GRID_TEMPLATE},
+    {"grid",
+     {CSS_PROP_GRID_TEMPLATE_ROWS, CSS_PROP_GRID_TEMPLATE_COLUMNS,
+      CSS_PROP_GRID_TEMPLATE_AREAS, CSS_PROP_GRID_AUTO_ROWS,
+      CSS_PROP_GRID_AUTO_COLUMNS, CSS_PROP_GRID_AUTO_FLOW},
+     6, SH_GRID + CSS_GRID_ALL},
 };
 
 static pv expand_box4(const shorthand *sh, const comp *c, size_t n,
@@ -1362,9 +1428,9 @@ static pv expand_flex(const shorthand *sh, const comp *c, size_t n,
   if (n == 1 && comp_is_ident(&c[0], "none")) {
     grow = num(0);
     shrink = num(0);
-    basis = kw(KW_AUTO);
+    basis = kw(CSS_KW_AUTO);
   } else if (n == 1 && comp_is_ident(&c[0], "auto")) {
-    basis = kw(KW_AUTO);
+    basis = kw(CSS_KW_AUTO);
   } else {
     /* [ <grow> <shrink>? ] || <basis>: the two numbers must be adjacent,
      * and a bare 0 is a number while numbers are still expected. */
@@ -1400,7 +1466,7 @@ static pv expand_flex(const shorthand *sh, const comp *c, size_t n,
 static pv expand_font(const comp *c, size_t n, emitter *em,
                       css_arena **arena) {
   css_value style = kw(STYLE_FONT_NORMAL), weight = num(400), size,
-            line = kw(KW_NORMAL), family;
+            line = kw(CSS_KW_NORMAL), family;
   int seen_style = 0, seen_weight = 0;
   size_t i = 0;
   /* Up to two of style/weight (and 'normal' for either) before the size. */
@@ -1501,6 +1567,7 @@ static pv expand(const shorthand *sh, const comp *c, size_t n, emitter *em,
   }
   case SH_GAP:
   case SH_OVERFLOW:
+  case SH_PLACE:
     if (n < 1 || n > 2)
       return PV_INVALID;
     for (size_t i = 0; i < n; ++i)
@@ -1587,8 +1654,7 @@ static int is_known_unsupported(const char *name, size_t len) {
       "box-shadow",      "text-shadow",      "transform",
       "transition",      "animation",        "background-image",
       "background-size", "background-position", "background-repeat",
-      "outline",         "filter",           "grid-template-columns",
-      "grid-template-rows", "grid-area",     "user-select",
+      "outline",         "filter",           "user-select",
       "pointer-events",  "text-overflow",    "word-break",
       "overflow-wrap",   "list-style-image",
       "content",         "vertical-align",   "text-transform",
@@ -1703,9 +1769,20 @@ css_parse_result css_parse_declaration(const char *name, size_t name_len,
 
   comp c[MAX_COMPS];
   size_t n = split(begin, end, c);
-  css_value v;
+  css_value v, many[6];
   pv r = PV_INVALID;
-  if (n == 0 || n > MAX_COMPS) {
+  int grid = sh != NULL ? sh->kind >= SH_GRID : css_grid_prop(one);
+  if (n == 0) {
+  } else if (grid && !global_keyword(c, n, &v)) {
+    css_grid_result g =
+        sh != NULL ? css_grid_expand((css_grid_shorthand)(sh->kind - SH_GRID),
+                                     begin, end, many, arena)
+                   : css_grid_parse(one, begin, end, many, arena);
+    for (int i = 0; i < nlong && g == CSS_GRID_OK; ++i)
+      emit(&em, longhands[i], many[i]);
+    em.nomem |= g == CSS_GRID_NOMEM;
+    r = g == CSS_GRID_OK ? PV_OK : PV_INVALID;
+  } else if (n > MAX_COMPS) {
   } else if (global_keyword(c, n, &v)) {
     for (int i = 0; i < nlong; ++i)
       emit(&em, longhands[i], v);

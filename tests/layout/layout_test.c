@@ -1335,6 +1335,289 @@ UT_TEST(calc_resolves_against_the_container) {
   UT_ASSERT(fabsf(box("h").border_box.w - 200) < 0.01f);
 }
 
+/* --- grid ----------------------------------------------------------------- */
+
+/* Asserts an element's border box. */
+#define AT(id, X, Y, W, H)                                                     \
+  do {                                                                         \
+    layout_rect r_ = box(id).border_box;                                       \
+    UT_ASSERT_MSG(fabsf(r_.x - (float)(X)) < 0.05f &&                          \
+                      fabsf(r_.y - (float)(Y)) < 0.05f &&                      \
+                      fabsf(r_.w - (float)(W)) < 0.05f &&                      \
+                      fabsf(r_.h - (float)(H)) < 0.05f,                        \
+                  "#%s: expected %g,%g %gx%g, got %g,%g %gx%g", id,            \
+                  (double)(X), (double)(Y), (double)(W), (double)(H),          \
+                  (double)r_.x, (double)r_.y, (double)r_.w, (double)r_.h);     \
+  } while (0)
+
+/* <div id=g> with children a, b, c, ... of one character each. */
+static void grid(int children, const char *css) {
+  char html[2048] = "<div id=g>";
+  for (int i = 0; i < children; ++i)
+    snprintf(html + strlen(html), sizeof html - strlen(html),
+             "<div id=%c>x</div>", 'a' + i);
+  strcat(html, "</div>");
+  char full[2048];
+  snprintf(full, sizeof full, "#g { display: grid; width: 300px } %s", css);
+  setup(html, full);
+}
+
+UT_TEST(grid_fixed_and_flexible_columns) {
+  grid(4, "#g { grid-template-columns: 100px 1fr 3fr; gap: 10px 20px }");
+  AT("a", 0, 0, 100, 12); /* 300 - 100 - 2 * 20 = 160 for 4fr */
+  AT("b", 120, 0, 40, 12);
+  AT("c", 180, 0, 120, 12);
+  AT("d", 0, 22, 100, 12); /* the next row, made as needed */
+  UT_ASSERT(box("g").border_box.h == 34);
+}
+
+UT_TEST(grid_without_a_template_stacks) {
+  grid(2, "#b { height: 30px }");
+  AT("a", 0, 0, 300, 12);
+  AT("b", 0, 12, 300, 30);
+}
+
+UT_TEST(grid_fr_respects_content_and_small_sums) {
+  /* 1fr never gets narrower than its content: 50 characters, 250px */
+  setup("<div id=g><div id=a>"
+        "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx</div>"
+        "<div id=b>x</div></div>",
+        "#g { display: grid; width: 300px; grid-template-columns: 1fr 1fr }");
+  AT("a", 0, 0, 250, 12);
+  AT("b", 250, 0, 50, 12);
+  /* ... unless told it may */
+  setup("<div id=g><div id=a>"
+        "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx</div>"
+        "<div id=b>x</div></div>",
+        "#g { display: grid; width: 300px;"
+        "     grid-template-columns: repeat(2, minmax(0, 1fr)) }");
+  AT("a", 0, 0, 150, 12);
+  /* factors below 1 leave space over */
+  grid(2, "#g { grid-template-columns: 0.25fr 0.5fr }");
+  AT("a", 0, 0, 75, 12);
+  AT("b", 75, 0, 150, 12);
+}
+
+UT_TEST(grid_content_sized_columns) {
+  setup("<div id=g><div id=a>xx xxxx</div><div id=b>xx xxxx</div>"
+        "<div id=c>xx xxxx</div><div id=d>x</div></div>",
+        "#g { display: grid; width: 300px; grid-template-columns: "
+        "min-content max-content fit-content(25px) 1fr }");
+  AT("a", 0, 0, 20, 24); /* the longest word; wraps */
+  AT("b", 20, 0, 35, 24);
+  AT("c", 55, 0, 25, 24);
+  AT("d", 80, 0, 220, 24);
+}
+
+UT_TEST(grid_auto_columns_share_what_is_left) {
+  setup("<div id=g><div id=a>xx</div><div id=b>xxxx</div></div>",
+        "#g { display: grid; width: 300px; grid-template-columns: auto auto }");
+  AT("a", 0, 0, 145, 12); /* 10 + 135 */
+  AT("b", 145, 0, 155, 12);
+  setup("<div id=g><div id=a>xx</div><div id=b>xxxx</div></div>",
+        "#g { display: grid; width: 300px; grid-template-columns: auto auto;"
+        "     justify-content: end }");
+  AT("a", 270, 0, 10, 12);
+  AT("b", 280, 0, 20, 12);
+}
+
+UT_TEST(grid_minmax_and_percentages) {
+  grid(3, "#g { grid-template-columns: minmax(50px, 100px) 50% "
+          "calc(25% - 5px) }");
+  AT("a", 0, 0, 80, 12); /* 300 - 150 - 70 */
+  AT("b", 80, 0, 150, 12);
+  AT("c", 230, 0, 70, 12);
+}
+
+UT_TEST(grid_repeat_fills_and_fits) {
+  grid(5, "#g { grid-template-columns: repeat(auto-fill, 90px); gap: 10px }");
+  AT("c", 200, 0, 90, 12); /* three fit: 3 * 90 + 2 * 10 <= 300 */
+  AT("d", 0, 22, 90, 12);
+  /* the responsive card grid */
+  grid(2, "#g { grid-template-columns: repeat(auto-fill, minmax(60px, 1fr)) }");
+  AT("b", 60, 0, 60, 12); /* five columns, three of them empty */
+  grid(2, "#g { grid-template-columns: repeat(auto-fit, minmax(60px, 1fr)) }");
+  AT("b", 150, 0, 150, 12); /* the empty ones are dropped */
+  grid(3, "#g { grid-template-columns: 50px repeat(auto-fill, 40px 60px) }");
+  AT("c", 90, 0, 60, 12);
+  grid(3, "#g { grid-template-columns: repeat(2, 20px 30px) }");
+  AT("c", 50, 0, 20, 12);
+}
+
+UT_TEST(grid_items_on_lines) {
+  grid(5, "#g { grid-template-columns: repeat(4, 50px);"
+          "     grid-template-rows: 20px 20px }"
+          "#a { grid-column: 2 / 4; grid-row: 2 }"
+          "#b { grid-column: 1 / -1 }"
+          "#c { grid-column: span 2; grid-row: 1 / span 2 }"
+          "#d { grid-area: 1 / 4 / 3 / 5 }"
+          "#e { grid-column: 4 / 2; grid-row: 1 }");
+  AT("a", 50, 20, 100, 20);
+  AT("d", 150, 0, 50, 40);
+  AT("e", 50, 0, 100, 20); /* swapped */
+  /* c needs rows 1 and 2, two columns side by side: none are free, so it
+   * goes after what is there: columns 5 and 6 do not exist, but implicit
+   * ones appear */
+  AT("c", 200, 0, 100, 40);
+  AT("b", 0, 40, 200, 12); /* -1 is the end of the template */
+}
+
+UT_TEST(grid_negative_and_implicit_lines) {
+  grid(3, "#g { grid-template-columns: 50px 50px; grid-auto-columns: 30px 10px }"
+          "#a { grid-column: -4; grid-row: 1 }" /* one before the first */
+          "#b { grid-column: 3 / 5; grid-row: 1 }"
+          "#c { grid-column: 1; grid-row: 1 }");
+  AT("a", 0, 0, 10, 12); /* the pattern goes backwards: ... 10px */
+  AT("c", 10, 0, 50, 12);
+  AT("b", 110, 0, 40, 12);
+}
+
+UT_TEST(grid_named_areas) {
+  setup("<div id=g><div id=m>m</div><div id=h>h</div><div id=s>s</div>"
+        "<div id=f>f</div></div>",
+        "#g { display: grid; width: 300px; height: 200px;"
+        "     grid-template: 'head head' 30px 'side main' 1fr "
+        "                    '. foot' 20px / 80px 1fr }"
+        "#h { grid-area: head } #s { grid-area: side }"
+        "#m { grid-area: main } #f { grid-area: foot }");
+  AT("h", 0, 0, 300, 30);
+  AT("s", 0, 30, 80, 150);
+  AT("m", 80, 30, 220, 150);
+  AT("f", 80, 180, 220, 20);
+}
+
+UT_TEST(grid_named_lines) {
+  grid(4, "#g { grid-template-columns: [full-start] 20px [main-start] 100px "
+          "     [main-end] 20px [full-end] }"
+          "#a { grid-column: full } #b { grid-column: main }"
+          "#c { grid-column: main-start / full-end }"
+          "#d { grid-column: main-end }");
+  AT("a", 0, 0, 140, 12);
+  AT("b", 20, 12, 100, 12);
+  AT("c", 20, 24, 120, 12);
+  AT("d", 120, 36, 20, 12);
+  grid(2, "#g { grid-template-columns: repeat(3, [col] 40px) }"
+          /* from the 2nd to the 4th, which is an implicit line: past the end
+           * every line has every name */
+          "#a { grid-column: col 2 / span col 2 }"
+          "#b { grid-column: col -1 }");
+  AT("a", 40, 0, 260, 12);
+  AT("b", 80, 12, 40, 12);
+}
+
+UT_TEST(grid_auto_flow) {
+  grid(4, "#g { grid-template-rows: 20px 20px; grid-auto-flow: column;"
+          "     grid-auto-columns: 50px }");
+  AT("b", 0, 20, 50, 20);
+  AT("c", 50, 0, 50, 20);
+  /* sparse leaves the gap before a wide item, dense fills it */
+  grid(3, "#g { grid-template-columns: repeat(3, 50px) }"
+          "#b { grid-column: span 3 }");
+  AT("b", 0, 12, 150, 12);
+  AT("c", 0, 24, 50, 12);
+  grid(3, "#g { grid-template-columns: repeat(3, 50px);"
+          "     grid-auto-flow: row dense } #b { grid-column: span 3 }");
+  AT("c", 50, 0, 50, 12);
+}
+
+UT_TEST(grid_order_places_items) {
+  grid(3, "#g { grid-template-columns: repeat(3, 50px) } #c { order: -1 }");
+  AT("c", 0, 0, 50, 12);
+  AT("a", 50, 0, 50, 12);
+}
+
+UT_TEST(grid_rows_follow_content_and_height) {
+  setup("<div id=g><div id=a>xx xx xx xx</div><div id=b>x</div>"
+        "<div id=c>x</div></div>",
+        "#g { display: grid; width: 40px; grid-template-columns: 10px 1fr }");
+  AT("a", 0, 0, 10, 48); /* four lines */
+  AT("b", 10, 0, 30, 48);
+  AT("c", 0, 48, 10, 12);
+  grid(3, "#g { grid-template-rows: auto 1fr auto; height: 100px }");
+  AT("b", 0, 12, 300, 76);
+  AT("c", 0, 88, 300, 12);
+  /* the page skeleton: min-height is room too */
+  grid(3, "#g { grid-template-rows: auto 1fr auto; min-height: 100px }");
+  AT("b", 0, 12, 300, 76);
+  UT_ASSERT(box("g").border_box.h == 100);
+  grid(2, "#g { height: 100px }"); /* auto rows stretch */
+  AT("b", 0, 50, 300, 50);
+  grid(2, "#g { height: 100px; align-content: start; grid-auto-rows: 20px }");
+  AT("b", 0, 20, 300, 20);
+}
+
+UT_TEST(grid_spanning_items_widen_tracks) {
+  setup("<div id=g><div id=a>xxxxxxxxxxxxxxxxxxxx</div>"
+        "<div id=b>xx</div><div id=c>xx</div></div>",
+        "#g { display: inline-grid; grid-template-columns: auto auto; }"
+        "#a { grid-column: span 2 }");
+  AT("g", 0, 0, 100, 24); /* as wide as its content */
+  AT("b", 0, 12, 50, 12);
+  AT("c", 50, 12, 50, 12);
+}
+
+UT_TEST(grid_alignment) {
+  grid(4, "#g { grid-template: 40px 40px / 100px 100px; place-items: center }"
+          "#a, #b, #c, #d { width: 20px; height: 10px }"
+          "#b { place-self: end start }"
+          "#c { margin-left: auto; margin-top: auto }"
+          "#d { justify-self: stretch; width: auto; height: 50% }");
+  AT("a", 40, 15, 20, 10);
+  AT("b", 100, 30, 20, 10);
+  AT("c", 80, 70, 20, 10);
+  AT("d", 100, 50, 100, 20);
+  grid(4, "#g { grid-template: 20px 20px / 50px 50px; height: 100px;"
+          "     place-content: space-between center }");
+  AT("a", 100, 0, 50, 20);
+  AT("d", 150, 80, 50, 20);
+}
+
+UT_TEST(grid_margins_and_padding) {
+  grid(2, "#g { grid-template-columns: 1fr 1fr; padding: 10px; width: 280px }"
+          "#a { margin: 5px } #b { padding: 3px }");
+  AT("a", 15, 15, 130, 12);
+  AT("b", 150, 10, 140, 22);
+  UT_ASSERT(box("g").border_box.h == 42);
+}
+
+UT_TEST(grid_nested_and_in_flex) {
+  setup("<div id=f><div id=g><div id=a>x</div><div id=n><div id=x>x</div>"
+        "<div id=y>y</div></div></div><div id=z>z</div></div>",
+        "#f { display: flex; width: 300px } #z { width: 100px }"
+        "#g { display: grid; flex: 1; grid-template-columns: 50px 1fr }"
+        "#n { display: grid; grid-template-columns: 1fr 2fr }");
+  AT("g", 0, 0, 200, 12);
+  AT("x", 50, 0, 50, 12);
+  AT("y", 100, 0, 100, 12);
+}
+
+UT_TEST(grid_right_to_left) {
+  grid(2, "#g { grid-template-columns: 100px 50px; direction: rtl }"
+          "#b { width: 20px; justify-self: start }");
+  AT("a", 200, 0, 100, 12);
+  AT("b", 180, 0, 20, 12);
+}
+
+UT_TEST(grid_text_and_absolute_children) {
+  setup("<div id=g>some text<div id=a>x</div><div id=p>p</div></div>",
+        "#g { display: grid; width: 300px; position: relative;"
+        "     grid-template-columns: 1fr 1fr }"
+        "#p { position: absolute; right: 0; bottom: 0; width: 10px }");
+  AT("a", 150, 0, 150, 12); /* the text is an item too */
+  AT("p", 290, 0, 10, 12);
+}
+
+UT_TEST(grid_survives_extremes) {
+  grid(0, "#g { grid-template-columns: 1fr }");
+  UT_ASSERT(box("g").border_box.h == 0);
+  grid(3, "#g { grid-template-columns: repeat(100000, 1px) }"
+          "#a { grid-column: 99999999 } #b { grid-row: -99999999 }"
+          "#c { grid-column: span 5000 / span 7 }");
+  grid(3, "#g { width: 0; grid-template-columns: repeat(auto-fill, 0px) }");
+  grid(2, "#g { grid-template-columns: 200px 200px 1fr }"); /* overflows */
+  AT("b", 200, 0, 200, 12);
+}
+
 int main(void) {
   static const ut_case cases[] = {
       UT_CASE(rejects_bad_arguments),
@@ -1402,6 +1685,27 @@ int main(void) {
       UT_CASE(destroy_order_does_not_matter),
       UT_CASE(large_document),
       UT_CASE(calc_resolves_against_the_container),
+      UT_CASE(grid_fixed_and_flexible_columns),
+      UT_CASE(grid_without_a_template_stacks),
+      UT_CASE(grid_fr_respects_content_and_small_sums),
+      UT_CASE(grid_content_sized_columns),
+      UT_CASE(grid_auto_columns_share_what_is_left),
+      UT_CASE(grid_minmax_and_percentages),
+      UT_CASE(grid_repeat_fills_and_fits),
+      UT_CASE(grid_items_on_lines),
+      UT_CASE(grid_negative_and_implicit_lines),
+      UT_CASE(grid_named_areas),
+      UT_CASE(grid_named_lines),
+      UT_CASE(grid_auto_flow),
+      UT_CASE(grid_order_places_items),
+      UT_CASE(grid_rows_follow_content_and_height),
+      UT_CASE(grid_spanning_items_widen_tracks),
+      UT_CASE(grid_alignment),
+      UT_CASE(grid_margins_and_padding),
+      UT_CASE(grid_nested_and_in_flex),
+      UT_CASE(grid_right_to_left),
+      UT_CASE(grid_text_and_absolute_children),
+      UT_CASE(grid_survives_extremes),
   };
   ut_set_teardown(teardown);
   return ut_run("layout", cases, UT_COUNT(cases));
