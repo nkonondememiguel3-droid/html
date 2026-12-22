@@ -8,6 +8,7 @@
 #ifndef CSS_SHEET_H
 #define CSS_SHEET_H
 
+#include "css_media.h"
 #include "css_props.h"
 #include "css_selector.h"
 
@@ -20,12 +21,23 @@ typedef struct css_rule {
   css_selector selector;
   size_t decl_begin, decl_count; /* range in css_sheet.decls */
   uint32_t order;                /* source order within the sheet */
+  int media;                     /* index in css_sheet.media, -1: always */
 } css_rule;
+
+/* An @media block. */
+typedef struct css_media {
+  const css_token *t; /* the condition */
+  size_t n;
+  int outer;          /* the block it is in, or -1 */
+  uint8_t applies;    /* as of the last css_sheet_eval_media */
+} css_media;
 
 typedef struct css_sheet {
   css_rule *rules;
   size_t rule_count, rule_cap;
   css_decl_list decls;
+  css_media *media;
+  size_t media_count, media_cap;
   css_arena *arena;
   size_t problems; /* how many messages were logged */
   uint8_t flags;   /* union of CSS_SEL_F_* over all selectors */
@@ -38,6 +50,9 @@ typedef void (*css_log_fn)(unsigned line, unsigned col, const char *message,
 int css_sheet_parse(const char *css, size_t len, css_sheet *out,
                     css_log_fn log, void *userdata);
 void css_sheet_free(css_sheet *sheet);
+
+/* Evaluates the @media conditions; 1 if any result is a new one. */
+int css_sheet_eval_media(css_sheet *sheet, const css_media_env *env);
 
 /* Parses a style="" attribute value into `out`. Returns 0 only on
  * allocation failure. */

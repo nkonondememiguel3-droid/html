@@ -73,6 +73,10 @@ static void print_len(const char *label, style_length l) {
   case STYLE_UNIT_PERCENT: printf("%s%g%%", label, l.value); break;
   case STYLE_UNIT_AUTO: printf("%sauto", label); break;
   case STYLE_UNIT_NONE: printf("%snone", label); break;
+  case STYLE_UNIT_CALC:
+    printf("%scalc(%gpx at 0, %gpx at 1000px)", label,
+           style_length_px(l, 0), style_length_px(l, 1000));
+    break;
   default: printf("%s?", label); break;
   }
 }

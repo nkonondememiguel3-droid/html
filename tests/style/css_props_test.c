@@ -432,9 +432,7 @@ UT_TEST(font_shorthand) {
 
 UT_TEST(unknown_and_unsupported_are_reported) {
   UT_ASSERT_EQ_INT(CSS_DECL_UNKNOWN_PROPERTY, decl("colour", "red", 0));
-  UT_ASSERT_EQ_INT(CSS_DECL_UNSUPPORTED, decl("width", "calc(1px + 2px)", 0));
-  UT_ASSERT_EQ_INT(CSS_DECL_UNSUPPORTED, decl("color", "var(--x)", 0));
-  UT_ASSERT_EQ_INT(CSS_DECL_UNSUPPORTED, decl("--brand", "red", 0));
+  UT_ASSERT_EQ_INT(CSS_DECL_UNSUPPORTED, decl("width", "env(--x)", 0));
   UT_ASSERT_EQ_INT(CSS_DECL_UNSUPPORTED, decl("box-shadow", "none", 0));
   UT_ASSERT_EQ_UINT(0, decls.count);
   cleanup();

@@ -462,11 +462,11 @@ UT_TEST(viewport_changes_restyle) {
 
 UT_TEST(problems_are_logged_with_sheet_names) {
   setup("<style>p { colr: red }</style><p style='widht: 1px'>x</p>");
-  sheet("@media print { }\n  q { color: rgb(1,2) }");
+  sheet("@page print { }\n  q { color: rgb(1,2) }");
   compute();
   UT_ASSERT(strstr(logs.text, "<style>:1:5 unknown property 'colr'") != NULL);
   UT_ASSERT(strstr(logs.text, "inline:1:1 unknown property 'widht'") != NULL);
-  UT_ASSERT(strstr(logs.text, "test.css:1:1 @media") != NULL);
+  UT_ASSERT(strstr(logs.text, "test.css:1:1 @page") != NULL);
   UT_ASSERT(strstr(logs.text, "test.css:2:7 invalid value for 'color'") !=
             NULL);
   teardown();

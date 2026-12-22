@@ -63,6 +63,11 @@ ui_add_test(css_sheet_test
   LIBS ui_style ui_style_internal
   LABELS unit)
 
+ui_add_test(css_values_test
+  SOURCES style/css_values_test.c
+  LIBS ui_style
+  LABELS unit)
+
 ui_add_test(style_test
   SOURCES style/style_test.c
   LIBS ui_style

@@ -1,6 +1,9 @@
 # CSS parsing, selector matching and the cascade. Depends only on the DOM.
 add_library(ui_style STATIC
   css_tokenizer.c
+  css_calc.c
+  css_vars.c
+  css_media.c
   css_props.c
   css_selector.c
   css_sheet.c

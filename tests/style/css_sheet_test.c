@@ -103,13 +103,13 @@ UT_TEST(bad_selectors_drop_the_whole_rule) {
 
 UT_TEST(unsupported_features_are_reported_not_fatal) {
   parse("@import url(x.css);\n"
-        "@media (max-width: 600px) { p { color: red } }\n"
-        "a { box-shadow: 0 0 1px red; --brand: red; color: var(--brand);"
-        " width: calc(100% - 4px); color: green }\n");
+        "@supports (color: red) { p { color: red } }\n"
+        "a { box-shadow: 0 0 1px red; color: attr(data-c);"
+        " width: env(titlebar-width); color: green }\n");
   UT_ASSERT_EQ_UINT(1, sheet.rule_count);
   UT_ASSERT_EQ_UINT(1, sheet.rules[0].decl_count); /* color: green */
   UT_ASSERT(logged("1:1 @import is not supported"));
-  UT_ASSERT(logged("2:1 @media is not supported"));
+  UT_ASSERT(logged("2:1 @supports is not supported"));
   UT_ASSERT(logged("'box-shadow' is not supported"));
   UT_ASSERT(logged("'width' uses a value that is not supported"));
   done();

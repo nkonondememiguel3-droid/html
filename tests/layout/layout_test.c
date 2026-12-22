@@ -1317,6 +1317,24 @@ UT_TEST(large_document) {
   teardown();
 }
 
+/* --- math that waits for layout ----------------------------------------- */
+
+UT_TEST(calc_resolves_against_the_container) {
+  setup("<div id=o><div id=a>x</div><div id=b>y</div></div>"
+        "<div id=f><div id=g>x</div><div id=h>y</div></div>",
+        "#o { width: 400px }"
+        "#a { width: calc(100% - 50px); margin-left: calc(10% + 1px);"
+        "     height: 10px }"
+        "#b { max-width: min(50%, 300px); padding: 0 calc(1% + 1px) }"
+        "#f { display: flex; width: 300px }"
+        "#g { flex: 0 0 calc(100% / 3) } #h { flex: 1 }");
+  UT_ASSERT(box("a").border_box.w == 350);
+  UT_ASSERT(box("a").border_box.x == 41);
+  UT_ASSERT(box("b").border_box.w == 210); /* 200 + 2 * 5 of padding */
+  UT_ASSERT(fabsf(box("g").border_box.w - 100) < 0.01f);
+  UT_ASSERT(fabsf(box("h").border_box.w - 200) < 0.01f);
+}
+
 int main(void) {
   static const ut_case cases[] = {
       UT_CASE(rejects_bad_arguments),
@@ -1383,6 +1401,7 @@ int main(void) {
       UT_CASE(without_a_handler_images_use_their_attributes),
       UT_CASE(destroy_order_does_not_matter),
       UT_CASE(large_document),
+      UT_CASE(calc_resolves_against_the_container),
   };
   ut_set_teardown(teardown);
   return ut_run("layout", cases, UT_COUNT(cases));

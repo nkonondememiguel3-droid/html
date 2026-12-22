@@ -3,6 +3,8 @@
  */
 #include "ui_mem.h"
 #include "css_props.h"
+#include "css_calc.h"
+#include "css_vars.h"
 #include "style.h"
 
 #include <math.h>
@@ -150,8 +152,7 @@ static int comp_is_comma(const comp *c) {
 
 /* Functions we know about but do not evaluate yet. */
 static int has_unsupported_function(const css_token *b, const css_token *e) {
-  static const char *const names[] = {"var", "calc", "env",   "min",
-                                      "max", "clamp", "attr", NULL};
+  static const char *const names[] = {"env", "attr", NULL};
   for (; b < e; ++b)
     if (b->type == CSS_TOK_FUNCTION)
       for (int i = 0; names[i]; ++i)
@@ -464,47 +465,56 @@ static int parse_length(const comp *c, unsigned flags, css_value *v) {
   if (!is_single(c))
     return 0;
   const css_token *t = c->b;
+  double n = t->number;
   memset(v, 0, sizeof *v);
+  if (t->type == CSS_TOK_CALC) {
+    if (!(flags & LEN_PERCENT) && css_calc_has_percent(t->math))
+      return 0;
+    v->kind = CSS_V_CALC;
+    v->unit = !(flags & LEN_NEGATIVE);
+    v->calc = t->math;
+    return 1;
+  }
+  if (n < 0 && !(flags & LEN_NEGATIVE)) {
+    if (!t->calc)
+      return 0;
+    n = 0; /* math out of range is brought into it */
+  }
   if (t->type == CSS_TOK_PERCENTAGE) {
-    if (!(flags & LEN_PERCENT) || (t->number < 0 && !(flags & LEN_NEGATIVE)))
+    if (!(flags & LEN_PERCENT))
       return 0;
     v->kind = CSS_V_PERCENT;
-    v->number = (float)t->number;
+    v->number = (float)n;
     return 1;
   }
   if (t->type == CSS_TOK_NUMBER) {
-    if (t->number != 0)
-      return 0; /* only zero may omit its unit */
+    if (t->number != 0 || t->calc)
+      return 0; /* only a plain zero may omit its unit */
     v->kind = CSS_V_LENGTH;
     v->unit = CSS_UNIT_PX;
     return 1;
   }
-  if (t->type != CSS_TOK_DIMENSION)
+  double factor;
+  if (t->type != CSS_TOK_DIMENSION ||
+      !css_length_unit(t->str, t->len, &v->unit, &factor))
     return 0;
-  if (t->number < 0 && !(flags & LEN_NEGATIVE))
+  v->kind = CSS_V_LENGTH;
+  v->number = (float)(n * factor);
+  return 1;
+}
+
+/* A number of at least `min`; math below it is raised to it. */
+static int parse_number(const comp *c, double min, float *out) {
+  if (!is_single(c) || c->b->type != CSS_TOK_NUMBER)
     return 0;
-  static const struct {
-    const char *name;
-    uint8_t unit;
-    double scale; /* to px for absolute units */
-  } units[] = {
-      {"px", CSS_UNIT_PX, 1},          {"em", CSS_UNIT_EM, 1},
-      {"rem", CSS_UNIT_REM, 1},        {"ex", CSS_UNIT_EX, 1},
-      {"ch", CSS_UNIT_CH, 1},          {"vw", CSS_UNIT_VW, 1},
-      {"vh", CSS_UNIT_VH, 1},          {"vmin", CSS_UNIT_VMIN, 1},
-      {"vmax", CSS_UNIT_VMAX, 1},      {"pt", CSS_UNIT_PX, 96.0 / 72.0},
-      {"pc", CSS_UNIT_PX, 16.0},       {"in", CSS_UNIT_PX, 96.0},
-      {"cm", CSS_UNIT_PX, 96.0 / 2.54}, {"mm", CSS_UNIT_PX, 96.0 / 25.4},
-      {"q", CSS_UNIT_PX, 96.0 / 101.6},
-  };
-  for (size_t i = 0; i < sizeof units / sizeof units[0]; ++i)
-    if (css_str_ieq(t->str, t->len, units[i].name)) {
-      v->kind = CSS_V_LENGTH;
-      v->unit = units[i].unit;
-      v->number = (float)(t->number * units[i].scale);
-      return 1;
-    }
-  return 0;
+  double n = c->b->number;
+  if (n < min) {
+    if (!c->b->calc)
+      return 0;
+    n = min;
+  }
+  *out = (float)n;
+  return 1;
 }
 
 static css_value kw(uint16_t ident) {
@@ -998,12 +1008,11 @@ static int parse_font_weight(const comp *c, css_value *v) {
     *v = kind_only(CSS_V_LIGHTER);
     return 1;
   }
-  if (is_single(c) && c->b->type == CSS_TOK_NUMBER && c->b->number >= 1 &&
-      c->b->number <= 1000) {
-    *v = num((float)c->b->number);
-    return 1;
-  }
-  return 0;
+  float n;
+  if (!parse_number(c, 1, &n) || (n > 1000 && !c->b->calc))
+    return 0;
+  *v = num(n > 1000 ? 1000 : n);
+  return 1;
 }
 
 static int parse_line_height(const comp *c, css_value *v) {
@@ -1011,8 +1020,9 @@ static int parse_line_height(const comp *c, css_value *v) {
     *v = kw(KW_NORMAL);
     return 1;
   }
-  if (is_single(c) && c->b->type == CSS_TOK_NUMBER && c->b->number >= 0) {
-    *v = num((float)c->b->number);
+  float n;
+  if (parse_number(c, 0, &n)) {
+    *v = num(n);
     return 1;
   }
   return parse_length(c, LEN_PERCENT, v);
@@ -1129,11 +1139,13 @@ static pv parse_kind(css_prop prop, const comp *c, size_t n, css_value *v,
       return PV_INVALID;
     v->number = v->number < 0 ? 0 : v->number > 1 ? 1 : v->number;
     return PV_OK;
-  case K_NONNEG_NUMBER:
-    if (!is_single(c) || c->b->type != CSS_TOK_NUMBER || c->b->number < 0)
+  case K_NONNEG_NUMBER: {
+    float n1;
+    if (!parse_number(c, 0, &n1))
       return PV_INVALID;
-    *v = num((float)c->b->number);
+    *v = num(n1);
     return PV_OK;
+  }
   case K_INT_AUTO:
     if (comp_is_ident(c, "auto")) {
       *v = kw(KW_AUTO);
@@ -1141,9 +1153,10 @@ static pv parse_kind(css_prop prop, const comp *c, size_t n, css_value *v,
     }
     /* fall through */
   case K_INT:
-    if (!is_single(c) || c->b->type != CSS_TOK_NUMBER || !c->b->is_integer)
+    if (!is_single(c) || c->b->type != CSS_TOK_NUMBER ||
+        !(c->b->is_integer || c->b->calc))
       return PV_INVALID;
-    *v = num((float)c->b->number);
+    *v = num((float)floor(c->b->number + 0.5)); /* math is rounded */
     return PV_OK;
   case K_FLEX_BASIS:
     if (comp_is_ident(c, "auto")) {
@@ -1362,9 +1375,8 @@ static pv expand_flex(const shorthand *sh, const comp *c, size_t n,
       const comp *x = &c[i];
       if (is_single(x) && x->b->type == CSS_TOK_NUMBER && !numbers_closed &&
           nums < 2) {
-        if (x->b->number < 0)
+        if (!parse_number(x, 0, &(nums == 0 ? &grow : &shrink)->number))
           return PV_INVALID;
-        (nums == 0 ? &grow : &shrink)->number = (float)x->b->number;
         ++nums;
         continue;
       }
@@ -1583,8 +1595,6 @@ static int is_known_unsupported(const char *name, size_t len) {
       "font-variant",    "will-change",      "appearance",
       "outline-offset",  "resize",           "object-fit",
       NULL};
-  if (len >= 2 && name[0] == '-' && name[1] == '-')
-    return 1; /* custom property */
   if (len >= 1 && name[0] == '-')
     return 1; /* vendor prefix */
   for (int i = 0; names[i]; ++i)
@@ -1593,14 +1603,50 @@ static int is_known_unsupported(const char *name, size_t len) {
   return 0;
 }
 
+/* Keeps the tokens for later; they are owned by the sheet's arena. */
+static const css_tokens_value *keep_tokens(const char *name, size_t name_len,
+                                           const css_token *b,
+                                           const css_token *e,
+                                           css_arena **arena) {
+  css_tokens_value *t = css_arena_alloc(arena, sizeof *t);
+  if (t == NULL)
+    return NULL;
+  t->name = css_arena_strdup(arena, name, name_len);
+  t->name_len = name_len;
+  t->t = css_tokens_copy(arena, b, (size_t)(e - b));
+  t->n = (size_t)(e - b);
+  return t->name != NULL && t->t != NULL ? t : NULL;
+}
+
+/* "--name: anything": the value is only looked at where var() uses it. */
+static css_parse_result parse_custom(const char *name, size_t name_len,
+                                     const css_token *b, const css_token *e,
+                                     emitter *em, css_arena **arena) {
+  comp c = {b, e};
+  css_value v;
+  if (!css_vars_valid(b, e))
+    return CSS_DECL_INVALID_VALUE;
+  if (!global_keyword(&c, e - b == 1, &v))
+    v = kind_only(CSS_V_TOKENS);
+  v.tokens = keep_tokens(name, name_len, b, e, arena);
+  if (v.tokens == NULL)
+    return CSS_DECL_NOMEM;
+  emit(em, CSS_PROP_CUSTOM, v);
+  return em->nomem ? CSS_DECL_NOMEM : CSS_DECL_OK;
+}
+
 css_parse_result css_parse_declaration(const char *name, size_t name_len,
                                        const css_token *begin,
                                        const css_token *end, int important,
                                        css_decl_list *out,
                                        css_arena **arena) {
   emitter em = {out, out->count, important, 0};
-  comp c[MAX_COMPS];
-  size_t n = split(begin, end, c);
+  while (begin < end && is_ws_tok(begin))
+    ++begin;
+  while (end > begin && is_ws_tok(end - 1))
+    --end;
+  if (name_len > 2 && name[0] == '-' && name[1] == '-')
+    return parse_custom(name, name_len, begin, end, &em, arena);
 
   const shorthand *sh = NULL;
   int prop = -1;
@@ -1619,27 +1665,60 @@ css_parse_result css_parse_declaration(const char *name, size_t name_len,
       return is_known_unsupported(name, name_len) ? CSS_DECL_UNSUPPORTED
                                                   : CSS_DECL_UNKNOWN_PROPERTY;
   }
+  const css_prop one = (css_prop)prop;
+  const css_prop *longhands = sh != NULL ? sh->longhands : &one;
+  int nlong = sh != NULL ? sh->count : 1;
+
+  if (css_has_var(begin, end)) { /* parsed again for each element */
+    if (!css_vars_valid(begin, end))
+      return CSS_DECL_INVALID_VALUE;
+    css_value v = kind_only(CSS_V_TOKENS);
+    v.tokens = keep_tokens(name, name_len, begin, end, arena);
+    for (int i = 0; i < nlong && v.tokens != NULL; ++i)
+      emit(&em, longhands[i], v);
+    if (v.tokens != NULL && !em.nomem)
+      return CSS_DECL_OK;
+    out->count = em.start;
+    return CSS_DECL_NOMEM;
+  }
   if (has_unsupported_function(begin, end))
     return CSS_DECL_UNSUPPORTED;
-  if (n == 0 || n > MAX_COMPS)
-    return CSS_DECL_INVALID_VALUE;
 
+  css_token small[32], *folded = NULL;
+  if (css_has_math(begin, end)) {
+    size_t count = (size_t)(end - begin);
+    folded = small;
+    if (count > sizeof small / sizeof small[0] &&
+        (folded = ui_mem_malloc(count * sizeof *folded)) == NULL)
+      return CSS_DECL_NOMEM;
+    css_fold f = css_fold_math(begin, end, folded, &count, arena);
+    if (f != CSS_FOLD_OK) {
+      if (folded != small)
+        ui_mem_free(folded);
+      return f == CSS_FOLD_NOMEM ? CSS_DECL_NOMEM : CSS_DECL_INVALID_VALUE;
+    }
+    begin = folded;
+    end = folded + count;
+  }
+
+  comp c[MAX_COMPS];
+  size_t n = split(begin, end, c);
   css_value v;
-  pv r;
-  if (global_keyword(c, n, &v)) {
-    if (sh != NULL)
-      for (int i = 0; i < sh->count; ++i)
-        emit(&em, sh->longhands[i], v);
-    else
-      emit(&em, (css_prop)prop, v);
+  pv r = PV_INVALID;
+  if (n == 0 || n > MAX_COMPS) {
+  } else if (global_keyword(c, n, &v)) {
+    for (int i = 0; i < nlong; ++i)
+      emit(&em, longhands[i], v);
     r = PV_OK;
   } else if (sh != NULL) {
     r = expand(sh, c, n, &em, arena);
   } else {
-    r = parse_kind((css_prop)prop, c, n, &v, arena, &em.nomem);
+    r = parse_kind(one, c, n, &v, arena, &em.nomem);
     if (r == PV_OK)
-      emit(&em, (css_prop)prop, v);
+      emit(&em, one, v);
   }
+  if (folded != NULL && folded != small)
+    ui_mem_free(folded);
 
   if (em.nomem) {
     out->count = em.start;

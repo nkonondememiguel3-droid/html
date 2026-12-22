@@ -283,8 +283,9 @@ static int spec(style_length l, float base, float *out) {
     *out = l.value;
     return 1;
   }
-  if (l.unit == STYLE_UNIT_PERCENT && base >= 0) {
-    *out = l.value * base / 100.0f;
+  if ((l.unit == STYLE_UNIT_PERCENT || l.unit == STYLE_UNIT_CALC) &&
+      base >= 0) {
+    *out = style_length_px(l, base);
     return 1;
   }
   return 0;
@@ -1347,7 +1348,9 @@ static ifc *ifc_get(layout_engine *e, box *b) {
 static void intrinsic(layout_engine *e, box *b, float *mn, float *mx);
 
 static float px_only(style_length l) {
-  return l.unit == STYLE_UNIT_PX ? l.value : 0;
+  return l.unit == STYLE_UNIT_PX || l.unit == STYLE_UNIT_CALC
+             ? style_length_px(l, 0)
+             : 0;
 }
 
 static float edge_px(const box *b, int side) {
@@ -2198,9 +2201,8 @@ static float flex_layout(layout_engine *e, box *b, float cw, float ch) {
     float content = -1;
     if (basis.unit == STYLE_UNIT_PX)
       base = row ? to_border_w(c, basis.value) : to_border_h(c, basis.value);
-    else if (basis.unit == STYLE_UNIT_PERCENT && main_def)
-      base = row ? to_border_w(c, basis.value * main / 100)
-                 : to_border_h(c, basis.value * main / 100);
+    else if (spec(basis, main_def ? main : -1, &v))
+      base = row ? to_border_w(c, v) : to_border_h(c, v);
     else if (basis.unit != STYLE_UNIT_CONTENT &&
              spec(main_prop, main_def ? main : -1, &v))
       base = row ? to_border_w(c, v) : to_border_h(c, v);
@@ -2822,8 +2824,7 @@ static dl_radii box_radii(const box *b, float w, float h) {
   float base = minf(w, h);
   for (int i = 0; i < 4; ++i) {
     style_length l = b->cs->border_radius[i];
-    r[i] = l.unit == STYLE_UNIT_PERCENT ? l.value * base / 100.0f
-                                        : maxf(0, l.value);
+    r[i] = maxf(0, style_length_px(l, base));
   }
   /* scale down so adjacent radii fit each side */
   float f = 1;

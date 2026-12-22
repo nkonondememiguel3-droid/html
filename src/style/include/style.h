@@ -14,8 +14,8 @@
  * sRGB with straight alpha.
  *
  * Not supported yet (declarations are ignored and reported): pseudo-
- * elements, @media and other at-rules, custom properties / var(), calc(),
- * transforms, shadows, gradients, background images.
+ * elements, at-rules other than @media, transforms, shadows, gradients,
+ * background images.
  */
 #ifndef STYLE_H
 #define STYLE_H
@@ -49,13 +49,21 @@ typedef enum style_unit {
   STYLE_UNIT_NONE,    /* max-width: none */
   STYLE_UNIT_NORMAL,  /* line-height: normal */
   STYLE_UNIT_NUMBER,  /* line-height: 1.5 */
-  STYLE_UNIT_CONTENT  /* flex-basis: content */
+  STYLE_UNIT_CONTENT, /* flex-basis: content */
+  STYLE_UNIT_CALC     /* math with percentages: calc(100% - 20px) */
 } style_unit;
+
+typedef struct style_calc style_calc;
 
 typedef struct style_length {
   float value;
   uint8_t unit; /* style_unit */
+  const style_calc *calc; /* CALC; engine-owned, like the strings below */
 } style_length;
+
+/* A PX, PERCENT or CALC length in px, percentages taken of percent_base;
+ * 0 for the other units. */
+float style_length_px(style_length length, float percent_base);
 
 enum { STYLE_TOP = 0, STYLE_RIGHT, STYLE_BOTTOM, STYLE_LEFT };
 /* Corner order for border_radius. */

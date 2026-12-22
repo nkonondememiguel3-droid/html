@@ -38,7 +38,8 @@ typedef enum css_token_type {
   CSS_TOK_LPAREN,
   CSS_TOK_RPAREN,
   CSS_TOK_LBRACE,
-  CSS_TOK_RBRACE
+  CSS_TOK_RBRACE,
+  CSS_TOK_CALC /* made by css_fold_math, never by the tokenizer: math */
 } css_token_type;
 
 typedef struct css_token {
@@ -49,7 +50,9 @@ typedef struct css_token {
   uint32_t delim;
   uint8_t is_integer; /* NUMBER/PERCENTAGE/DIMENSION written without . or e */
   uint8_t is_id;      /* HASH */
+  uint8_t calc;       /* the result of a math function (css_calc.h) */
   uint32_t line, col; /* 1-based position of the token's first byte */
+  const struct style_calc *math; /* CALC */
 } css_token;
 
 /* Tokens and their unescaped strings live in one arena (ui_arena.h):

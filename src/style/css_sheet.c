@@ -4,6 +4,7 @@
  */
 #include "ui_mem.h"
 #include "css_sheet.h"
+#include "css_vars.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -69,7 +70,7 @@ static const css_token *skip_block(const css_token *t, const css_token *end) {
 }
 
 static int add_rule(css_sheet *s, const css_selector *sel, size_t begin,
-                    size_t count, uint32_t order) {
+                    size_t count, uint32_t order, int media) {
   if (s->rule_count == s->rule_cap) {
     size_t cap = s->rule_cap ? s->rule_cap * 2 : 16;
     css_rule *r = ui_mem_realloc(s->rules, cap * sizeof *r);
@@ -83,6 +84,7 @@ static int add_rule(css_sheet *s, const css_selector *sel, size_t begin,
   r->decl_begin = begin;
   r->decl_count = count;
   r->order = order;
+  r->media = media;
   s->flags |= sel->flags;
   return 1;
 }
@@ -135,7 +137,7 @@ static void parse_one_declaration(parser *p, const css_token *b,
   case CSS_DECL_UNSUPPORTED:
     if (css_property_known(name->str, name->len))
       report(p, name,
-             "'%.*s' uses a value that is not supported yet (var(), calc()); "
+             "'%.*s' uses a value that is not supported yet (env(), attr()); "
              "ignored",
              name->str, name->len);
     else
@@ -196,7 +198,7 @@ static void parse_declarations(parser *p, const css_token *b,
 
 static void parse_rule(parser *p, css_sheet *s, const css_token *prelude_b,
                        const css_token *prelude_e, const css_token *block_b,
-                       const css_token *block_e, uint32_t *order) {
+                       const css_token *block_e, uint32_t *order, int media) {
   css_selector_list list;
   css_sel_result sr =
       css_parse_selectors(prelude_b, prelude_e, &s->arena, &list);
@@ -222,8 +224,84 @@ static void parse_rule(parser *p, css_sheet *s, const css_token *prelude_b,
   parse_declarations(p, block_b, block_e, &s->decls, &s->arena);
   size_t count = s->decls.count - begin;
   for (size_t i = 0; i < list.count && !p->nomem; ++i)
-    if (!add_rule(s, &list.items[i], begin, count, (*order)++))
+    if (!add_rule(s, &list.items[i], begin, count, (*order)++, media))
       p->nomem = 1;
+}
+
+static void parse_rules(parser *p, css_sheet *out, const css_token *t,
+                        const css_token *end, uint32_t *order, int media,
+                        int depth);
+
+/* @media: its rules carry the condition. t is the at-keyword, [q, ...) its
+ * block. */
+static void parse_media(parser *p, css_sheet *s, const css_token *t,
+                        const css_token *q, const css_token *inner_end,
+                        uint32_t *order, int outer, int depth) {
+  const css_media_env any = {800, 600};
+  int invalid;
+  css_media_matches(t + 1, q, &any, &invalid);
+  if (invalid)
+    report(p, t, "invalid media query; it never applies", NULL, 0);
+  if (s->media_count == s->media_cap) {
+    size_t cap = s->media_cap ? s->media_cap * 2 : 4;
+    css_media *m = ui_mem_realloc(s->media, cap * sizeof *m);
+    if (m == NULL) {
+      p->nomem = 1;
+      return;
+    }
+    s->media = m;
+    s->media_cap = cap;
+  }
+  int index = (int)s->media_count;
+  css_media *m = &s->media[s->media_count++];
+  memset(m, 0, sizeof *m);
+  m->n = (size_t)(q - (t + 1));
+  m->t = css_tokens_copy(&s->arena, t + 1, m->n);
+  m->outer = outer;
+  if (m->t == NULL) {
+    p->nomem = 1;
+    return;
+  }
+  parse_rules(p, s, q + 1, inner_end, order, index, depth + 1);
+}
+
+/* The rules in [t, end): a sheet, or the inside of an @media block. */
+static void parse_rules(parser *p, css_sheet *out, const css_token *t,
+                        const css_token *end, uint32_t *order, int media,
+                        int depth) {
+  while (t < end && !p->nomem) {
+    if (t->type == CSS_TOK_WHITESPACE || t->type == CSS_TOK_CDO ||
+        t->type == CSS_TOK_CDC) {
+      ++t;
+      continue;
+    }
+    /* The prelude runs up to '{', for an at-rule also up to ';'. */
+    int at_rule = t->type == CSS_TOK_AT_KEYWORD;
+    const css_token *prelude = t, *q = at_rule ? t + 1 : t;
+    while (q < end && q->type != CSS_TOK_LBRACE &&
+           !(at_rule && q->type == CSS_TOK_SEMICOLON))
+      q = is_open(q) ? skip_block(q, end) : q + 1;
+    if (q >= end || q->type == CSS_TOK_SEMICOLON) {
+      if (at_rule)
+        report(p, t, "@%.*s is not supported yet; skipped", t->str, t->len);
+      else
+        report(p, prelude, "expected '{' after the selector", NULL, 0);
+      t = q < end ? q + 1 : end;
+      continue;
+    }
+    const css_token *block_end = skip_block(q, end);
+    const css_token *inner_end =
+        (block_end > q + 1 && (block_end - 1)->type == CSS_TOK_RBRACE)
+            ? block_end - 1
+            : block_end;
+    if (!at_rule)
+      parse_rule(p, out, prelude, q, q + 1, inner_end, order, media);
+    else if (css_str_ieq(t->str, t->len, "media") && depth < 16)
+      parse_media(p, out, t, q, inner_end, order, media, depth);
+    else
+      report(p, t, "@%.*s is not supported yet; skipped", t->str, t->len);
+    t = block_end;
+  }
 }
 
 int css_sheet_parse(const char *css, size_t len, css_sheet *out,
@@ -235,45 +313,7 @@ int css_sheet_parse(const char *css, size_t len, css_sheet *out,
   parser p = {toks.items, toks.items + toks.count - 1, log, userdata,
               &out->problems, 0};
   uint32_t order = 0;
-
-  const css_token *t = p.t, *end = p.end;
-  while (t < end && !p.nomem) {
-    if (t->type == CSS_TOK_WHITESPACE || t->type == CSS_TOK_CDO ||
-        t->type == CSS_TOK_CDC) {
-      ++t;
-      continue;
-    }
-    if (t->type == CSS_TOK_AT_KEYWORD) {
-      report(&p, t, "@%.*s is not supported yet; skipped", t->str, t->len);
-      const css_token *q = t + 1;
-      while (q < end && q->type != CSS_TOK_SEMICOLON) {
-        if (q->type == CSS_TOK_LBRACE) {
-          q = skip_block(q, end);
-          --q; /* so the ++ below lands after the block */
-          break;
-        }
-        q = is_open(q) ? skip_block(q, end) : q + 1;
-      }
-      t = q < end ? q + 1 : end;
-      continue;
-    }
-    /* Qualified rule: prelude up to '{'. */
-    const css_token *prelude = t, *q = t;
-    while (q < end && q->type != CSS_TOK_LBRACE)
-      q = (is_open(q) && q->type != CSS_TOK_LBRACE) ? skip_block(q, end)
-                                                     : q + 1;
-    if (q >= end) {
-      report(&p, prelude, "expected '{' after the selector", NULL, 0);
-      break;
-    }
-    const css_token *block_end = skip_block(q, end);
-    const css_token *inner_end =
-        (block_end > q + 1 && (block_end - 1)->type == CSS_TOK_RBRACE)
-            ? block_end - 1
-            : block_end;
-    parse_rule(&p, out, prelude, q, q + 1, inner_end, &order);
-    t = block_end;
-  }
+  parse_rules(&p, out, p.t, p.end, &order, -1, 0);
   css_tokens_free(&toks);
   if (p.nomem) {
     css_sheet_free(out);
@@ -282,8 +322,21 @@ int css_sheet_parse(const char *css, size_t len, css_sheet *out,
   return 1;
 }
 
+int css_sheet_eval_media(css_sheet *s, const css_media_env *env) {
+  int changed = 0;
+  for (size_t i = 0; i < s->media_count; ++i) { /* outer ones come first */
+    css_media *m = &s->media[i];
+    uint8_t now = (uint8_t)((m->outer < 0 || s->media[m->outer].applies) &&
+                            css_media_matches(m->t, m->t + m->n, env, NULL));
+    changed |= now != m->applies;
+    m->applies = now;
+  }
+  return changed;
+}
+
 void css_sheet_free(css_sheet *sheet) {
   ui_mem_free(sheet->rules);
+  ui_mem_free(sheet->media);
   css_decl_list_free(&sheet->decls);
   css_arena_free(&sheet->arena);
   memset(sheet, 0, sizeof *sheet);

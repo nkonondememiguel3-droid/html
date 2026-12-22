@@ -4,7 +4,9 @@
  */
 #include "ui_mem.h"
 #include "style.h"
+#include "css_calc.h"
 #include "css_sheet.h"
+#include "css_vars.h"
 #include "strmap.h"
 
 #include <math.h>
@@ -37,6 +39,7 @@ typedef struct style_node {
   char *inline_text;   /* style="" source the decls were parsed from */
   css_decl_list inline_decls;
   css_arena *inline_arena;
+  css_env *env;        /* custom properties; NULL: none, here or above */
   struct style_node *next_free;
 } style_node;
 
@@ -99,10 +102,22 @@ struct style_engine {
   node_block *blocks;
   style_node *free_nodes;
   strmap interned; /* font-family strings */
+  /* What computed values point to (calc). Full restyles start a new pool,
+   * and the old one goes when nothing points into it any more. */
+  strmap pool, old_pool;
+  int nomem; /* during a restyle: an allocation failed */
 
   /* scratch, reused across elements */
   rule_ref **matched;
   size_t matched_cap;
+  const css_decl **customs; /* the winning custom properties */
+  size_t ncustoms, customs_cap;
+  /* the last value parsed after replacing var(), and what came out: a
+   * shorthand is asked for once per longhand */
+  const css_tokens_value *var_src;
+  css_token_buf var_tokens;
+  css_decl_list var_decls;
+  css_arena *var_arena;
 };
 
 /* --- small helpers ------------------------------------------------------ */
@@ -130,6 +145,13 @@ static void node_clear_inline(style_node *s) {
   css_arena_free(&s->inline_arena);
 }
 
+/* All an element's record owns. */
+static void node_clear(style_node *s) {
+  node_clear_inline(s);
+  css_env_unref(s->env);
+  s->env = NULL;
+}
+
 static style_node *node_get(style_engine *e, dom_node *n) {
   style_node *s = rec(n);
   if (s != NULL)
@@ -155,7 +177,7 @@ static style_node *node_get(style_engine *e, dom_node *n) {
 }
 
 static void node_release(style_engine *e, style_node *s) {
-  node_clear_inline(s);
+  node_clear(s);
   s->in_use = 0;
   s->node = NULL;
   s->next_free = e->free_nodes;
@@ -191,14 +213,33 @@ static const char *intern(style_engine *e, const char *s) {
   return copy;
 }
 
-static void free_interned(style_engine *e) {
-  for (size_t i = 0; i < e->interned.capacity; ++i) {
-    strmap_entry *en = &e->interned.slots[i];
+/* Frees a map whose values are blocks of their own. */
+static void free_map(strmap *m) {
+  for (size_t i = 0; i < m->capacity; ++i) {
+    strmap_entry *en = &m->slots[i];
     if (en->key != NULL)
       for (size_t j = 0; j < en->count; ++j)
         ui_mem_free(en->values[j]);
   }
-  strmap_free(&e->interned);
+  strmap_free(m);
+}
+
+/* One lasting copy of a block, shared by all that are equal. NULL (and
+ * e->nomem) when out of memory. */
+static const void *pooled(style_engine *e, const void *data, size_t size) {
+  size_t n;
+  void *const *v = strmap_get(&e->pool, data, size, &n);
+  if (n > 0)
+    return v[0];
+  void *copy = ui_mem_malloc(size);
+  if (copy != NULL) {
+    memcpy(copy, data, size);
+    if (strmap_add(&e->pool, data, size, copy))
+      return copy;
+    ui_mem_free(copy);
+  }
+  e->nomem = 1;
+  return NULL;
 }
 
 /* --- lifecycle ---------------------------------------------------------- */
@@ -221,6 +262,8 @@ style_status style_engine_create(dom_document *doc, style_engine **out) {
   strmap_init(&e->by_class);
   strmap_init(&e->by_type);
   strmap_init(&e->interned);
+  strmap_init(&e->pool);
+  strmap_init(&e->old_pool);
   log_ctx lc = {"user-agent", e};
   if (!css_sheet_parse(style_ua_css, style_ua_css_len, &e->ua, log_cb, &lc)) {
     ui_mem_free(e);
@@ -259,7 +302,7 @@ void style_engine_destroy(style_engine *e) {
     for (int i = 0; i < NODE_BLOCK; ++i)
       if (b->items[i].in_use) {
         dom_set_userdata(b->items[i].node, NULL);
-        node_clear_inline(&b->items[i]);
+        node_clear(&b->items[i]);
       }
   while (e->blocks != NULL) {
     node_block *next = e->blocks->next;
@@ -274,8 +317,14 @@ void style_engine_destroy(style_engine *e) {
   }
   ui_mem_free(e->api);
   free_index(e);
-  free_interned(e);
+  free_map(&e->interned);
+  free_map(&e->pool);
+  free_map(&e->old_pool);
   ui_mem_free(e->matched);
+  ui_mem_free(e->customs);
+  ui_mem_free(e->var_tokens.items);
+  css_decl_list_free(&e->var_decls);
+  css_arena_free(&e->var_arena);
   ui_mem_free(e);
 }
 
@@ -400,10 +449,14 @@ static int collect_doc_sheets(style_engine *e) {
   return 1;
 }
 
-static int index_sheet(style_engine *e, const css_sheet *s, int ua,
+static int index_sheet(style_engine *e, css_sheet *s, int ua,
                        uint32_t *order) {
+  const css_media_env env = {e->vw, e->vh};
+  css_sheet_eval_media(s, &env);
   for (size_t i = 0; i < s->rule_count; ++i) {
     const css_rule *r = &s->rules[i];
+    if (r->media >= 0 && !s->media[r->media].applies)
+      continue;
     rule_ref *ref = &e->refs[e->ref_count++];
     ref->sel = &r->selector;
     ref->decls = s->decls.items + r->decl_begin;
@@ -482,6 +535,12 @@ void style_set_viewport(style_engine *e, float width, float height) {
   e->vw = width > 0 ? width : 0;
   e->vh = height > 0 ? height : 0;
   e->restyle_all = 1;
+  /* other @media blocks may apply now: index their rules */
+  const css_media_env env = {e->vw, e->vh};
+  for (size_t i = 0; i < e->doc_sheet_count; ++i)
+    e->index_dirty |= css_sheet_eval_media(&e->doc_sheets[i], &env);
+  for (size_t i = 0; i < e->api_count; ++i)
+    e->index_dirty |= css_sheet_eval_media(&e->api[i].sheet, &env);
 }
 
 static void mark_focus_chain(style_engine *e, dom_node *n) {
@@ -656,16 +715,50 @@ static int decl_level(const css_decl *d, int ua, int is_inline) {
   return d->important ? LVL_AUTHOR_IMP : LVL_AUTHOR;
 }
 
-/* Fills slot[] with the winning declaration per property. */
+/* The later declaration of a custom property replaces the earlier. */
+static void add_custom(style_engine *e, const css_decl *d) {
+  const css_tokens_value *v = d->value.tokens;
+  for (size_t i = 0; i < e->ncustoms; ++i) {
+    const css_tokens_value *w = e->customs[i]->value.tokens;
+    if (w->name_len == v->name_len &&
+        memcmp(w->name, v->name, v->name_len) == 0) {
+      e->customs[i] = d;
+      return;
+    }
+  }
+  if (e->ncustoms == e->customs_cap) {
+    size_t cap = e->customs_cap ? e->customs_cap * 2 : 16;
+    const css_decl **c = ui_mem_realloc(e->customs, cap * sizeof *c);
+    if (c == NULL) {
+      e->nomem = 1;
+      return;
+    }
+    e->customs = c;
+    e->customs_cap = cap;
+  }
+  e->customs[e->ncustoms++] = d;
+}
+
+static void put_decl(style_engine *e, const css_decl *slot[CSS_PROP_COUNT],
+                     const css_decl *d) {
+  if (d->prop == CSS_PROP_CUSTOM)
+    add_custom(e, d);
+  else
+    slot[d->prop] = d;
+}
+
+/* Fills slot[] with the winning declaration per property, and e->customs
+ * with those of custom properties. */
 static void cascade(style_engine *e, size_t nmatched, const style_node *s,
                     const css_decl *slot[CSS_PROP_COUNT]) {
   memset(slot, 0, CSS_PROP_COUNT * sizeof *slot);
+  e->ncustoms = 0;
   for (int level = 0; level < LVL_COUNT; ++level) {
     if (level == LVL_INLINE || level == LVL_INLINE_IMP) {
       for (size_t i = 0; i < s->inline_decls.count; ++i) {
         const css_decl *d = &s->inline_decls.items[i];
         if (decl_level(d, 0, 1) == level)
-          slot[d->prop] = d;
+          put_decl(e, slot, d);
       }
       continue;
     }
@@ -674,7 +767,7 @@ static void cascade(style_engine *e, size_t nmatched, const style_node *s,
       for (size_t i = 0; i < ref->ndecl; ++i) {
         const css_decl *d = &ref->decls[i];
         if (decl_level(d, ref->ua, 0) == level)
-          slot[d->prop] = d;
+          put_decl(e, slot, d);
       }
     }
   }
@@ -684,11 +777,11 @@ static void cascade(style_engine *e, size_t nmatched, const style_node *s,
 
 typedef struct {
   float font_size, root_font_size, vw, vh;
+  float percent; /* what percentages in math are of, where known */
 } units;
 
-static float to_px(const css_value *v, const units *u) {
-  float n = v->number;
-  switch ((css_unit)v->unit) {
+static float unit_px(float n, uint8_t unit, const units *u) {
+  switch ((css_unit)unit) {
   case CSS_UNIT_PX:
     return n;
   case CSS_UNIT_EM:
@@ -710,8 +803,48 @@ static float to_px(const css_value *v, const units *u) {
   return n;
 }
 
-static style_length length_of(const css_value *v, const units *u) {
-  style_length l = {0, STYLE_UNIT_PX};
+/* Math as an expression in px and percentages, in the pool. */
+static const style_calc *calc_node(style_engine *e, const style_calc *c,
+                                   const units *u) {
+  style_calc n;
+  memset(&n, 0, sizeof n); /* padding too: the pool compares bytes */
+  n.op = c->op;
+  n.value = c->op == CALC_LENGTH ? unit_px(c->value, c->unit, u) : c->value;
+  if (c->a != NULL && (n.a = calc_node(e, c->a, u)) == NULL)
+    return NULL;
+  if (c->b != NULL && (n.b = calc_node(e, c->b, u)) == NULL)
+    return NULL;
+  return pooled(e, &n, sizeof n);
+}
+
+static float calc_px(const style_calc *c, const units *u) {
+  float a, b;
+  switch ((calc_op)c->op) {
+  case CALC_LENGTH:
+    return unit_px(c->value, c->unit, u);
+  case CALC_PERCENT:
+    return c->value * u->percent / 100.0f;
+  case CALC_MUL:
+    return calc_px(c->a, u) * c->value;
+  default:
+    a = calc_px(c->a, u);
+    b = calc_px(c->b, u);
+    return c->op == CALC_ADD   ? a + b
+           : c->op == CALC_MIN ? (b < a ? b : a)
+                               : (b > a ? b : a);
+  }
+}
+
+static float to_px(const css_value *v, const units *u) {
+  if (v->kind != CSS_V_CALC)
+    return unit_px(v->number, v->unit, u);
+  float px = calc_px(v->calc, u);
+  return v->unit && px < 0 ? 0 : px;
+}
+
+static style_length length_of(style_engine *e, const css_value *v,
+                              const units *u) {
+  style_length l = {0, STYLE_UNIT_PX, NULL};
   switch ((css_value_kind)v->kind) {
   case CSS_V_LENGTH:
     l.value = to_px(v, u);
@@ -719,6 +852,24 @@ static style_length length_of(const css_value *v, const units *u) {
   case CSS_V_PERCENT:
     l.value = v->number;
     l.unit = STYLE_UNIT_PERCENT;
+    break;
+  case CSS_V_CALC:
+    if (!css_calc_has_percent(v->calc)) {
+      l.value = to_px(v, u);
+      break;
+    }
+    l.calc = calc_node(e, v->calc, u);
+    if (l.calc != NULL && v->unit) { /* never below 0 */
+      style_calc zero, clamp;
+      memset(&zero, 0, sizeof zero);
+      memset(&clamp, 0, sizeof clamp);
+      clamp.op = CALC_MAX;
+      clamp.a = pooled(e, &zero, sizeof zero);
+      clamp.b = l.calc;
+      l.calc = clamp.a ? pooled(e, &clamp, sizeof clamp) : NULL;
+    }
+    if (l.calc != NULL)
+      l.unit = STYLE_UNIT_CALC;
     break;
   case CSS_V_NUMBER:
     l.value = v->number;
@@ -867,29 +1018,29 @@ static void apply_value(style_engine *e, style_computed *c,
   case CSS_PROP_VISIBILITY: c->visibility = (uint8_t)v->ident; break;
   case CSS_PROP_OVERFLOW_X: c->overflow_x = (uint8_t)v->ident; break;
   case CSS_PROP_OVERFLOW_Y: c->overflow_y = (uint8_t)v->ident; break;
-  case CSS_PROP_WIDTH: c->width = length_of(v, u); break;
-  case CSS_PROP_HEIGHT: c->height = length_of(v, u); break;
-  case CSS_PROP_MIN_WIDTH: c->min_width = length_of(v, u); break;
-  case CSS_PROP_MIN_HEIGHT: c->min_height = length_of(v, u); break;
-  case CSS_PROP_MAX_WIDTH: c->max_width = length_of(v, u); break;
-  case CSS_PROP_MAX_HEIGHT: c->max_height = length_of(v, u); break;
+  case CSS_PROP_WIDTH: c->width = length_of(e, v, u); break;
+  case CSS_PROP_HEIGHT: c->height = length_of(e, v, u); break;
+  case CSS_PROP_MIN_WIDTH: c->min_width = length_of(e, v, u); break;
+  case CSS_PROP_MIN_HEIGHT: c->min_height = length_of(e, v, u); break;
+  case CSS_PROP_MAX_WIDTH: c->max_width = length_of(e, v, u); break;
+  case CSS_PROP_MAX_HEIGHT: c->max_height = length_of(e, v, u); break;
   case CSS_PROP_MARGIN_TOP:
   case CSS_PROP_MARGIN_RIGHT:
   case CSS_PROP_MARGIN_BOTTOM:
   case CSS_PROP_MARGIN_LEFT:
-    c->margin[p - CSS_PROP_MARGIN_TOP] = length_of(v, u);
+    c->margin[p - CSS_PROP_MARGIN_TOP] = length_of(e, v, u);
     break;
   case CSS_PROP_PADDING_TOP:
   case CSS_PROP_PADDING_RIGHT:
   case CSS_PROP_PADDING_BOTTOM:
   case CSS_PROP_PADDING_LEFT:
-    c->padding[p - CSS_PROP_PADDING_TOP] = length_of(v, u);
+    c->padding[p - CSS_PROP_PADDING_TOP] = length_of(e, v, u);
     break;
   case CSS_PROP_TOP:
   case CSS_PROP_RIGHT:
   case CSS_PROP_BOTTOM:
   case CSS_PROP_LEFT:
-    c->inset[p - CSS_PROP_TOP] = length_of(v, u);
+    c->inset[p - CSS_PROP_TOP] = length_of(e, v, u);
     break;
   case CSS_PROP_BORDER_TOP_WIDTH:
   case CSS_PROP_BORDER_RIGHT_WIDTH:
@@ -913,7 +1064,7 @@ static void apply_value(style_engine *e, style_computed *c,
   case CSS_PROP_BORDER_TOP_RIGHT_RADIUS:
   case CSS_PROP_BORDER_BOTTOM_RIGHT_RADIUS:
   case CSS_PROP_BORDER_BOTTOM_LEFT_RADIUS:
-    c->border_radius[p - CSS_PROP_BORDER_TOP_LEFT_RADIUS] = length_of(v, u);
+    c->border_radius[p - CSS_PROP_BORDER_TOP_LEFT_RADIUS] = length_of(e, v, u);
     break;
   case CSS_PROP_Z_INDEX:
     c->z_index_auto = v->kind == CSS_V_KEYWORD;
@@ -927,12 +1078,12 @@ static void apply_value(style_engine *e, style_computed *c,
   case CSS_PROP_ALIGN_CONTENT: c->align_content = (uint8_t)v->ident; break;
   case CSS_PROP_FLEX_GROW: c->flex_grow = v->number; break;
   case CSS_PROP_FLEX_SHRINK: c->flex_shrink = v->number; break;
-  case CSS_PROP_FLEX_BASIS: c->flex_basis = length_of(v, u); break;
+  case CSS_PROP_FLEX_BASIS: c->flex_basis = length_of(e, v, u); break;
   case CSS_PROP_ROW_GAP:
   case CSS_PROP_COLUMN_GAP: {
-    style_length l = length_of(v, u);
+    style_length l = length_of(e, v, u);
     if (l.unit == STYLE_UNIT_NORMAL) /* normal = 0 in flex layout */
-      l.unit = STYLE_UNIT_PX, l.value = 0;
+      l.unit = STYLE_UNIT_PX;
     if (p == CSS_PROP_ROW_GAP)
       c->row_gap = l;
     else
@@ -965,6 +1116,7 @@ static void apply_value(style_engine *e, style_computed *c,
       /* em and ex in font-size refer to the parent's font size */
       units pu = *u;
       pu.font_size = pfs;
+      pu.percent = pfs;
       c->font_size = to_px(v, &pu);
     }
     break;
@@ -987,9 +1139,13 @@ static void apply_value(style_engine *e, style_computed *c,
     c->text_decoration = (uint8_t)v->ident;
     break;
   case CSS_PROP_LINE_HEIGHT: {
-    style_length l = length_of(v, u);
-    if (l.unit == STYLE_UNIT_PERCENT) /* percent of the font size */
-      l.unit = STYLE_UNIT_PX, l.value = c->font_size * l.value / 100.0f;
+    style_length l = length_of(e, v, u);
+    if (l.unit == STYLE_UNIT_PERCENT || l.unit == STYLE_UNIT_CALC) {
+      /* percent of the font size */
+      l.value = style_length_px(l, c->font_size);
+      l.unit = STYLE_UNIT_PX;
+      l.calc = NULL;
+    }
     c->line_height = l;
     break;
   }
@@ -1006,11 +1162,40 @@ static void apply_value(style_engine *e, style_computed *c,
  * rest in table order. */
 static const css_prop k_order_first[] = {CSS_PROP_FONT_SIZE, CSS_PROP_COLOR};
 
-static void compute_prop(style_engine *e, style_computed *c,
+/* The value of longhand p once var() is replaced; NULL: it did not come out
+ * as a valid value. Good until the next call. */
+static const css_value *value_after_var(style_engine *e, const css_env *env,
+                                        const css_tokens_value *src,
+                                        css_prop p) {
+  if (e->var_src != src) {
+    e->var_src = src;
+    e->var_tokens.count = 0;
+    e->var_decls.count = 0;
+    css_arena_free(&e->var_arena);
+    css_subst st = css_substitute(env, src->t, src->t + src->n,
+                                  &e->var_tokens);
+    const css_token *t = e->var_tokens.items;
+    if (st == CSS_SUBST_NOMEM ||
+        (st == CSS_SUBST_OK && e->var_tokens.count > 0 &&
+         css_parse_declaration(src->name, src->name_len, t,
+                               t + e->var_tokens.count, 0, &e->var_decls,
+                               &e->var_arena) == CSS_DECL_NOMEM))
+      e->nomem = 1;
+  }
+  for (size_t i = 0; i < e->var_decls.count; ++i)
+    if (e->var_decls.items[i].prop == p)
+      return &e->var_decls.items[i].value;
+  return NULL;
+}
+
+static void compute_prop(style_engine *e, const css_env *env,
+                         style_computed *c,
                          const style_computed *parent,
                          const css_decl *const slot[CSS_PROP_COUNT],
                          css_prop p, const units *u) {
   const css_value *v = slot[p] ? &slot[p]->value : NULL;
+  if (v != NULL && v->kind == CSS_V_TOKENS)
+    v = value_after_var(e, env, v->tokens, p); /* invalid: as if unset */
   int inherit = 0;
   if (v == NULL || v->kind == CSS_V_UNSET)
     inherit = css_prop_inherited(p);
@@ -1063,12 +1248,25 @@ static void update_inline(style_engine *e, style_node *s) {
     node_clear_inline(s); /* out of memory: no inline style */
 }
 
-static int restyle(style_engine *e, style_node *s,
-                   const style_computed *parent) {
+/* Returns 0 when out of memory (the element keeps its old style). */
+static int restyle(style_engine *e, style_node *s, const style_node *ps) {
+  const style_computed *parent = ps ? &ps->cs : NULL;
+  e->nomem = 0;
   update_inline(e, s);
   size_t nmatched = match_rules(e, s->node);
   const css_decl *slot[CSS_PROP_COUNT];
   cascade(e, nmatched, s, slot);
+  if (e->nomem)
+    return 0;
+  css_env *env = e->ncustoms > 0
+                     ? css_env_create(ps ? ps->env : NULL, e->customs,
+                                      e->ncustoms)
+                     : css_env_ref(ps ? ps->env : NULL);
+  if (env == NULL && e->ncustoms > 0)
+    return 0;
+  css_env_unref(s->env);
+  s->env = env;
+  e->var_src = NULL;
 
   style_computed c;
   memset(&c, 0, sizeof c);
@@ -1076,6 +1274,7 @@ static int restyle(style_engine *e, style_node *s,
   units u;
   u.vw = e->vw;
   u.vh = e->vh;
+  u.percent = 0;
   u.font_size = parent ? parent->font_size : 16.0f;
   const style_node *root = rec(dom_html(e->doc));
   u.root_font_size = (root != NULL && root != s && root->pass != 0)
@@ -1083,13 +1282,13 @@ static int restyle(style_engine *e, style_node *s,
                          : 16.0f;
 
   for (size_t i = 0; i < sizeof k_order_first / sizeof k_order_first[0]; ++i)
-    compute_prop(e, &c, parent, slot, k_order_first[i], &u);
+    compute_prop(e, env, &c, parent, slot, k_order_first[i], &u);
   u.font_size = c.font_size;
   if (s->node == dom_html(e->doc))
     u.root_font_size = c.font_size; /* rem on the root = its own size */
   for (int p = 0; p < CSS_PROP_COUNT; ++p)
     if (p != CSS_PROP_FONT_SIZE && p != CSS_PROP_COLOR)
-      compute_prop(e, &c, parent, slot, (css_prop)p, &u);
+      compute_prop(e, env, &c, parent, slot, (css_prop)p, &u);
 
   /* Border widths are 0 when the style is none or hidden. */
   for (int i = 0; i < 4; ++i)
@@ -1108,6 +1307,8 @@ static int restyle(style_engine *e, style_node *s,
       c.position == STYLE_POSITION_FIXED || parent_is_flex)
     c.display = blockify(c.display);
 
+  if (e->nomem)
+    return 0;
   s->cs = c;
   s->pass = e->pass;
   return 1;
@@ -1152,6 +1353,12 @@ style_status style_compute(style_engine *e, size_t *restyled) {
   if (++e->pass == 0)
     e->pass = 1; /* 0 means "never styled" */
   int all = e->restyle_all;
+  /* (if the last full pass was cut short, both pools are in use) */
+  if (all && e->old_pool.size == 0) {
+    strmap fresh = e->old_pool;
+    e->old_pool = e->pool;
+    e->pool = fresh;
+  }
   int sibling_comb = (e->flags & CSS_SEL_F_SIBLING) != 0;
   int structural = (e->flags & (CSS_SEL_F_STRUCTURAL | CSS_SEL_F_SIBLING)) != 0;
   size_t count = 0;
@@ -1177,7 +1384,8 @@ style_status style_compute(style_engine *e, size_t *restyled) {
       if (s == NULL && (s = node_get(e, n)) == NULL)
         return STYLE_ERR_NOMEM;
       s->self_change = (uint8_t)(self || s->pass == 0);
-      restyle(e, s, ps ? &ps->cs : NULL);
+      if (!restyle(e, s, ps))
+        return STYLE_ERR_NOMEM;
       if (s->self_change && ps != NULL)
         ((style_node *)ps)->child_change_pass = e->pass;
       ++count;
@@ -1188,6 +1396,8 @@ style_status style_compute(style_engine *e, size_t *restyled) {
       n = dom_next_skip_children(root, n);
     }
   }
+  if (all)
+    free_map(&e->old_pool); /* and leaves it empty */
   e->restyle_all = 0;
   if (count > 0)
     ++e->generation;

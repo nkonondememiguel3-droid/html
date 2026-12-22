@@ -86,6 +86,9 @@ typedef enum css_prop {
   CSS_PROP_COUNT
 } css_prop;
 
+/* css_decl.prop of a custom property ("--accent"). */
+#define CSS_PROP_CUSTOM CSS_PROP_COUNT
+
 typedef enum css_value_kind {
   CSS_V_KEYWORD = 0, /* ident = the property's enum value */
   CSS_V_LENGTH,      /* number + unit */
@@ -101,7 +104,9 @@ typedef enum css_value_kind {
   CSS_V_LARGER,
   CSS_V_SMALLER,
   CSS_V_BOLDER,
-  CSS_V_LIGHTER
+  CSS_V_LIGHTER,
+  CSS_V_CALC,  /* calc; unit = 1: negative results count as 0 */
+  CSS_V_TOKENS /* tokens: not parsed yet, for var() */
 } css_value_kind;
 
 typedef enum css_unit {
@@ -116,13 +121,27 @@ typedef enum css_unit {
   CSS_UNIT_VMAX
 } css_unit;
 
+/* A value kept as written: a custom property's (name = "--x"), or one that
+ * needs var() replaced before it can be parsed (name = the property or
+ * shorthand to parse it as). Owned by the sheet. */
+typedef struct css_tokens_value {
+  const char *name;
+  size_t name_len;
+  const css_token *t;
+  size_t n;
+} css_tokens_value;
+
 typedef struct css_value {
   uint8_t kind;  /* css_value_kind */
   uint8_t unit;  /* css_unit, for CSS_V_LENGTH */
   uint16_t ident;
   float number;
   uint32_t rgba; /* 0xRRGGBBAA */
-  const char *str;
+  union { /* by kind */
+    const char *str;
+    const struct style_calc *calc;
+    const css_tokens_value *tokens; /* any kind, for a custom property */
+  };
 } css_value;
 
 typedef struct css_decl {
@@ -141,12 +160,13 @@ typedef struct css_decl_list {
 typedef struct css_arena css_arena;
 /* Copies n bytes (NUL-terminated) into arena memory; NULL on failure. */
 const char *css_arena_strdup(css_arena **arena, const char *s, size_t n);
+void *css_arena_alloc(css_arena **arena, size_t n);
 void css_arena_free(css_arena **arena);
 
 typedef enum css_parse_result {
   CSS_DECL_OK = 0,
   CSS_DECL_UNKNOWN_PROPERTY,
-  CSS_DECL_UNSUPPORTED, /* known to CSS, not implemented (e.g. var()) */
+  CSS_DECL_UNSUPPORTED, /* known to CSS, not implemented (e.g. env()) */
   CSS_DECL_INVALID_VALUE,
   CSS_DECL_NOMEM
 } css_parse_result;

@@ -394,7 +394,9 @@ int main(void) {
              "body{margin:0;font:16px DejaVu Sans}h1{margin:0;height:50px}"
              "#f{display:block;width:200px;height:30px}"
              ".a:hover,li:nth-child(2){color:red}"
-             "ul{display:flex;gap:4px}");
+             ":root{--gap:4px;--wide:calc(100% - var(--gap))}"
+             "@media (min-width:350px){ul{width:var(--wide)}}"
+             "ul{display:flex;gap:var(--gap);margin:var(--none,2px 3px)}");
   {
     uint8_t src[16 * 12 * 4];
     test_pattern(src, 16, 12);
