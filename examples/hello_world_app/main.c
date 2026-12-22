@@ -50,6 +50,28 @@ static void on_reload(page *pg, void *userdata)
     show_title(app, page_document(pg));
 }
 
+/* The button's action: ui_on in main connects it to the CSS selector
+ * "button". Says how often it was clicked, in a <p> placed after it. */
+static void on_click_me(ui *u, ui_event *event, void *userdata)
+{
+  int *clicks = userdata;
+  dom_document *doc = ui_document(u);
+  dom_node *button = event->current;
+  dom_node *answer = dom_get_by_id(doc, "answer");
+  if (answer == NULL) /* the first click, or the page was reloaded */
+  {
+    if (dom_create_element(doc, "p", &answer) != DOM_OK)
+      return;
+    dom_set_attr(answer, "id", "answer");
+    dom_append(dom_parent(button), answer);
+  }
+  ++*clicks;
+  char text[80];
+  int n = snprintf(text, sizeof text, "You clicked me %d time%s.", *clicks,
+                   *clicks == 1 ? "" : "s");
+  dom_set_text(answer, text, (size_t)n);
+}
+
 static int selftest(ui_app *app, const char *screenshot);
 
 int main(int argc, char **argv)
@@ -82,6 +104,9 @@ int main(int argc, char **argv)
   }
   show_title(app, ui_document(ui_app_ui(app)));
 
+  int clicks = 0;
+  ui_on(ui_app_ui(app), "button", UI_EV_CLICK, on_click_me, &clicks);
+
   int rc;
   if (headless)
     rc = selftest(app, shot);
@@ -101,6 +126,39 @@ static int g_fail;
     printf("  %s  %s\n", ok_ ? "ok" : "FAILED", what); \
     g_fail |= !ok_;                                    \
   } while (0)
+
+/* Presses and releases the mouse in the middle of the <button>. */
+static void click_button(ui_app *app)
+{
+  ui *u = ui_app_ui(app);
+  dom_node *root = dom_body(ui_document(u)), *n = root;
+  size_t len = 0;
+  while (n != NULL && !(dom_type(n) == DOM_NODE_ELEMENT &&
+                        strcmp(dom_tag(n, &len), "button") == 0))
+    n = dom_next_in_tree(root, n);
+  layout_box_info b;
+  if (n == NULL || !layout_box(page_layout(ui_page(u)), n, &b))
+    return;
+  plat_event e = {0};
+  e.x = (int32_t)(b.border_box.x + b.border_box.w / 2);
+  e.y = (int32_t)(b.border_box.y + b.border_box.h / 2);
+  e.type = PLAT_EV_MOUSE_DOWN;
+  ui_app_inject(app, &e);
+  e.type = PLAT_EV_MOUSE_UP;
+  ui_app_inject(app, &e);
+  ui_app_step(app, 0);
+}
+
+static int answer_is(ui_app *app, const char *want)
+{
+  dom_node *p = dom_get_by_id(ui_document(ui_app_ui(app)), "answer");
+  char *text = NULL;
+  size_t len;
+  int same = p != NULL && dom_text_content(p, &text, &len) == DOM_OK &&
+             strcmp(text, want) == 0;
+  dom_free(text);
+  return same;
+}
 
 static int selftest(ui_app *app, const char *screenshot)
 {
@@ -135,6 +193,11 @@ static int selftest(ui_app *app, const char *screenshot)
     }
     CHECK(f != NULL, "screenshot written");
   }
+  click_button(app);
+  CHECK(answer_is(app, "You clicked me 1 time."), "the button answers a click");
+  click_button(app);
+  CHECK(answer_is(app, "You clicked me 2 times."), "and counts the next one");
+
   ui_app_stats s;
   ui_app_get_stats(app, &s);
   CHECK(s.validation_errors == 0, "no Vulkan validation errors");
