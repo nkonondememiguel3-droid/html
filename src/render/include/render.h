@@ -129,6 +129,13 @@ render_status render_update_image_atlas(render *r, const uint8_t *rgba,
                                         uint32_t width, uint32_t height,
                                         uint32_t y0, uint32_t y1);
 
+/* The image that dl_texture calls `texture` (1 to DL_TEXTURES), whole, for
+ * pictures that change often, such as videos: RGBA8, otherwise like
+ * render_update_image_atlas. */
+render_status render_update_texture(render *r, int texture,
+                                    const uint8_t *rgba, uint32_t width,
+                                    uint32_t height);
+
 /* Headless mode only: copies the last finished frame as tightly packed
  * RGBA8 rows (width * height * 4 bytes) into `rgba`. */
 render_status render_read_pixels(render *r, uint8_t *rgba, size_t size);

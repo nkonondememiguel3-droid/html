@@ -87,6 +87,7 @@ struct text_system {
   int has_last;
 
   text_stats stats;
+  int start_over; /* empty the atlas before the next frame */
 };
 
 /* --- process-wide setup ------------------------------------------------- */
@@ -753,6 +754,7 @@ text_status text_draw(text_system *ts, dl_list *list, const char *utf8,
       ui_mem_free(b.px);
       if (!ok) {
         st = b.ok ? TEXT_ERR_ATLAS_FULL : TEXT_ERR_NOMEM;
+        ts->start_over |= b.ok;
         pen += g[i].x_advance;
         continue;
       }
@@ -823,6 +825,10 @@ text_status text_prepare(text_system *ts, const text_item *items,
                          size_t count) {
   if (ts == NULL || (items == NULL && count > 0))
     return TEXT_ERR_INVALID_ARG;
+  if (ts->start_over) { /* text_draw found no room for what it needed */
+    glyphs_clear(ts);
+    ts->start_over = 0;
+  }
   /* 1. every glyph instance the items need, deduplicated */
   size_t total = 0;
   for (size_t i = 0; i < count; ++i)

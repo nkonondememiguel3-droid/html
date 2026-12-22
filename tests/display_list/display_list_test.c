@@ -165,9 +165,9 @@ UT_TEST(encode_fill_packs_color_and_full_clip) {
   ASSERT_NEAR(40, i->rect[3]);
   UT_ASSERT_EQ_UINT(0x04030201u, i->color);
   /* No clip pushed: the viewport is the clip. */
-  ASSERT_NEAR(0, i->clip[0]);
-  ASSERT_NEAR(800, i->clip[2]);
-  ASSERT_NEAR(600, i->clip[3]);
+  ASSERT_NEAR(0, v.states[i->state].clip[0]);
+  ASSERT_NEAR(800, v.states[i->state].clip[2]);
+  ASSERT_NEAR(600, v.states[i->state].clip[3]);
   ASSERT_NEAR(0, i->widths[0]);
   dl_instances_free(&v);
   dl_destroy(l);
@@ -200,12 +200,12 @@ UT_TEST(encode_intersects_nested_clips) {
   dl_pop_clip(l);
   dl_instances v = encode(l, 800, 600);
   UT_ASSERT_EQ_UINT(2, v.count);
-  const float *c = v.data[0].clip;
+  const float *c = v.states[v.data[0].state].clip;
   ASSERT_NEAR(50, c[0]);
   ASSERT_NEAR(20, c[1]);
   ASSERT_NEAR(50, c[2]);
   ASSERT_NEAR(30, c[3]);
-  c = v.data[1].clip; /* back to the outer clip after the pop */
+  c = v.states[v.data[1].state].clip; /* back to the outer clip after the pop */
   ASSERT_NEAR(0, c[0]);
   ASSERT_NEAR(100, c[2]);
   dl_instances_free(&v);
@@ -223,7 +223,7 @@ UT_TEST(encode_keeps_rounded_clip_corners_that_survive) {
   dl_pop_clip(l);
   dl_instances v = encode(l, 800, 600);
   UT_ASSERT_EQ_UINT(1, v.count);
-  const float *r = v.data[0].clip_radii;
+  const float *r = v.states[v.data[0].state].clip_radii;
   ASSERT_NEAR(10, r[0]); /* tl */
   ASSERT_NEAR(0, r[1]);  /* tr */
   ASSERT_NEAR(0, r[2]);  /* br */
@@ -310,7 +310,7 @@ UT_TEST(glyphs_are_recorded_and_encoded_with_uv) {
   UT_ASSERT_EQ_UINT(2, v.count);
   UT_ASSERT(v.data[0].uv[0] == 32 && v.data[0].uv[1] == 64 &&
             v.data[0].uv[2] == 7 && v.data[0].uv[3] == 9);
-  UT_ASSERT(v.data[1].clip[2] == 12); /* partially clipped glyph keeps clip */
+  UT_ASSERT(v.states[v.data[1].state].clip[2] == 12); /* partially clipped glyph keeps clip */
   /* boxes carry no uv */
   dl_reset(l);
   dl_instances_clear(&v);
@@ -348,6 +348,111 @@ UT_TEST(images_are_encoded_with_a_negative_uv_width) {
   dl_destroy(l);
 }
 
+static dl_matrix mat(float a, float b, float c, float d, float e, float f) {
+  dl_matrix m = {a, b, c, d, e, f};
+  return m;
+}
+
+UT_TEST(moves_are_folded_into_the_rects) {
+  dl_list *l = new_list();
+  dl_push_clip(l, dl_make_rect(0, 0, 50, 50), square);
+  dl_push_transform(l, mat(1, 0, 0, 1, 10, 20));
+  dl_fill_rect(l, dl_make_rect(1, 2, 3, 4), red);
+  dl_push_clip(l, dl_make_rect(0, 0, 5, 5), square);
+  dl_fill_rect(l, dl_make_rect(1, 2, 3, 4), red);
+  dl_pop_clip(l);
+  dl_pop_transform(l);
+  dl_pop_clip(l);
+  dl_instances v = encode(l, 800, 600);
+  UT_ASSERT_EQ_UINT(2, v.count);
+  ASSERT_NEAR(11, v.data[0].rect[0]);
+  ASSERT_NEAR(22, v.data[0].rect[1]);
+  const dl_state *s = &v.states[v.data[0].state];
+  ASSERT_NEAR(1, s->m[0]);
+  ASSERT_NEAR(0, s->move[0]);
+  ASSERT_NEAR(50, s->clip[2]);
+  s = &v.states[v.data[1].state];
+  ASSERT_NEAR(10, s->clip[0]);
+  ASSERT_NEAR(5, s->clip[2]);
+  dl_instances_free(&v);
+  dl_destroy(l);
+}
+
+UT_TEST(scaling_brings_the_clip_along) {
+  dl_list *l = new_list();
+  dl_push_clip(l, dl_make_rect(10, 10, 100, 40), dl_uniform_radii(8));
+  dl_push_transform(l, mat(2, 0, 0, 4, 10, 10));
+  ASSERT_NEAR(4, dl_scale(l));
+  dl_fill_rect(l, dl_make_rect(0, 0, 500, 500), red);
+  dl_pop_transform(l);
+  dl_pop_clip(l);
+  ASSERT_NEAR(1, dl_scale(l));
+  dl_instances v = encode(l, 800, 600);
+  UT_ASSERT_EQ_UINT(1, v.count);
+  const dl_state *s = &v.states[v.data[0].state];
+  UT_ASSERT_EQ_UINT(DL_NO_STATE, s->outer);
+  ASSERT_NEAR(0, s->clip[0]);
+  ASSERT_NEAR(50, s->clip[2]);
+  ASSERT_NEAR(10, s->clip[3]);
+  ASSERT_NEAR(4, s->clip_radii[0]); /* an ellipse in there */
+  ASSERT_NEAR(2, s->clip_radii_y[0]);
+  dl_instances_free(&v);
+  dl_destroy(l);
+}
+
+UT_TEST(turning_links_to_the_clip_outside) {
+  dl_list *l = new_list();
+  dl_push_transform(l, mat(0, 1, -1, 0, 100, 0)); /* only the window clips */
+  dl_fill_rect(l, dl_make_rect(0, 0, 5, 5), red);
+  dl_pop_transform(l);
+  dl_push_clip(l, dl_make_rect(0, 0, 50, 50), square);
+  dl_push_transform(l, mat(0, 1, -1, 0, 100, 0));
+  dl_push_clip(l, dl_make_rect(0, 0, 20, 30), square);
+  dl_fill_rect(l, dl_make_rect(0, 0, 5, 5), red);
+  dl_pop_clip(l);
+  dl_pop_transform(l);
+  dl_pop_clip(l);
+  dl_instances v = encode(l, 800, 600);
+  UT_ASSERT_EQ_UINT(2, v.count);
+  UT_ASSERT_EQ_UINT(DL_NO_STATE, v.states[v.data[0].state].outer);
+  const dl_state *s = &v.states[v.data[1].state];
+  ASSERT_NEAR(20, s->clip[2]);
+  UT_ASSERT(s->outer < v.state_count);
+  ASSERT_NEAR(50, v.states[s->outer].clip[2]);
+  /* (100, 5) comes from (5, 0) */
+  ASSERT_NEAR(5, s->inv[0] * 100 + s->inv[2] * 5 + s->inv_move[0]);
+  ASSERT_NEAR(0, s->inv[1] * 100 + s->inv[3] * 5 + s->inv_move[1]);
+  dl_instances_free(&v);
+  dl_destroy(l);
+}
+
+UT_TEST(flat_transforms_draw_nothing) {
+  dl_list *l = new_list();
+  dl_push_transform(l, mat(0, 0, 0, 1, 0, 0));
+  dl_push_transform(l, mat(2, 0, 0, 2, 0, 0));
+  dl_fill_rect(l, dl_make_rect(0, 0, 5, 5), red);
+  dl_pop_transform(l);
+  dl_pop_transform(l);
+  dl_instances v = encode(l, 800, 600);
+  UT_ASSERT_EQ_UINT(0, v.count);
+  dl_instances_free(&v);
+  dl_destroy(l);
+}
+
+UT_TEST(pops_must_match_pushes) {
+  dl_list *l = new_list();
+  dl_push_clip(l, dl_make_rect(0, 0, 5, 5), square);
+  dl_push_transform(l, mat(1, 0, 0, 1, 0, 0));
+  UT_ASSERT_EQ_INT(DL_ERR_CLIP_UNBALANCED, dl_error(l));
+  UT_ASSERT_EQ_INT(DL_ERR_CLIP_UNBALANCED, dl_pop_clip(l));
+  dl_reset(l);
+  UT_ASSERT_EQ_INT(DL_ERR_CLIP_UNDERFLOW, dl_pop_transform(l));
+  dl_reset(l);
+  UT_ASSERT_EQ_INT(DL_ERR_INVALID_ARG,
+                   dl_push_transform(l, mat(NAN, 0, 0, 1, 0, 0)));
+  dl_destroy(l);
+}
+
 int main(void) {
   static const ut_case cases[] = {
       UT_CASE(create_rejects_null),
@@ -372,6 +477,11 @@ int main(void) {
       UT_CASE(encode_appends_and_clear_keeps_capacity),
       UT_CASE(glyphs_are_recorded_and_encoded_with_uv),
       UT_CASE(images_are_encoded_with_a_negative_uv_width),
+      UT_CASE(moves_are_folded_into_the_rects),
+      UT_CASE(scaling_brings_the_clip_along),
+      UT_CASE(turning_links_to_the_clip_outside),
+      UT_CASE(flat_transforms_draw_nothing),
+      UT_CASE(pops_must_match_pushes),
   };
   return ut_run("display_list", cases, UT_COUNT(cases));
 }

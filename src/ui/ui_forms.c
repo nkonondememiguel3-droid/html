@@ -453,8 +453,10 @@ static size_t position_at(ui *u, control *c, float vx, float vy) {
   metrics mt;
   if (!content_box(u, c->el, &r) || !metrics_of(u, c->el, &mt))
     return c->ed.caret;
-  float x = vx - r.x + c->sx;
-  float y = vy + u->scroll_y - r.y + c->sy;
+  float x = vx, y = vy + u->scroll_y;
+  layout_to_local(ui__layout(u), c->el, &x, &y);
+  x += c->sx - r.x;
+  y += c->sy - r.y;
   if (c->kind == C_TEXT)
     return nearest(c, &mt, 0, c->ed.len, x);
   line *ls = NULL;

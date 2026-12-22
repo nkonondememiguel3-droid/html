@@ -404,7 +404,9 @@ int main(void) {
              ":root{--gap:4px;--wide:calc(100% - var(--gap))}"
              "@media (min-width:350px){ul{width:var(--wide)}}"
              "h1::before{content:attr(id) '>'}li{box-shadow:0 1px 2px red;"
-             "transition:color 1s}"
+             "transition:color 1s;transform:rotate(1deg)}"
+             "@keyframes k{to{transform:scale(2);margin:1px}}"
+             "h1{animation:k 1s infinite}"
              "form{display:grid;grid:[x] 'a a' 'b c' / repeat(auto-fit,"
              "minmax(90px,1fr))}button{grid-area:c;justify-self:end}"
              "ul{display:flex;gap:var(--gap);margin:var(--none,2px 3px)}");

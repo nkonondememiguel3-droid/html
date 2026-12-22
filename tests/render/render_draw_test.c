@@ -401,6 +401,127 @@ UT_TEST(shadows_blur_outside_and_inside) {
   teardown(f);
 }
 
+static int red_count(const fixture *f) { /* of 255 per pixel, over white */
+  long sum = 0;
+  for (int i = 0; i < W * H; ++i)
+    sum += 255 - f->px[i * 4 + 1];
+  return (int)(sum / 255);
+}
+
+UT_TEST(elliptical_corners) {
+  fixture *f = setup();
+  dl_radii r = {40, 40, 40, 40, 20, 20, 20, 20};
+  dl_fill_rounded_rect(f->list, dl_make_rect(10, 10, 80, 40), r, red);
+  draw(f, white);
+  ASSERT_RED(f, 50, 11);
+  ASSERT_RED(f, 11, 30);
+  ASSERT_WHITE(f, 20, 13); /* a pill would cover this */
+  /* pi a b */
+  UT_ASSERT_MSG(abs(red_count(f) - 2513) < 15, "%d", red_count(f));
+  /* a ring: each edge as wide as its border */
+  dl_reset(f->list);
+  dl_border(f->list, dl_make_rect(10, 10, 80, 40), dl_edges_init(4, 8, 4, 8),
+            r, red);
+  draw(f, white);
+  ASSERT_RED(f, 14, 30);
+  ASSERT_WHITE(f, 19, 30);
+  ASSERT_RED(f, 50, 12);
+  ASSERT_WHITE(f, 50, 15);
+  UT_ASSERT_MSG(abs(red_count(f) - (2513 - 1608)) < 15, "%d", red_count(f));
+  teardown(f);
+}
+
+UT_TEST(transforms_turn_and_scale) {
+  fixture *f = setup();
+  dl_matrix quarter = {0, 1, -1, 0, 60, 10}; /* x goes down, y goes left */
+  dl_push_transform(f->list, quarter);
+  dl_fill_rect(f->list, dl_make_rect(0, 0, 40, 10), red);
+  dl_pop_transform(f->list);
+  draw(f, white);
+  ASSERT_RED(f, 50, 10);
+  ASSERT_RED(f, 59, 49);
+  ASSERT_WHITE(f, 60, 10);
+  ASSERT_WHITE(f, 49, 10);
+  ASSERT_WHITE(f, 55, 50);
+  UT_ASSERT_EQ_INT(400, red_count(f));
+  /* scaled, the edges stay sharp */
+  dl_reset(f->list);
+  dl_matrix big = {8, 0, 0, 2, 10, 10};
+  dl_push_transform(f->list, big);
+  dl_fill_rounded_rect(f->list, dl_make_rect(0, 0, 10, 20),
+                       dl_uniform_radii(5), red);
+  dl_pop_transform(f->list);
+  draw(f, white);
+  ASSERT_RED(f, 50, 10);
+  ASSERT_RED(f, 10, 30);
+  UT_ASSERT_MSG(abs(red_count(f) - (3200 - (400 * 16 - 5027) / 4)) < 15, "%d",
+                red_count(f));
+  /* 45 degrees: a diamond, with its area */
+  dl_reset(f->list);
+  float k = 0.70710678f;
+  dl_matrix turn = {k, k, -k, k, 60, 10};
+  dl_push_transform(f->list, turn);
+  dl_fill_rect(f->list, dl_make_rect(0, 0, 40, 40), red);
+  dl_pop_transform(f->list);
+  draw(f, white);
+  ASSERT_RED(f, 60, 40);
+  ASSERT_WHITE(f, 40, 15);
+  UT_ASSERT_MSG(abs(red_count(f) - 1600) < 8, "%d", red_count(f));
+  teardown(f);
+}
+
+UT_TEST(clips_hold_through_transforms) {
+  fixture *f = setup();
+  float k = 0.70710678f;
+  dl_matrix turn = {k, k, -k, k, 60, 10};
+  dl_push_clip(f->list, dl_make_rect(60, 0, 60, 90), square);
+  dl_push_transform(f->list, turn);
+  dl_push_clip(f->list, dl_make_rect(0, 0, 40, 20), square);
+  dl_fill_rect(f->list, dl_make_rect(-50, -50, 200, 200), red);
+  dl_pop_clip(f->list);
+  dl_pop_transform(f->list);
+  dl_pop_clip(f->list);
+  draw(f, white);
+  ASSERT_RED(f, 70, 25);
+  ASSERT_WHITE(f, 58, 25); /* the upright clip */
+  ASSERT_WHITE(f, 62, 60); /* the turned one */
+  UT_ASSERT_MSG(abs(red_count(f) - 600) < 8, "%d", red_count(f));
+  teardown(f);
+}
+
+UT_TEST(images_from_their_own_textures) {
+  fixture *f = setup();
+  uint8_t one[4 * 4 * 4], two[4] = {0, 0, 255, 255};
+  for (int i = 0; i < 16; ++i) {
+    one[i * 4] = 0, one[i * 4 + 1] = i % 4 < 2 ? 255 : 0;
+    one[i * 4 + 2] = 0, one[i * 4 + 3] = 255;
+  }
+  UT_ASSERT_EQ_INT(RENDER_OK, render_update_texture(f->r, 1, one, 4, 4));
+  UT_ASSERT_EQ_INT(RENDER_OK,
+                   render_update_texture(f->r, DL_TEXTURES, two, 1, 1));
+  UT_ASSERT_EQ_INT(RENDER_ERR_INVALID_ARG,
+                   render_update_texture(f->r, 0, one, 4, 4));
+  dl_color full = {255, 255, 255, 255};
+  dl_texture(f->list, dl_make_rect(0, 0, 40, 40), square, 1,
+             dl_make_rect(0, 0, 4, 4), full);
+  dl_texture(f->list, dl_make_rect(50, 0, 20, 20), square, DL_TEXTURES,
+             dl_make_rect(0, 0, 1, 1), full);
+  UT_ASSERT_EQ_INT(DL_ERR_INVALID_ARG,
+                   dl_texture(NULL, dl_make_rect(0, 0, 1, 1), square, 1,
+                              dl_make_rect(0, 0, 1, 1), full));
+  draw(f, white);
+  ASSERT_PIXEL(f, 5, 5, 0, 255, 0, 255);
+  ASSERT_PIXEL(f, 35, 35, 0, 0, 0, 255);
+  ASSERT_PIXEL(f, 60, 10, 0, 0, 255, 255);
+  UT_ASSERT_EQ_INT(RENDER_OK, render_update_texture(f->r, 1, two, 1, 1));
+  dl_reset(f->list);
+  dl_texture(f->list, dl_make_rect(0, 0, 40, 40), square, 1,
+             dl_make_rect(0, 0, 1, 1), full);
+  draw(f, white);
+  ASSERT_PIXEL(f, 5, 5, 0, 0, 255, 255);
+  teardown(f);
+}
+
 int main(void) {
   static const ut_case cases[] = {
       UT_CASE(headless_requires_size),
@@ -418,6 +539,10 @@ int main(void) {
       UT_CASE(glyphs_sample_the_atlas),
       UT_CASE(images_sample_the_image_atlas),
       UT_CASE(shadows_blur_outside_and_inside),
+      UT_CASE(elliptical_corners),
+      UT_CASE(transforms_turn_and_scale),
+      UT_CASE(clips_hold_through_transforms),
+      UT_CASE(images_from_their_own_textures),
   };
   return ut_run("render_draw", cases, UT_COUNT(cases));
 }

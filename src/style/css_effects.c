@@ -73,7 +73,7 @@ static css_value keyword(uint16_t ident) {
 }
 
 int css_effect_prop(css_prop prop) {
-  return prop >= CSS_PROP_BOX_SHADOW && prop <= CSS_PROP_TRANSITION_DELAY;
+  return prop >= CSS_PROP_BOX_SHADOW && prop <= CSS_PROP_TRANSFORM_ORIGIN;
 }
 
 /* Copies `n` items into the arena as a value. */
@@ -197,7 +197,188 @@ static css_effect_result parse_content(range r, css_value *v,
   return finish_items(part, sizeof *part, n, v, arena);
 }
 
-/* --- transition-* --------------------------------------------------------------- */
+/* --- transform ------------------------------------------------------------------ */
+
+#define MAX_TRANSFORMS 16
+#define PI 3.14159265358979323846
+
+static int read_number(const range *c, float *v) {
+  if (c->e - c->b != 1 || (c->b->type != CSS_TOK_NUMBER &&
+                           c->b->type != CSS_TOK_PERCENTAGE))
+    return 0;
+  *v = (float)c->b->number;
+  if (c->b->type == CSS_TOK_PERCENTAGE)
+    *v /= 100;
+  return 1;
+}
+
+static int read_angle(const range *c, float *deg) {
+  static const struct {
+    const char *name;
+    double deg;
+  } units[] = {{"deg", 1}, {"grad", 0.9}, {"rad", 180 / PI}, {"turn", 360}};
+  const css_token *t = c->b;
+  if (c->e - c->b != 1)
+    return 0;
+  *deg = 0;
+  if (t->type == CSS_TOK_NUMBER && t->number == 0)
+    return 1;
+  for (size_t i = 0; t->type == CSS_TOK_DIMENSION && i < 4; ++i)
+    if (css_str_ieq(t->str, t->len, units[i].name)) {
+      *deg = (float)(t->number * units[i].deg);
+      return 1;
+    }
+  return 0;
+}
+
+/* What a function's arguments are: lengths, numbers or angles; `axis` is
+ * where the only one goes, 2 for two that may differ. Nothing is ever in
+ * front of anything else, so moves along z are read and dropped. */
+static const struct transform_name {
+  const char *name;
+  uint8_t kind, min, max;
+  int8_t axis;
+} k_transforms[] = {
+    {"translate", STYLE_TRANSFORM_TRANSLATE, 1, 2, 2},
+    {"translatex", STYLE_TRANSFORM_TRANSLATE, 1, 1, 0},
+    {"translatey", STYLE_TRANSFORM_TRANSLATE, 1, 1, 1},
+    {"translatez", STYLE_TRANSFORM_TRANSLATE, 1, 1, -1},
+    {"translate3d", STYLE_TRANSFORM_TRANSLATE, 3, 3, 2},
+    {"scale", STYLE_TRANSFORM_SCALE, 1, 2, 2},
+    {"scalex", STYLE_TRANSFORM_SCALE, 1, 1, 0},
+    {"scaley", STYLE_TRANSFORM_SCALE, 1, 1, 1},
+    {"scale3d", STYLE_TRANSFORM_SCALE, 3, 3, 2},
+    {"rotate", STYLE_TRANSFORM_ROTATE, 1, 1, 0},
+    {"rotatez", STYLE_TRANSFORM_ROTATE, 1, 1, 0},
+    {"skew", STYLE_TRANSFORM_SKEW, 1, 2, 2},
+    {"skewx", STYLE_TRANSFORM_SKEW, 1, 1, 0},
+    {"skewy", STYLE_TRANSFORM_SKEW, 1, 1, 1},
+    {"matrix", STYLE_TRANSFORM_MATRIX, 6, 6, 2}};
+
+static int read_transform(const range *c, css_transform_fn *f) {
+  const struct transform_name *k = NULL;
+  if (c->b->type != CSS_TOK_FUNCTION || c->e[-1].type != CSS_TOK_RPAREN)
+    return 0;
+  for (size_t i = 0; i < sizeof k_transforms / sizeof k_transforms[0]; ++i)
+    if (css_str_ieq(c->b->str, c->b->len, k_transforms[i].name))
+      k = &k_transforms[i];
+  if (k == NULL)
+    return 0;
+  css_value len[6];
+  float v[6];
+  int n = 0;
+  range in = {c->b + 1, c->e - 1}, arg;
+  while (next_item(&in, &arg)) {
+    if (n == k->max || arg.b >= arg.e)
+      return 0;
+    int ok = k->kind == STYLE_TRANSFORM_TRANSLATE
+                 ? arg.e - arg.b == 1 &&
+                       css_parse_length_percent_any(arg.b, &len[n])
+             : k->kind == STYLE_TRANSFORM_SCALE ||
+                     k->kind == STYLE_TRANSFORM_MATRIX
+                 ? read_number(&arg, &v[n])
+                 : read_angle(&arg, &v[n]);
+    if (!ok)
+      return 0;
+    ++n;
+  }
+  if (n < k->min)
+    return 0;
+  memset(f, 0, sizeof *f);
+  f->kind = k->kind;
+  f->len[0].kind = f->len[1].kind = CSS_V_LENGTH; /* 0px */
+  if (k->kind == STYLE_TRANSFORM_SCALE)
+    f->v[0] = f->v[1] = 1;
+  if (k->kind == STYLE_TRANSFORM_MATRIX) {
+    memcpy(f->v, v, sizeof v);
+  } else if (k->kind == STYLE_TRANSFORM_TRANSLATE) {
+    if (k->axis == 2) {
+      f->len[0] = len[0];
+      if (n > 1)
+        f->len[1] = len[1];
+    } else if (k->axis >= 0) {
+      f->len[k->axis] = len[0];
+    }
+  } else if (k->axis == 2) {
+    f->v[0] = v[0];
+    f->v[1] = n > 1 ? v[1] : k->kind == STYLE_TRANSFORM_SCALE ? v[0] : 0;
+  } else {
+    f->v[k->axis] = v[0];
+  }
+  return 1;
+}
+
+static css_effect_result parse_transform(range r, css_value *v,
+                                         css_arena **arena) {
+  css_transform_fn f[MAX_TRANSFORMS];
+  uint32_t n = 0;
+  range c;
+  if (is_word(&r, "none")) {
+    *v = keyword(CSS_KW_NONE);
+    return CSS_EFFECT_OK;
+  }
+  while (next_comp(&r, &c))
+    if (n == MAX_TRANSFORMS || !read_transform(&c, &f[n++]))
+      return CSS_EFFECT_INVALID;
+  return finish_items(f, sizeof *f, n, v, arena);
+}
+
+/* transform-origin: x y?, a third length being along z. */
+static css_effect_result parse_origin(range r, css_value *v,
+                                      css_arena **arena) {
+  static const struct {
+    const char *name;
+    int8_t axis; /* -1: either */
+    float percent;
+  } words[] = {{"left", 0, 0},   {"right", 0, 100}, {"top", 1, 0},
+               {"bottom", 1, 100}, {"center", -1, 50}};
+  css_value two[2], z;
+  int axis[2] = {-1, -1}, n = 0;
+  range c;
+  for (int i = 0; i < 2; ++i) {
+    memset(&two[i], 0, sizeof two[i]);
+    two[i].kind = CSS_V_PERCENT;
+    two[i].number = 50;
+  }
+  for (; next_comp(&r, &c); ++n) {
+    if (n == 2) {
+      if (c.e - c.b != 1 || !css_parse_length_any(c.b, &z))
+        return CSS_EFFECT_INVALID;
+      continue;
+    }
+    if (n > 2)
+      return CSS_EFFECT_INVALID;
+    int found = 0;
+    for (size_t k = 0; k < sizeof words / sizeof words[0] && !found; ++k)
+      if (is_word(&c, words[k].name)) {
+        two[n].number = words[k].percent;
+        axis[n] = words[k].axis;
+        found = 1;
+      }
+    if (!found) {
+      if (c.e - c.b != 1 || !css_parse_length_percent_any(c.b, &two[n]))
+        return CSS_EFFECT_INVALID;
+      axis[n] = n; /* lengths go x, y */
+    }
+  }
+  if (axis[0] == 1 || (n > 1 && axis[1] == 0)) { /* "top left", "top" */
+    if (axis[0] == 0 || (n > 1 && axis[1] == 1))
+      return CSS_EFFECT_INVALID;
+    css_value t = two[0];
+    two[0] = two[1];
+    two[1] = t;
+  }
+  css_value *kept = css_arena_alloc(arena, sizeof two);
+  if (kept == NULL)
+    return CSS_EFFECT_NOMEM;
+  memcpy(kept, two, sizeof two);
+  memset(v, 0, sizeof *v);
+  v->kind = CSS_V_PAIR;
+  v->pair = kept;
+  return CSS_EFFECT_OK;
+}
+
+/* --- transition-* and animation-* --------------------------------------------------------------- */
 
 #define MAX_TRANSITIONS 32
 
@@ -296,6 +477,50 @@ static int read_property(const range *c, css_transition_item *i) {
   return 1; /* unknown names are fine: they match nothing */
 }
 
+/* animation-iteration-count, -direction, -fill-mode, -play-state */
+static int read_count(const range *c, css_transition_item *i) {
+  if (is_word(c, "infinite"))
+    i->count = INFINITY;
+  else if (c->e - c->b != 1 || c->b->type != CSS_TOK_NUMBER ||
+           c->b->number < 0)
+    return 0;
+  else
+    i->count = (float)c->b->number;
+  return 1;
+}
+
+static int read_direction(const range *c, css_transition_item *i) {
+  i->reverse = (uint8_t)(is_word(c, "reverse") ||
+                         is_word(c, "alternate-reverse"));
+  i->alternate = (uint8_t)(is_word(c, "alternate") ||
+                           is_word(c, "alternate-reverse"));
+  return i->reverse || i->alternate || is_word(c, "normal");
+}
+
+static int read_fill(const range *c, css_transition_item *i) {
+  i->before = (uint8_t)(is_word(c, "backwards") || is_word(c, "both"));
+  i->after = (uint8_t)(is_word(c, "forwards") || is_word(c, "both"));
+  return i->before || i->after || is_word(c, "none");
+}
+
+static int read_play_state(const range *c, css_transition_item *i) {
+  i->paused = (uint8_t)is_word(c, "paused");
+  return i->paused || is_word(c, "running");
+}
+
+/* 1, 0 or, when out of memory, -1. */
+static int read_name(const range *c, css_transition_item *i,
+                     css_arena **arena) {
+  if (c->e - c->b != 1 ||
+      (c->b->type != CSS_TOK_IDENT && c->b->type != CSS_TOK_STRING))
+    return 0;
+  i->name = NULL;
+  if (is_word(c, "none"))
+    return 1;
+  i->name = css_arena_strdup(arena, c->b->str, c->b->len);
+  return i->name != NULL ? 1 : -1;
+}
+
 static css_effect_result finish_list(const css_transition_item *item,
                                      uint32_t n, css_value *v,
                                      css_arena **arena) {
@@ -319,7 +544,9 @@ static css_effect_result parse_transition(css_prop prop, range list,
   uint32_t n = 0;
   range c;
   memset(item, 0, sizeof item);
-  if (prop == CSS_PROP_TRANSITION_PROPERTY && is_word(&list, "none")) {
+  if ((prop == CSS_PROP_TRANSITION_PROPERTY ||
+       prop == CSS_PROP_ANIMATION_NAME) &&
+      is_word(&list, "none")) {
     *v = keyword(CSS_KW_NONE);
     return CSS_EFFECT_OK;
   }
@@ -327,13 +554,27 @@ static css_effect_result parse_transition(css_prop prop, range list,
     if (n == MAX_TRANSITIONS || c.b >= c.e)
       return CSS_EFFECT_INVALID;
     css_transition_item *i = &item[n++];
-    int ok = prop == CSS_PROP_TRANSITION_PROPERTY
-                 ? !is_word(&c, "none") && read_property(&c, i)
-             : prop == CSS_PROP_TRANSITION_TIMING_FUNCTION
-                 ? read_timing(&c, i)
-                 : read_time(&c, &i->ms, prop == CSS_PROP_TRANSITION_DELAY);
-    if (!ok)
-      return CSS_EFFECT_INVALID;
+    int ok = 0;
+    switch (prop) {
+    case CSS_PROP_TRANSITION_PROPERTY:
+      ok = !is_word(&c, "none") && read_property(&c, i);
+      break;
+    case CSS_PROP_TRANSITION_TIMING_FUNCTION:
+    case CSS_PROP_ANIMATION_TIMING_FUNCTION:
+      ok = read_timing(&c, i);
+      break;
+    case CSS_PROP_ANIMATION_NAME: ok = read_name(&c, i, arena); break;
+    case CSS_PROP_ANIMATION_ITERATION_COUNT: ok = read_count(&c, i); break;
+    case CSS_PROP_ANIMATION_DIRECTION: ok = read_direction(&c, i); break;
+    case CSS_PROP_ANIMATION_FILL_MODE: ok = read_fill(&c, i); break;
+    case CSS_PROP_ANIMATION_PLAY_STATE: ok = read_play_state(&c, i); break;
+    default:
+      ok = read_time(&c, &i->ms, prop == CSS_PROP_TRANSITION_DELAY ||
+                                     prop == CSS_PROP_ANIMATION_DELAY);
+      break;
+    }
+    if (ok <= 0)
+      return ok ? CSS_EFFECT_NOMEM : CSS_EFFECT_INVALID;
   }
   return finish_list(item, n, v, arena);
 }
@@ -390,6 +631,48 @@ css_effect_result css_transition_expand(const css_token *b,
   return r;
 }
 
+css_effect_result css_animation_expand(const css_token *b,
+                                       const css_token *e, css_value v[8],
+                                       css_arena **arena) {
+  enum { NAME, DURATION, TIMING, DELAY, COUNT, DIRECTION, FILL, STATE, N };
+  css_transition_item(*part)[MAX_TRANSITIONS] =
+      ui_mem_calloc(N, sizeof *part);
+  if (part == NULL)
+    return CSS_EFFECT_NOMEM;
+  range list = {b, e}, item, c;
+  uint32_t n = 0;
+  css_effect_result r = CSS_EFFECT_OK;
+  while (r == CSS_EFFECT_OK && next_item(&list, &item)) {
+    if (n == MAX_TRANSITIONS || item.b >= item.e) {
+      r = CSS_EFFECT_INVALID;
+      break;
+    }
+    unsigned seen = 0; /* a word is taken by the first part that knows it */
+    part[COUNT][n].count = 1;
+    curve(&part[TIMING][n], 0.25f, 0.1f, 0.25f, 1);
+#define PART(p, read) (!(seen & 1u << p) && (read) && (seen |= 1u << p))
+    while (r == CSS_EFFECT_OK && next_comp(&item, &c)) {
+      int named = 0;
+      if (PART(DURATION, read_time(&c, &part[DURATION][n].ms, 0)) ||
+          PART(DELAY, read_time(&c, &part[DELAY][n].ms, 1)) ||
+          PART(TIMING, read_timing(&c, &part[TIMING][n])) ||
+          PART(COUNT, read_count(&c, &part[COUNT][n])) ||
+          PART(DIRECTION, read_direction(&c, &part[DIRECTION][n])) ||
+          PART(FILL, read_fill(&c, &part[FILL][n])) ||
+          PART(STATE, read_play_state(&c, &part[STATE][n])) ||
+          PART(NAME, (named = read_name(&c, &part[NAME][n], arena)) > 0))
+        continue;
+      r = named < 0 ? CSS_EFFECT_NOMEM : CSS_EFFECT_INVALID;
+    }
+#undef PART
+    ++n;
+  }
+  for (int i = 0; i < N && r == CSS_EFFECT_OK; ++i)
+    r = finish_list(part[i], n, &v[i], arena);
+  ui_mem_free(part);
+  return r;
+}
+
 css_effect_result css_effect_parse(css_prop prop, const css_token *b,
                                    const css_token *e, css_value *v,
                                    css_arena **arena) {
@@ -399,14 +682,71 @@ css_effect_result css_effect_parse(css_prop prop, const css_token *b,
     return parse_shadows(r, v, arena);
   case CSS_PROP_CONTENT:
     return parse_content(r, v, arena);
+  case CSS_PROP_TRANSFORM:
+    return parse_transform(r, v, arena);
+  case CSS_PROP_TRANSFORM_ORIGIN:
+    return parse_origin(r, v, arena);
   default:
     return parse_transition(prop, r, v, arena);
   }
 }
 
+/* --- transforms as matrices ------------------------------------------------------ */
+
+/* m = m f, for matrices a b c d e f. */
+static void multiply(float m[6], const float f[6]) {
+  const float a[6] = {m[0], m[1], m[2], m[3], m[4], m[5]};
+  m[0] = a[0] * f[0] + a[2] * f[1];
+  m[1] = a[1] * f[0] + a[3] * f[1];
+  m[2] = a[0] * f[2] + a[2] * f[3];
+  m[3] = a[1] * f[2] + a[3] * f[3];
+  m[4] = a[0] * f[4] + a[2] * f[5] + a[4];
+  m[5] = a[1] * f[4] + a[3] * f[5] + a[5];
+}
+
+static float radians(float deg) { return (float)(deg * PI / 180); }
+
+void style_transform_matrix(const style_transform *t, float w, float h,
+                            float out[6]) {
+  static const float identity[6] = {1, 0, 0, 1, 0, 0};
+  memcpy(out, identity, sizeof identity);
+  for (uint32_t i = 0; t != NULL && i < t->n; ++i) {
+    const float *v = t->items[i].v;
+    float f[6] = {1, 0, 0, 1, 0, 0};
+    switch ((style_transform_kind)t->items[i].kind) {
+    case STYLE_TRANSFORM_TRANSLATE:
+      f[4] = v[0] + v[2] * w / 100;
+      f[5] = v[1] + v[3] * h / 100;
+      break;
+    case STYLE_TRANSFORM_SCALE:
+      f[0] = v[0];
+      f[3] = v[1];
+      break;
+    case STYLE_TRANSFORM_ROTATE:
+      f[0] = f[3] = cosf(radians(v[0]));
+      f[1] = sinf(radians(v[0]));
+      /* a quarter turn is one, whatever pi was rounded to */
+      if (fmodf(v[0], 90) == 0) {
+        f[0] = f[3] = roundf(f[0]);
+        f[1] = roundf(f[1]);
+      }
+      f[2] = -f[1];
+      break;
+    case STYLE_TRANSFORM_SKEW:
+      f[2] = tanf(radians(v[0]));
+      f[1] = tanf(radians(v[1]));
+      break;
+    case STYLE_TRANSFORM_MATRIX:
+      memcpy(f, v, sizeof f);
+      break;
+    }
+    multiply(out, f);
+  }
+}
+
 /* --- what can change gradually ------------------------------------------------ */
 
-typedef enum { A_COLOR, A_FLOAT, A_LENGTH, A_SHADOW } anim_kind;
+typedef enum { A_COLOR, A_FLOAT, A_LENGTH, A_SHADOW, A_TRANSFORM } anim_kind;
 
 static const struct field {
   uint8_t prop, kind;
@@ -434,6 +774,10 @@ static const struct field {
     F4(TOP, A_LENGTH, inset),
     F4(BORDER_TOP_WIDTH, A_FLOAT, border_width),
     F4(BORDER_TOP_LEFT_RADIUS, A_LENGTH, border_radius),
+    F4(BORDER_TOP_LEFT_RADIUS, A_LENGTH, border_radius_y),
+    F(TRANSFORM, A_TRANSFORM, transform),
+    F(TRANSFORM_ORIGIN, A_LENGTH, transform_origin[0]),
+    F(TRANSFORM_ORIGIN, A_LENGTH, transform_origin[1]),
     F(ROW_GAP, A_LENGTH, row_gap),
     F(COLUMN_GAP, A_LENGTH, column_gap),
     F(FLEX_GROW, A_FLOAT, flex_grow),
@@ -454,11 +798,19 @@ typedef struct shadow_list {
   style_shadow s[ANIM_SHADOWS];
 } shadow_list;
 
+#define ANIM_TRANSFORMS 8 /* the same */
+
+typedef struct transform_list {
+  uint32_t n;
+  style_transform_fn f[ANIM_TRANSFORMS];
+} transform_list;
+
 typedef union aval {
   style_color color;
   float f;
   style_length len;
   shadow_list sh;
+  transform_list tf;
 } aval;
 
 static void get(const style_computed *c, const struct field *f, aval *v) {
@@ -475,6 +827,11 @@ static void get(const style_computed *c, const struct field *f, aval *v) {
       v->sh.s[i] = s->items[i];
     break;
   }
+  case A_TRANSFORM:
+    v->tf.n = c->transform != NULL ? c->transform->n : 0;
+    for (uint32_t i = 0; i < v->tf.n && i < ANIM_TRANSFORMS; ++i)
+      v->tf.f[i] = c->transform->items[i];
+    break;
   }
 }
 
@@ -493,6 +850,18 @@ static int set(style_computed *c, const struct field *f, const aval *v,
     if (s.n > 0) {
       s.items = keep(ud, v->sh.s, s.n * sizeof *s.items);
       if (s.items == NULL || (c->box_shadow = keep(ud, &s, sizeof s)) == NULL)
+        return 0;
+    }
+    break;
+  }
+  case A_TRANSFORM: {
+    style_transform t;
+    memset(&t, 0, sizeof t);
+    t.n = v->tf.n;
+    c->transform = NULL;
+    if (t.n > 0) {
+      t.items = keep(ud, v->tf.f, t.n * sizeof *t.items);
+      if (t.items == NULL || (c->transform = keep(ud, &t, sizeof t)) == NULL)
         return 0;
     }
     break;
@@ -525,8 +894,47 @@ static int same(anim_kind k, const aval *a, const aval *b) {
       if (!same_shadow(&a->sh.s[i], &b->sh.s[i]))
         return 0;
     return 1;
+  case A_TRANSFORM:
+    if (a->tf.n != b->tf.n)
+      return 0;
+    for (uint32_t i = 0; i < a->tf.n && i < ANIM_TRANSFORMS; ++i)
+      if (a->tf.f[i].kind != b->tf.f[i].kind ||
+          memcmp(a->tf.f[i].v, b->tf.f[i].v, sizeof a->tf.f[i].v) != 0)
+        return 0;
+    return 1;
   }
   return 1;
+}
+
+/* Turns a list into the one matrix it comes to; 0 if that depends on the
+ * size of the box. */
+static int to_matrix(transform_list *l) {
+  for (uint32_t i = 0; i < l->n; ++i)
+    if (l->f[i].kind == STYLE_TRANSFORM_TRANSLATE &&
+        (l->f[i].v[2] != 0 || l->f[i].v[3] != 0))
+      return 0;
+  style_transform t = {l->f, l->n};
+  style_transform_fn one;
+  memset(&one, 0, sizeof one);
+  one.kind = STYLE_TRANSFORM_MATRIX;
+  style_transform_matrix(&t, 0, 0, one.v);
+  l->n = 1;
+  l->f[0] = one;
+  return 1;
+}
+
+/* The longer list goes on where the shorter one ends, with functions that
+ * do nothing on the other side. */
+static void pad_transforms(transform_list *l, const transform_list *longer) {
+  for (; l->n < longer->n; ++l->n) {
+    style_transform_fn *f = &l->f[l->n];
+    memset(f, 0, sizeof *f);
+    f->kind = longer->f[l->n].kind;
+    if (f->kind == STYLE_TRANSFORM_SCALE)
+      f->v[0] = f->v[1] = 1;
+    if (f->kind == STYLE_TRANSFORM_MATRIX)
+      f->v[0] = f->v[3] = 1;
+  }
 }
 
 /* Brings two values into a form with steps between them; 0: there is
@@ -556,6 +964,16 @@ static int match(anim_kind k, aval *a, aval *b) {
       if (a->sh.s[i].inset != b->sh.s[i].inset)
         return 0;
   }
+  if (k == A_TRANSFORM) {
+    transform_list *x = &a->tf, *y = &b->tf;
+    if (x->n > ANIM_TRANSFORMS || y->n > ANIM_TRANSFORMS)
+      return 0;
+    for (uint32_t i = 0; i < x->n && i < y->n; ++i)
+      if (x->f[i].kind != y->f[i].kind)
+        return to_matrix(x) && to_matrix(y);
+    pad_transforms(x, y);
+    pad_transforms(y, x);
+  }
   return 1;
 }
 
@@ -578,11 +996,42 @@ static style_color mix_color(style_color a, style_color b, float t) {
   return c;
 }
 
+/* Between two matrices by way of what they do: turn, scale, slant, move. */
+static void mix_matrix(const float a[6], const float b[6], float t,
+                       float out[6]) {
+  float turn[2], sx[2], slant[2], sy[2];
+  for (int i = 0; i < 2; ++i) {
+    const float *m = i ? b : a;
+    sx[i] = hypotf(m[0], m[1]);
+    if (sx[i] == 0) { /* flat: there is no telling */
+      for (int k = 0; k < 6; ++k)
+        out[k] = lerp(a[k], b[k], t);
+      return;
+    }
+    turn[i] = atan2f(m[1], m[0]);
+    slant[i] = (m[0] * m[2] + m[1] * m[3]) / sx[i];
+    sy[i] = (m[0] * m[3] - m[1] * m[2]) / sx[i];
+  }
+  if (turn[1] - turn[0] > (float)PI) /* the short way round */
+    turn[1] -= (float)(2 * PI);
+  if (turn[0] - turn[1] > (float)PI)
+    turn[1] += (float)(2 * PI);
+  float r = lerp(turn[0], turn[1], t), x = lerp(sx[0], sx[1], t);
+  float k = lerp(slant[0], slant[1], t), y = lerp(sy[0], sy[1], t);
+  float cs = cosf(r), sn = sinf(r);
+  out[0] = cs * x;
+  out[1] = sn * x;
+  out[2] = cs * k - sn * y;
+  out[3] = sn * k + cs * y;
+  out[4] = lerp(a[4], b[4], t);
+  out[5] = lerp(a[5], b[5], t);
+}
+
 /* Values that cannot be negative stay so when the curve overshoots. */
 static int below_zero_ok(css_prop p) {
   return (p >= CSS_PROP_MARGIN_TOP && p <= CSS_PROP_MARGIN_LEFT) ||
          (p >= CSS_PROP_TOP && p <= CSS_PROP_LEFT) ||
-         p == CSS_PROP_LETTER_SPACING;
+         p == CSS_PROP_LETTER_SPACING || p == CSS_PROP_TRANSFORM_ORIGIN;
 }
 
 static void mix(const struct field *f, const aval *a, const aval *b, float t,
@@ -620,7 +1069,44 @@ static void mix(const struct field *f, const aval *a, const aval *b, float t,
       o->inset = x->inset;
     }
     break;
+  case A_TRANSFORM:
+    out->tf.n = a->tf.n;
+    for (uint32_t i = 0; i < a->tf.n; ++i) {
+      const style_transform_fn *x = &a->tf.f[i], *y = &b->tf.f[i];
+      style_transform_fn *o = &out->tf.f[i];
+      o->kind = x->kind;
+      if (x->kind == STYLE_TRANSFORM_MATRIX)
+        mix_matrix(x->v, y->v, t, o->v);
+      else
+        for (int k = 0; k < 6; ++k)
+          o->v[k] = lerp(x->v[k], y->v[k], t);
+    }
+    break;
   }
+}
+
+int css_mix_prop(css_prop prop, const style_computed *a,
+                 const style_computed *b, float t, style_computed *out,
+                 css_keep_fn keep, void *ud) {
+  int any = 0;
+  for (int apply = 0; apply < 2; ++apply) /* all of its fields or none */
+    for (size_t i = 0; i < NFIELDS; ++i) {
+      const struct field *f = &k_fields[i];
+      if (f->prop != prop)
+        continue;
+      aval x, y, v;
+      get(a, f, &x);
+      get(b, f, &y);
+      any = 1;
+      if (!match((anim_kind)f->kind, &x, &y))
+        return 0;
+      if (!apply)
+        continue;
+      mix(f, &x, &y, t, &v);
+      if (!set(out, f, &v, keep, ud))
+        return -1;
+    }
+  return any;
 }
 
 /* --- running them -------------------------------------------------------------- */
@@ -655,7 +1141,7 @@ static float bezier(float a, float b, float s) {
 }
 
 /* The timing function: progress for a fraction of the time. */
-static float ease(const css_transition_item *i, float x) {
+float css_ease(const css_transition_item *i, float x) {
   if (x >= 1)
     return 1;
   if (i->steps > 0) {
@@ -685,11 +1171,11 @@ static float progress(const running *r, double now, int *over) {
   *over = t >= r->ms;
   if (t < 0)
     return 0;
-  return *over ? 1 : ease(&r->timing, (float)(t / r->ms));
+  return *over ? 1 : css_ease(&r->timing, (float)(t / r->ms));
 }
 
-static const css_transition_item *item_at(const style_transition_list *l,
-                                          uint32_t i) {
+const css_transition_item *css_list_item(const style_transition_list *l,
+                                         uint32_t i) {
   return l != NULL && l->n > 0 ? &l->item[i % l->n] : NULL;
 }
 
@@ -711,9 +1197,9 @@ static int start(running *r, const struct field *f, const style_computed *c,
   uint32_t i;
   if (!entry_for(c, (css_prop)f->prop, &i))
     return 0;
-  const css_transition_item *dur = item_at(c->transition_duration, i);
-  const css_transition_item *del = item_at(c->transition_delay, i);
-  const css_transition_item *tim = item_at(c->transition_timing, i);
+  const css_transition_item *dur = css_list_item(c->transition_duration, i);
+  const css_transition_item *del = css_list_item(c->transition_delay, i);
+  const css_transition_item *tim = css_list_item(c->transition_timing, i);
   r->ms = dur ? dur->ms : 0;
   r->delay = del ? del->ms : 0;
   if (r->ms + r->delay <= 0 || !match((anim_kind)f->kind, &r->from, to))
@@ -803,5 +1289,95 @@ int css_anim_update(css_anim **anim, const style_computed *shown,
     css_anim_free(a);
     *anim = NULL;
   }
+  return 1;
+}
+
+/* --- keyframe animations -------------------------------------------------------- */
+
+typedef struct playing {
+  const char *name; /* interned by the engine */
+  double start;     /* when it would have started had it never been paused */
+  double held;      /* paused: how far it was, in ms */
+  uint8_t paused;
+} playing;
+
+struct css_play {
+  uint32_t n;
+  playing p[]; /* as in animation-name */
+};
+
+enum { AN_NAME, AN_DURATION, AN_TIMING, AN_DELAY, AN_COUNT, AN_DIRECTION,
+       AN_FILL, AN_STATE };
+
+void css_play_free(css_play *play) { ui_mem_free(play); }
+
+int css_play_update(css_play **play, const style_computed *c, double now) {
+  const style_transition_list *names = c->animation[AN_NAME];
+  css_play *old = *play, *q = NULL;
+  uint32_t n = names != NULL ? names->n : 0;
+  if (n > 0) {
+    q = ui_mem_calloc(1, sizeof *q + n * sizeof q->p[0]);
+    if (q == NULL)
+      return 0;
+    q->n = n;
+  }
+  for (uint32_t i = 0; i < n; ++i) {
+    playing *p = &q->p[i];
+    p->name = names->item[i].name;
+    p->start = now;
+    for (uint32_t k = 0; old != NULL && k < old->n; ++k)
+      if (old->p[k].name != NULL && old->p[k].name == p->name) {
+        *p = old->p[k];
+        old->p[k].name = NULL; /* each goes on once */
+        break;
+      }
+    const css_transition_item *s = css_list_item(c->animation[AN_STATE], i);
+    uint8_t paused = s != NULL && s->paused;
+    if (paused && !p->paused)
+      p->held = now - p->start;
+    if (!paused && p->paused)
+      p->start = now - p->held;
+    p->paused = paused;
+  }
+  css_play_free(old);
+  *play = q;
+  return 1;
+}
+
+int css_play_progress(const css_play *play, const style_computed *c,
+                      uint32_t i, double now, float *at, int *goes_on) {
+  if (play == NULL || i >= play->n)
+    return 0;
+  const playing *p = &play->p[i];
+  const css_transition_item *dur = css_list_item(c->animation[AN_DURATION], i);
+  const css_transition_item *del = css_list_item(c->animation[AN_DELAY], i);
+  const css_transition_item *cnt = css_list_item(c->animation[AN_COUNT], i);
+  const css_transition_item *dir = css_list_item(c->animation[AN_DIRECTION], i);
+  const css_transition_item *fil = css_list_item(c->animation[AN_FILL], i);
+  double ms = dur != NULL ? dur->ms : 0, count = cnt != NULL ? cnt->count : 1;
+  double t = (p->paused ? p->held : now - p->start) - (del ? del->ms : 0);
+  double whole = ms > 0 && count > 0 ? ms * count : 0;
+  double k = 0, f = 0; /* the iteration and how much of it */
+  if (t < whole)
+    *goes_on |= !p->paused;
+  if (t < 0) {
+    if (fil == NULL || !fil->before)
+      return 0;
+  } else if (t >= whole) {
+    if (fil == NULL || !fil->after)
+      return 0;
+    k = isinf(count) ? 0 : floor(count);
+    f = isinf(count) ? 1 : count - k;
+    if (f == 0 && k > 0) { /* the end of the last, not the start of a next */
+      k -= 1;
+      f = 1;
+    }
+  } else {
+    k = floor(t / ms);
+    f = t / ms - k;
+  }
+  int odd = fmod(k, 2) != 0;
+  int back = dir != NULL && (dir->reverse ^ (dir->alternate && odd));
+  *at = (float)(back ? 1 - f : f);
   return 1;
 }

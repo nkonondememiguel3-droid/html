@@ -24,10 +24,19 @@ enum { LVL_UA, LVL_AUTHOR, LVL_INLINE, LVL_AUTHOR_IMP, LVL_INLINE_IMP,
 
 /* --- per-element records ------------------------------------------------ */
 
+/* What makes an element's style change as time goes by. */
+typedef struct motion {
+  css_anim *anim; /* transitions running */
+  css_play *play; /* keyframe animations */
+  int playing;    /* some of those go on */
+  style_computed *plain; /* with animations: the style without them, which
+                            is what transitions go by */
+} motion;
+
 /* ::before or ::after of an element that has it. */
 typedef struct pseudo_rec {
   style_computed cs;
-  css_anim *anim;
+  motion motion;
 } pseudo_rec;
 
 typedef struct style_node {
@@ -45,7 +54,7 @@ typedef struct style_node {
   css_decl_list inline_decls;
   css_arena *inline_arena;
   css_env *env;        /* custom properties; NULL: none, here or above */
-  css_anim *anim;      /* transitions running */
+  motion motion;
   pseudo_rec *pseudo[STYLE_PSEUDO_COUNT];
   uint8_t animated;    /* in the engine's list of those with any */
   struct style_node *next_free;
@@ -67,6 +76,14 @@ typedef struct {
   uint32_t order; /* global: UA, then <style>s, then API sheets */
   uint8_t ua;
 } rule_ref;
+
+/* The @keyframes in effect for a name. */
+typedef struct {
+  const char *name;
+  const css_keyframe *frames;
+  size_t n;
+  const css_decl *decls; /* the sheet's */
+} frames_ref;
 
 typedef struct {
   int id;
@@ -97,6 +114,8 @@ struct style_engine {
   strmap by_id, by_class, by_type; /* key -> rule_ref* */
   rule_ref **universal;
   size_t universal_count;
+  frames_ref *keyframes;
+  size_t keyframes_count;
   uint8_t flags; /* union of selector flags */
   int index_dirty, doc_sheets_dirty, restyle_all;
 
@@ -125,6 +144,8 @@ struct style_engine {
   int nomem; /* during a restyle: an allocation failed */
 
   /* scratch, reused across elements */
+  style_computed *frames; /* the keyframes of an animation, computed */
+  size_t frames_cap;
   rule_ref **matched;
   size_t matched_cap;
   const css_decl **customs; /* the winning custom properties */
@@ -162,16 +183,26 @@ static void node_clear_inline(style_node *s) {
   css_arena_free(&s->inline_arena);
 }
 
+static void motion_clear(motion *m) {
+  css_anim_free(m->anim);
+  css_play_free(m->play);
+  ui_mem_free(m->plain);
+  memset(m, 0, sizeof *m);
+}
+
+static int motion_goes_on(const motion *m) {
+  return m->anim != NULL || m->playing;
+}
+
 /* All an element's record owns. */
 static void node_clear(style_node *s) {
   node_clear_inline(s);
   css_env_unref(s->env);
   s->env = NULL;
-  css_anim_free(s->anim);
-  s->anim = NULL;
+  motion_clear(&s->motion);
   for (int i = 0; i < STYLE_PSEUDO_COUNT; ++i) {
     if (s->pseudo[i] != NULL)
-      css_anim_free(s->pseudo[i]->anim);
+      motion_clear(&s->pseudo[i]->motion);
     ui_mem_free(s->pseudo[i]);
     s->pseudo[i] = NULL;
   }
@@ -322,6 +353,9 @@ static void free_index(style_engine *e) {
   ui_mem_free(e->universal);
   e->universal = NULL;
   e->universal_count = 0;
+  ui_mem_free(e->keyframes);
+  e->keyframes = NULL;
+  e->keyframes_count = 0;
 }
 
 void style_engine_destroy(style_engine *e) {
@@ -351,6 +385,7 @@ void style_engine_destroy(style_engine *e) {
   free_map(&e->pool);
   free_map(&e->old_pool);
   ui_mem_free(e->matched);
+  ui_mem_free(e->frames);
   ui_mem_free(e->customs);
   ui_mem_free(e->animated);
   ui_mem_free(e->var_tokens.items);
@@ -497,19 +532,37 @@ static int index_sheet(style_engine *e, css_sheet *s, int ua,
     ref->ua = (uint8_t)ua;
     e->flags |= r->selector.flags;
   }
+  for (size_t i = 0; i < s->keyframes_count; ++i) {
+    const css_keyframes *k = &s->keyframes[i];
+    if (k->media >= 0 && !s->media[k->media].applies)
+      continue;
+    frames_ref *f = e->keyframes;
+    while (f < e->keyframes + e->keyframes_count &&
+           strcmp(f->name, k->name) != 0)
+      ++f; /* a later one replaces it */
+    if (f == e->keyframes + e->keyframes_count)
+      ++e->keyframes_count;
+    f->name = k->name;
+    f->frames = s->frames + k->begin;
+    f->n = k->count;
+    f->decls = s->decls.items;
+  }
   return 1;
 }
 
 static int build_index(style_engine *e) {
   free_index(e);
-  size_t total = e->ua.rule_count;
+  size_t total = e->ua.rule_count, nframes = e->ua.keyframes_count;
   for (size_t i = 0; i < e->doc_sheet_count; ++i)
-    total += e->doc_sheets[i].rule_count;
+    total += e->doc_sheets[i].rule_count,
+        nframes += e->doc_sheets[i].keyframes_count;
   for (size_t i = 0; i < e->api_count; ++i)
-    total += e->api[i].sheet.rule_count;
+    total += e->api[i].sheet.rule_count,
+        nframes += e->api[i].sheet.keyframes_count;
   e->refs = ui_mem_malloc((total ? total : 1) * sizeof *e->refs);
   e->universal = ui_mem_malloc((total ? total : 1) * sizeof *e->universal);
-  if (e->refs == NULL || e->universal == NULL) {
+  e->keyframes = ui_mem_malloc((nframes + 1) * sizeof *e->keyframes);
+  if (e->refs == NULL || e->universal == NULL || e->keyframes == NULL) {
     free_index(e);
     return 0;
   }
@@ -1002,6 +1055,8 @@ static void copy_prop(style_computed *to, const style_computed *from,
   case CSS_PROP_BORDER_BOTTOM_LEFT_RADIUS:
     to->border_radius[p - CSS_PROP_BORDER_TOP_LEFT_RADIUS] =
         from->border_radius[p - CSS_PROP_BORDER_TOP_LEFT_RADIUS];
+    to->border_radius_y[p - CSS_PROP_BORDER_TOP_LEFT_RADIUS] =
+        from->border_radius_y[p - CSS_PROP_BORDER_TOP_LEFT_RADIUS];
     break;
   case CSS_PROP_Z_INDEX:
     to->z_index = from->z_index;
@@ -1025,6 +1080,22 @@ static void copy_prop(style_computed *to, const style_computed *from,
   case CSS_PROP_TRANSITION_DURATION: to->transition_duration = from->transition_duration; break;
   case CSS_PROP_TRANSITION_TIMING_FUNCTION: to->transition_timing = from->transition_timing; break;
   case CSS_PROP_TRANSITION_DELAY: to->transition_delay = from->transition_delay; break;
+  case CSS_PROP_ANIMATION_NAME:
+  case CSS_PROP_ANIMATION_DURATION:
+  case CSS_PROP_ANIMATION_TIMING_FUNCTION:
+  case CSS_PROP_ANIMATION_DELAY:
+  case CSS_PROP_ANIMATION_ITERATION_COUNT:
+  case CSS_PROP_ANIMATION_DIRECTION:
+  case CSS_PROP_ANIMATION_FILL_MODE:
+  case CSS_PROP_ANIMATION_PLAY_STATE:
+    to->animation[p - CSS_PROP_ANIMATION_NAME] =
+        from->animation[p - CSS_PROP_ANIMATION_NAME];
+    break;
+  case CSS_PROP_TRANSFORM: to->transform = from->transform; break;
+  case CSS_PROP_TRANSFORM_ORIGIN:
+    memcpy(to->transform_origin, from->transform_origin,
+           sizeof to->transform_origin);
+    break;
   case CSS_PROP_JUSTIFY_ITEMS: to->justify_items = from->justify_items; break;
   case CSS_PROP_JUSTIFY_SELF: to->justify_self = from->justify_self; break;
   case CSS_PROP_GRID_TEMPLATE_ROWS: to->grid_template_rows = from->grid_template_rows; break;
@@ -1235,6 +1306,60 @@ static const style_transition_list *transition_list(style_engine *e,
   return pooled(e, l, sizeof *l + l->n * sizeof l->item[0]);
 }
 
+/* animation-name: like the others, with the names interned. */
+static const style_transition_list *name_list(style_engine *e,
+                                              const css_value *v) {
+  if (v->kind != CSS_V_TRANSITION)
+    return NULL;
+  const style_transition_list *l = v->transition, *out = NULL;
+  size_t size = sizeof *l + l->n * sizeof l->item[0];
+  style_transition_list *copy = ui_mem_malloc(size);
+  if (copy == NULL) {
+    e->nomem = 1;
+    return NULL;
+  }
+  memcpy(copy, l, size);
+  for (uint32_t i = 0; i < l->n; ++i)
+    if (l->item[i].name != NULL)
+      copy->item[i].name = grid_string(e, l->item[i].name);
+  if (!e->nomem)
+    out = pooled(e, copy, size);
+  ui_mem_free(copy);
+  return out;
+}
+
+static const style_transform *transform_of(style_engine *e,
+                                           const css_value *v,
+                                           const units *u) {
+  if (v->kind != CSS_V_ITEMS)
+    return NULL;
+  style_transform_fn f[16];
+  const css_transform_fn *in = v->items->items;
+  memset(f, 0, sizeof f);
+  for (uint32_t i = 0; i < v->items->n; ++i) {
+    f[i].kind = in[i].kind;
+    memcpy(f[i].v, in[i].v, sizeof f[i].v);
+    for (int k = 0; k < 2 && in[i].kind == STYLE_TRANSFORM_TRANSLATE; ++k) {
+      const css_value *len = &in[i].len[k];
+      if (len->kind == CSS_V_PERCENT) {
+        f[i].v[2 + k] = len->number;
+      } else {
+        /* math: so much, and so much more per percent */
+        units none = *u, all = *u;
+        none.percent = 0;
+        all.percent = 100;
+        f[i].v[k] = to_px(len, &none);
+        f[i].v[2 + k] = to_px(len, &all) - f[i].v[k];
+      }
+    }
+  }
+  style_transform t;
+  memset(&t, 0, sizeof t);
+  t.n = v->items->n;
+  t.items = pooled(e, f, t.n * sizeof *f);
+  return t.items != NULL ? pooled(e, &t, sizeof t) : NULL;
+}
+
 /* Sets one property from a specified (non-global) value. */
 static void apply_value(style_engine *e, const dom_node *el, style_computed *c,
                         const style_computed *parent, css_prop p,
@@ -1292,7 +1417,10 @@ static void apply_value(style_engine *e, const dom_node *el, style_computed *c,
   case CSS_PROP_BORDER_TOP_RIGHT_RADIUS:
   case CSS_PROP_BORDER_BOTTOM_RIGHT_RADIUS:
   case CSS_PROP_BORDER_BOTTOM_LEFT_RADIUS:
-    c->border_radius[p - CSS_PROP_BORDER_TOP_LEFT_RADIUS] = length_of(e, v, u);
+    c->border_radius[p - CSS_PROP_BORDER_TOP_LEFT_RADIUS] =
+        length_of(e, v->kind == CSS_V_PAIR ? &v->pair[0] : v, u);
+    c->border_radius_y[p - CSS_PROP_BORDER_TOP_LEFT_RADIUS] =
+        length_of(e, v->kind == CSS_V_PAIR ? &v->pair[1] : v, u);
     break;
   case CSS_PROP_Z_INDEX:
     c->z_index_auto = v->kind == CSS_V_KEYWORD;
@@ -1325,6 +1453,24 @@ static void apply_value(style_engine *e, const dom_node *el, style_computed *c,
   case CSS_PROP_TRANSITION_DURATION: c->transition_duration = transition_list(e, v); break;
   case CSS_PROP_TRANSITION_TIMING_FUNCTION: c->transition_timing = transition_list(e, v); break;
   case CSS_PROP_TRANSITION_DELAY: c->transition_delay = transition_list(e, v); break;
+  case CSS_PROP_ANIMATION_NAME: c->animation[0] = name_list(e, v); break;
+  case CSS_PROP_ANIMATION_DURATION:
+  case CSS_PROP_ANIMATION_TIMING_FUNCTION:
+  case CSS_PROP_ANIMATION_DELAY:
+  case CSS_PROP_ANIMATION_ITERATION_COUNT:
+  case CSS_PROP_ANIMATION_DIRECTION:
+  case CSS_PROP_ANIMATION_FILL_MODE:
+  case CSS_PROP_ANIMATION_PLAY_STATE:
+    c->animation[p - CSS_PROP_ANIMATION_NAME] = transition_list(e, v);
+    break;
+  case CSS_PROP_TRANSFORM: c->transform = transform_of(e, v, u); break;
+  case CSS_PROP_TRANSFORM_ORIGIN:
+    for (int i = 0; i < 2; ++i) {
+      style_length half = {50, STYLE_UNIT_PERCENT, NULL};
+      c->transform_origin[i] =
+          v->kind == CSS_V_PAIR ? length_of(e, &v->pair[i], u) : half;
+    }
+    break;
   case CSS_PROP_JUSTIFY_ITEMS: c->justify_items = (uint8_t)v->ident; break;
   case CSS_PROP_JUSTIFY_SELF: c->justify_self = (uint8_t)v->ident; break;
   case CSS_PROP_GRID_TEMPLATE_ROWS: c->grid_template_rows = grid_tracks(e, v, u); break;
@@ -1500,33 +1646,21 @@ static void update_inline(style_engine *e, style_node *s) {
     node_clear_inline(s); /* out of memory: no inline style */
 }
 
-/* Computes a style from slot[]. `item`: a child of a flex or grid
- * container. */
-static void compute_all(style_engine *e, const dom_node *el,
-                        const css_env *env, const css_decl *const slot[],
-                        const style_computed *parent, int item, int is_root,
-                        style_computed *c) {
-  memset(c, 0, sizeof *c);
-  c->font_family = "sans-serif";
+/* What lengths are of, for an element with this parent and font size. */
+static units units_for(const style_engine *e, float font_size, int is_root) {
   units u;
   u.vw = e->vw;
   u.vh = e->vh;
   u.percent = 0;
-  u.font_size = parent ? parent->font_size : 16.0f;
+  u.font_size = font_size;
   const style_node *root = is_root ? NULL : rec(dom_html(e->doc));
   u.root_font_size =
       root != NULL && root->pass != 0 ? root->cs.font_size : 16.0f;
-  e->var_src = NULL;
+  return u;
+}
 
-  for (size_t i = 0; i < sizeof k_order_first / sizeof k_order_first[0]; ++i)
-    compute_prop(e, el, env, c, parent, slot, k_order_first[i], &u);
-  u.font_size = c->font_size;
-  if (is_root)
-    u.root_font_size = c->font_size; /* rem on the root = its own size */
-  for (int p = 0; p < CSS_PROP_COUNT; ++p)
-    if (p != CSS_PROP_FONT_SIZE && p != CSS_PROP_COLOR)
-      compute_prop(e, el, env, c, parent, slot, (css_prop)p, &u);
-
+/* What the used values of some properties depend on others for. */
+static void settle(style_computed *c, int item, int is_root) {
   /* Border widths are 0 when the style is none or hidden. */
   for (int i = 0; i < 4; ++i)
     if (c->border_style[i] == STYLE_BORDER_NONE ||
@@ -1538,6 +1672,28 @@ static void compute_all(style_engine *e, const dom_node *el,
   if (is_root || c->position == STYLE_POSITION_ABSOLUTE ||
       c->position == STYLE_POSITION_FIXED || item)
     c->display = blockify(c->display);
+}
+
+/* Computes a style from slot[]. `item`: a child of a flex or grid
+ * container. */
+static void compute_all(style_engine *e, const dom_node *el,
+                        const css_env *env, const css_decl *const slot[],
+                        const style_computed *parent, int item, int is_root,
+                        style_computed *c) {
+  memset(c, 0, sizeof *c);
+  c->font_family = "sans-serif";
+  units u = units_for(e, parent ? parent->font_size : 16.0f, is_root);
+  e->var_src = NULL;
+
+  for (size_t i = 0; i < sizeof k_order_first / sizeof k_order_first[0]; ++i)
+    compute_prop(e, el, env, c, parent, slot, k_order_first[i], &u);
+  u.font_size = c->font_size;
+  if (is_root)
+    u.root_font_size = c->font_size; /* rem on the root = its own size */
+  for (int p = 0; p < CSS_PROP_COUNT; ++p)
+    if (p != CSS_PROP_FONT_SIZE && p != CSS_PROP_COLOR)
+      compute_prop(e, el, env, c, parent, slot, (css_prop)p, &u);
+  settle(c, item, is_root);
 }
 
 static int holds_items(const style_computed *c) {
@@ -1559,6 +1715,13 @@ static int same_layout(const style_computed *a, const style_computed *b) {
     c->color = c->background_color = clear;
     memset(c->border_color, 0, sizeof c->border_color);
     memset(c->border_radius, 0, sizeof c->border_radius);
+    memset(c->border_radius_y, 0, sizeof c->border_radius_y);
+    memset(c->transform_origin, 0, sizeof c->transform_origin);
+    memset(c->animation, 0, sizeof c->animation);
+    /* having one or not makes a difference: boxes inside may hang on it */
+    static const style_transform some;
+    if (c->transform != NULL)
+      c->transform = &some;
     c->opacity = 0;
     c->box_shadow = NULL;
     c->cursor = 0;
@@ -1568,19 +1731,164 @@ static int same_layout(const style_computed *a, const style_computed *b) {
   return memcmp(&x, &y, sizeof x) == 0;
 }
 
-/* Lets a new style take over from the one shown so far, gradually where it
- * says so. */
-static void take_over(style_engine *e, css_anim **anim,
-                      const style_computed *shown, style_computed *c) {
-  if (!e->has_time || shown == NULL ||
-      shown->display == STYLE_DISPLAY_NONE ||
-      c->display == STYLE_DISPLAY_NONE) { /* nothing to go from or to */
-    css_anim_free(*anim);
-    *anim = NULL;
+/* --- keyframe animations -------------------------------------------------- */
+
+/* Whose style is being computed. */
+typedef struct subject {
+  const dom_node *el;
+  const css_env *env;
+  const css_decl *const *slot; /* the cascade's winners */
+  const style_computed *parent;
+  int item, is_root;
+} subject;
+
+static int has_prop(const uint32_t *mask, int p) {
+  return mask[p / 32] >> (p % 32) & 1;
+}
+
+/* A keyframe's style: `base` with its declarations on top. mask: those. */
+static void compute_frame(style_engine *e, const subject *s,
+                          const frames_ref *k, size_t i,
+                          const style_computed *base, uint32_t *mask,
+                          style_computed *out) {
+  const css_decl *slot[CSS_PROP_COUNT] = {0};
+  const css_keyframe *f = &k->frames[i];
+  memset(mask, 0, CSS_MASK_WORDS * sizeof *mask);
+  *out = *base;
+  for (size_t d = 0; d < f->decl_count; ++d) {
+    const css_decl *decl = &k->decls[f->decl_begin + d];
+    if (decl->prop == CSS_PROP_CUSTOM)
+      continue;
+    slot[decl->prop] = decl;
+    mask[decl->prop / 32] |= 1u << (decl->prop % 32);
+  }
+  units u = units_for(e, s->parent ? s->parent->font_size : 16.0f, s->is_root);
+  e->var_src = NULL;
+  for (size_t j = 0; j < sizeof k_order_first / sizeof k_order_first[0]; ++j)
+    if (slot[k_order_first[j]] != NULL)
+      compute_prop(e, s->el, s->env, out, s->parent, slot, k_order_first[j],
+                   &u);
+  u.font_size = out->font_size;
+  for (int p = 0; p < CSS_PROP_COUNT; ++p)
+    if (slot[p] != NULL && p != CSS_PROP_FONT_SIZE && p != CSS_PROP_COLOR)
+      compute_prop(e, s->el, s->env, out, s->parent, slot, (css_prop)p, &u);
+  settle(out, s->item, s->is_root);
+}
+
+/* Puts into `c` what animation i of it says at the point `at`. */
+static void apply_keyframes(style_engine *e, const subject *s,
+                            const frames_ref *k, uint32_t i, float at,
+                            style_computed *c) {
+  if (k->n == 0)
+    return;
+  if (k->n + 1 > e->frames_cap) {
+    style_computed *f = ui_mem_realloc(e->frames, (k->n + 1) * sizeof *f);
+    if (f == NULL) {
+      e->nomem = 1;
+      return;
+    }
+    e->frames = f;
+    e->frames_cap = k->n + 1;
+  }
+  uint32_t(*mask)[CSS_MASK_WORDS] = ui_mem_calloc(k->n, sizeof *mask);
+  if (mask == NULL) {
+    e->nomem = 1;
     return;
   }
-  if (!css_anim_update(anim, shown, c, e->now, keep_cb, e))
+  uint32_t any[CSS_MASK_WORDS] = {0};
+  style_computed *base = &e->frames[k->n];
+  *base = *c;
+  for (size_t f = 0; f < k->n && !e->nomem; ++f) {
+    compute_frame(e, s, k, f, base, mask[f], &e->frames[f]);
+    for (int w = 0; w < CSS_MASK_WORDS; ++w)
+      any[w] |= mask[f][w];
+  }
+  const css_transition_item *timing = css_list_item(c->animation[2], i);
+  for (int p = 0; p < CSS_PROP_COUNT && !e->nomem; ++p) {
+    if (!has_prop(any, p) ||
+        (p >= CSS_PROP_TRANSITION_PROPERTY &&
+         p <= CSS_PROP_ANIMATION_PLAY_STATE) ||
+        (s->slot[p] != NULL && s->slot[p]->important))
+      continue;
+    /* the steps on either side; where there is none, the plain style */
+    const style_computed *from = base, *to = base;
+    float t0 = 0, t1 = 1;
+    size_t f = 0;
+    for (; f < k->n && k->frames[f].offset <= at; ++f)
+      if (has_prop(mask[f], p)) {
+        from = &e->frames[f];
+        t0 = k->frames[f].offset;
+      }
+    for (; f < k->n && to == base; ++f)
+      if (has_prop(mask[f], p)) {
+        to = &e->frames[f];
+        t1 = k->frames[f].offset;
+      }
+    float t = t1 > t0 ? (at - t0) / (t1 - t0) : 0;
+    const css_transition_item *own =
+        from != base && has_prop(mask[from - e->frames],
+                                 CSS_PROP_ANIMATION_TIMING_FUNCTION)
+            ? css_list_item(from->animation[2], 0)
+            : timing;
+    static const css_transition_item ease = {
+        .x1 = 0.25f, .y1 = 0.1f, .x2 = 0.25f, .y2 = 1};
+    t = t > 0 ? css_ease(own != NULL ? own : &ease, t) : 0;
+    int mixed = css_mix_prop((css_prop)p, from, to, t, c, keep_cb, e);
+    if (mixed < 0)
+      e->nomem = 1;
+    else if (mixed == 0) /* no steps in between: halfway it changes */
+      copy_prop(c, t < 0.5f ? from : to, (css_prop)p);
+  }
+  ui_mem_free(mask);
+}
+
+static const frames_ref *find_frames(const style_engine *e,
+                                     const char *name) {
+  for (size_t i = 0; name != NULL && i < e->keyframes_count; ++i)
+    if (strcmp(e->keyframes[i].name, name) == 0)
+      return &e->keyframes[i];
+  return NULL;
+}
+
+/* Lets a new style take over from the one shown so far, gradually where it
+ * says so, and plays its animations. */
+static void take_over(style_engine *e, motion *m, const subject *s,
+                      const style_computed *shown, style_computed *c) {
+  m->playing = 0;
+  if (!e->has_time || c->display == STYLE_DISPLAY_NONE) {
+    motion_clear(m);
+    return;
+  }
+  if (m->plain != NULL)
+    shown = m->plain;
+  if (shown == NULL || shown->display == STYLE_DISPLAY_NONE) {
+    css_anim_free(m->anim); /* nothing to go from */
+    m->anim = NULL;
+  } else if (!css_anim_update(&m->anim, shown, c, e->now, keep_cb, e)) {
     e->nomem = 1;
+  }
+  const style_transition_list *names = c->animation[0];
+  if (names == NULL) {
+    css_play_free(m->play);
+    ui_mem_free(m->plain);
+    m->play = NULL;
+    m->plain = NULL;
+    return;
+  }
+  if (m->plain == NULL)
+    m->plain = ui_mem_malloc(sizeof *m->plain);
+  if (m->plain == NULL || !css_play_update(&m->play, c, e->now)) {
+    e->nomem = 1;
+    return;
+  }
+  *m->plain = *c;
+  for (uint32_t i = 0; i < names->n && !e->nomem; ++i) {
+    const frames_ref *k = find_frames(e, names->item[i].name);
+    float at;
+    if (k != NULL &&
+        css_play_progress(m->play, m->plain, i, e->now, &at, &m->playing))
+      apply_keyframes(e, s, k, i, at, c);
+  }
 }
 
 /* ::before or ::after of s, whose own style is done. */
@@ -1592,53 +1900,59 @@ static void restyle_pseudo(style_engine *e, style_node *s, size_t nmatched,
   for (size_t i = 0; i < nmatched && !any; ++i)
     any = e->matched[i]->sel->element == which + 1;
   style_computed c;
+  css_env *env = NULL;
+  subject subj = {s->node, NULL, slot, &s->cs, holds_items(&s->cs), 0};
   memset(&c, 0, sizeof c);
   if (any && s->cs.display != STYLE_DISPLAY_NONE) {
     cascade(e, nmatched, s, which + 1, slot);
-    css_env *env = e->ncustoms > 0 && !e->nomem
-                       ? css_env_create(s->env, e->customs, e->ncustoms)
-                       : css_env_ref(s->env);
+    env = e->ncustoms > 0 && !e->nomem
+              ? css_env_create(s->env, e->customs, e->ncustoms)
+              : css_env_ref(s->env);
     if (env == NULL && e->ncustoms > 0)
       e->nomem = 1;
+    subj.env = env;
     if (!e->nomem)
-      compute_all(e, s->node, env, slot, &s->cs, holds_items(&s->cs), 0, &c);
-    css_env_unref(env);
+      compute_all(e, s->node, env, slot, &s->cs, subj.item, 0, &c);
   }
-  if (e->nomem)
-    return;
-  if (c.content == NULL || c.display == STYLE_DISPLAY_NONE) {
+  if (e->nomem) {
+  } else if (c.content == NULL || c.display == STYLE_DISPLAY_NONE) {
     if (p != NULL) {
-      css_anim_free(p->anim);
+      motion_clear(&p->motion);
       ui_mem_free(p);
       s->pseudo[which] = NULL;
       e->layout_touched = 1;
     }
-    return;
-  }
-  if (p == NULL) {
-    p = ui_mem_calloc(1, sizeof *p);
-    if (p == NULL) {
-      e->nomem = 1;
-      return;
-    }
-    s->pseudo[which] = p;
-    e->layout_touched = 1;
   } else {
-    take_over(e, &p->anim, &p->cs, &c);
-    if (e->nomem)
-      return;
-    if (!e->layout_touched)
-      e->layout_touched = !same_layout(&p->cs, &c);
+    int fresh = p == NULL;
+    if (fresh)
+      p = s->pseudo[which] = ui_mem_calloc(1, sizeof *p);
+    if (p == NULL)
+      e->nomem = 1;
+    else
+      take_over(e, &p->motion, &subj, fresh ? NULL : &p->cs, &c);
+    if (!e->nomem) {
+      if (!e->layout_touched)
+        e->layout_touched = fresh || !same_layout(&p->cs, &c);
+      p->cs = c;
+    } else if (fresh && p != NULL) {
+      motion_clear(&p->motion);
+      ui_mem_free(p);
+      s->pseudo[which] = NULL;
+    }
   }
-  p->cs = c;
+  css_env_unref(env);
+}
+
+static int in_motion(const style_node *s) {
+  int any = motion_goes_on(&s->motion);
+  for (int i = 0; i < STYLE_PSEUDO_COUNT; ++i)
+    any |= s->pseudo[i] != NULL && motion_goes_on(&s->pseudo[i]->motion);
+  return any;
 }
 
 /* Puts s on the list of elements to look at again as time goes by. */
 static void note_animated(style_engine *e, style_node *s) {
-  int any = s->anim != NULL;
-  for (int i = 0; i < STYLE_PSEUDO_COUNT; ++i)
-    any |= s->pseudo[i] != NULL && s->pseudo[i]->anim != NULL;
-  if (!any || s->animated)
+  if (!in_motion(s) || s->animated)
     return;
   if (e->nanimated == e->animated_cap) {
     size_t cap = e->animated_cap ? e->animated_cap * 2 : 16;
@@ -1674,11 +1988,12 @@ static int restyle(style_engine *e, style_node *s, const style_node *ps) {
   s->env = env;
 
   style_computed c;
-  compute_all(e, s->node, env, slot, parent, holds_items(parent),
-              s->node == dom_html(e->doc), &c);
+  subject subj = {s->node, env, slot, parent, holds_items(parent),
+                  s->node == dom_html(e->doc)};
+  compute_all(e, s->node, env, slot, parent, subj.item, subj.is_root, &c);
   c.content = NULL; /* only for ::before and ::after */
   if (!e->nomem)
-    take_over(e, &s->anim, s->pass != 0 ? &s->cs : NULL, &c);
+    take_over(e, &s->motion, &subj, s->pass != 0 ? &s->cs : NULL, &c);
   if (e->nomem)
     return 0;
   if (!e->layout_touched)
@@ -1723,6 +2038,21 @@ int style_animating(const style_engine *e) {
   return e != NULL && e->nanimated > 0;
 }
 
+/* Are the inherited properties of two styles the same? */
+static int passes_on_the_same(const style_computed *a,
+                              const style_computed *b) {
+  /* a style with nothing but those: padding can only make it differ */
+  style_computed x, y;
+  memset(&x, 0, sizeof x);
+  memset(&y, 0, sizeof y);
+  for (int p = 0; p < CSS_PROP_COUNT; ++p)
+    if (css_prop_inherited((css_prop)p)) {
+      copy_prop(&x, a, (css_prop)p);
+      copy_prop(&y, b, (css_prop)p);
+    }
+  return memcmp(&x, &y, sizeof x) == 0;
+}
+
 /* Only time has passed: restyles the elements in transition, and what is
  * inside those that pass something on. */
 static style_status advance(style_engine *e, size_t *count) {
@@ -1735,11 +2065,8 @@ static style_status advance(style_engine *e, size_t *count) {
     if (!restyle(e, s, dom_type(pn) == DOM_NODE_ELEMENT ? rec(pn) : NULL))
       return STYLE_ERR_NOMEM;
     ++*count;
-    style_length a = old.line_height, b = s->cs.line_height;
-    if (!e->inherits_oddly && old.font_size == s->cs.font_size &&
-        old.letter_spacing == s->cs.letter_spacing && a.unit == b.unit &&
-        a.value == b.value &&
-        memcmp(&old.color, &s->cs.color, sizeof old.color) == 0)
+    if (!e->inherits_oddly && passes_on_the_same(&old, &s->cs) &&
+        holds_items(&old) == holds_items(&s->cs))
       continue;
     for (dom_node *n = dom_next_in_tree(top, top); n != NULL;
          n = dom_next_in_tree(top, n)) {
@@ -1758,9 +2085,7 @@ static void prune_animated(style_engine *e) {
   size_t keep = 0;
   for (size_t i = 0; i < e->nanimated; ++i) {
     style_node *s = e->animated[i];
-    s->animated = s->anim != NULL;
-    for (int k = 0; k < STYLE_PSEUDO_COUNT; ++k)
-      s->animated |= s->pseudo[k] != NULL && s->pseudo[k]->anim != NULL;
+    s->animated = (uint8_t)in_motion(s);
     if (s->animated)
       e->animated[keep++] = s;
   }

@@ -313,8 +313,9 @@ UT_TEST(border_radius_shorthand) {
   expect_len(CSS_PROP_BORDER_BOTTOM_LEFT_RADIUS, 4, CSS_UNIT_PX);
   ok("border-radius", "50%");
   expect_pct(CSS_PROP_BORDER_TOP_LEFT_RADIUS, 50);
-  ok("border-radius", "10px / 20px"); /* elliptical: horizontal radii used */
-  expect_len(CSS_PROP_BORDER_TOP_LEFT_RADIUS, 10, CSS_UNIT_PX);
+  ok("border-radius", "10px / 20px"); /* along x, along y */
+  expect_kind(CSS_PROP_BORDER_TOP_LEFT_RADIUS, CSS_V_PAIR);
+  bad("border-radius", "10px /");
   bad("border-radius", "-1px");
   cleanup();
 }

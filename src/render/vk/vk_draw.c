@@ -31,10 +31,12 @@ static render_status create_pipeline(render *r) {
   if (r->pipeline_layout == VK_NULL_HANDLE) {
     VkPushConstantRange range = {VK_SHADER_STAGE_VERTEX_BIT, 0,
                                  sizeof(push_constants)};
+    VkDescriptorSetLayout sets[2] = {r->atlas_set_layout,
+                                     r->states_set_layout};
     VkPipelineLayoutCreateInfo layout = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
-        .setLayoutCount = 1,
-        .pSetLayouts = &r->atlas_set_layout,
+        .setLayoutCount = 2,
+        .pSetLayouts = sets,
         .pushConstantRangeCount = 1,
         .pPushConstantRanges = &range,
     };
@@ -67,12 +69,11 @@ static render_status create_pipeline(render *r) {
   VkVertexInputAttributeDescription attrs[7] = {
       {0, 0, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(dl_instance, rect)},
       {1, 0, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(dl_instance, radii)},
-      {2, 0, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(dl_instance, widths)},
-      {3, 0, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(dl_instance, clip)},
-      {4, 0, VK_FORMAT_R32G32B32A32_SFLOAT,
-       offsetof(dl_instance, clip_radii)},
-      {5, 0, VK_FORMAT_R8G8B8A8_UNORM, offsetof(dl_instance, color)},
-      {6, 0, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(dl_instance, uv)},
+      {2, 0, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(dl_instance, radii_y)},
+      {3, 0, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(dl_instance, widths)},
+      {4, 0, VK_FORMAT_R8G8B8A8_UNORM, offsetof(dl_instance, color)},
+      {5, 0, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(dl_instance, uv)},
+      {6, 0, VK_FORMAT_R32_UINT, offsetof(dl_instance, state)},
   };
   VkPipelineVertexInputStateCreateInfo vertex_input = {
       .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
@@ -172,26 +173,51 @@ void rvk_pipeline_destroy(render *r) {
   r->pipeline_layout = VK_NULL_HANDLE;
 }
 
+/* Makes room in a buffer of the slot. Its previous frame has completed (its
+ * fence was waited on in render_begin_frame), so the old one can go. *grown
+ * is set if it did. */
+static render_status make_room(render *r, vk_buffer *b, VkDeviceSize needed,
+                               VkBufferUsageFlags usage, int *grown) {
+  *grown = b->size < needed;
+  if (!*grown)
+    return RENDER_OK;
+  VkDeviceSize size = b->size ? b->size : 64 * 1024;
+  while (size < needed)
+    size *= 2;
+  rvk_buffer_destroy(r, b);
+  return rvk_buffer_create(r, size, usage, b);
+}
+
 render_status rvk_draw_pending(render *r, frame_slot *f) {
   size_t count = r->pending.count;
   r->stats.instances_drawn = count;
   if (count == 0)
     return RENDER_OK;
 
-  VkDeviceSize needed = (VkDeviceSize)count * sizeof(dl_instance);
-  if (f->instances.size < needed) {
-    /* This slot's previous frame has completed (its fence was waited on in
-     * render_begin_frame), so the old buffer can go. Grow geometrically. */
-    VkDeviceSize size = f->instances.size ? f->instances.size : 64 * 1024;
-    while (size < needed)
-      size *= 2;
-    rvk_buffer_destroy(r, &f->instances);
-    render_status st = rvk_buffer_create(
-        r, size, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, &f->instances);
-    if (st != RENDER_OK)
-      return st;
+  VkDeviceSize bytes = (VkDeviceSize)count * sizeof(dl_instance);
+  VkDeviceSize sbytes =
+      (VkDeviceSize)r->pending.state_count * sizeof(dl_state);
+  int grown = 0;
+  render_status st = make_room(r, &f->instances, bytes,
+                               VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, &grown);
+  if (st == RENDER_OK)
+    st = make_room(r, &f->states, sbytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                   &grown);
+  if (st != RENDER_OK)
+    return st;
+  if (grown) {
+    VkDescriptorBufferInfo info = {f->states.buffer, 0, VK_WHOLE_SIZE};
+    VkWriteDescriptorSet write = {
+        .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+        .dstSet = f->states_set,
+        .descriptorCount = 1,
+        .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+        .pBufferInfo = &info,
+    };
+    vkUpdateDescriptorSets(r->device, 1, &write, 0, NULL);
   }
-  memcpy(f->instances.mapped, r->pending.data, (size_t)needed);
+  memcpy(f->instances.mapped, r->pending.data, (size_t)bytes);
+  memcpy(f->states.mapped, r->pending.states, (size_t)sbytes);
 
   VkViewport vp = {0.0f, 0.0f, (float)r->extent.width,
                    (float)r->extent.height, 0.0f, 1.0f};
@@ -203,8 +229,9 @@ render_status rvk_draw_pending(render *r, frame_slot *f) {
   vkCmdSetScissor(f->cmd, 0, 1, &scissor);
   vkCmdPushConstants(f->cmd, r->pipeline_layout, VK_SHADER_STAGE_VERTEX_BIT,
                      0, sizeof pc, &pc);
+  VkDescriptorSet sets[2] = {r->atlas_set, f->states_set};
   vkCmdBindDescriptorSets(f->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
-                          r->pipeline_layout, 0, 1, &r->atlas_set, 0, NULL);
+                          r->pipeline_layout, 0, 2, sets, 0, NULL);
   vkCmdBindVertexBuffers(f->cmd, 0, 1, &f->instances.buffer, &offset);
   vkCmdDraw(f->cmd, 6, (uint32_t)count, 0, 0);
   return RENDER_OK;

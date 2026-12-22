@@ -32,12 +32,28 @@ typedef struct css_media {
   uint8_t applies;    /* as of the last css_sheet_eval_media */
 } css_media;
 
+/* A step of @keyframes. "0%, 50% { }" makes two. */
+typedef struct css_keyframe {
+  float offset; /* 0..1 */
+  size_t decl_begin, decl_count; /* range in css_sheet.decls */
+} css_keyframe;
+
+typedef struct css_keyframes {
+  const char *name;
+  int media;            /* like css_rule.media */
+  size_t begin, count;  /* range in css_sheet.frames, by offset */
+} css_keyframes;
+
 typedef struct css_sheet {
   css_rule *rules;
   size_t rule_count, rule_cap;
   css_decl_list decls;
   css_media *media;
   size_t media_count, media_cap;
+  css_keyframes *keyframes;
+  size_t keyframes_count, keyframes_cap;
+  css_keyframe *frames;
+  size_t frame_count, frame_cap;
   css_arena *arena;
   size_t problems; /* how many messages were logged */
   uint8_t flags;   /* union of CSS_SEL_F_* over all selectors */

@@ -81,13 +81,13 @@ int htmlui_element_box(ui_app *app, const dom_node *element, float box[4]) {
   if (app == NULL || element == NULL || box == NULL)
     return 0;
   ui *u = ui_app_ui(app);
-  layout_box_info bi;
-  if (!layout_box(page_layout(ui_page(u)), element, &bi))
+  layout_rect r;
+  if (!layout_bounding_box(page_layout(ui_page(u)), element, &r))
     return 0;
-  box[0] = bi.border_box.x;
-  box[1] = bi.border_box.y - ui_scroll_y(u);
-  box[2] = bi.border_box.w;
-  box[3] = bi.border_box.h;
+  box[0] = r.x;
+  box[1] = r.y - ui_scroll_y(u);
+  box[2] = r.w;
+  box[3] = r.h;
   return 1;
 }
 

@@ -512,6 +512,11 @@ int css_parse_length_any(const css_token *t, css_value *v) {
   return parse_length(&c, LEN_NEGATIVE, v);
 }
 
+int css_parse_length_percent_any(const css_token *t, css_value *v) {
+  comp c = {t, t + 1};
+  return parse_length(&c, LEN_PERCENT | LEN_NEGATIVE, v);
+}
+
 /* A number of at least `min`; math below it is raised to it. */
 static int parse_number(const comp *c, double min, float *out) {
   if (!is_single(c) || c->b->type != CSS_TOK_NUMBER)
@@ -856,6 +861,16 @@ static const prop_info k_props[CSS_PROP_COUNT] = {
     [CSS_PROP_TRANSITION_DURATION] = {"transition-duration", K_EFFECT, 0, NULL},
     [CSS_PROP_TRANSITION_TIMING_FUNCTION] = {"transition-timing-function", K_EFFECT, 0, NULL},
     [CSS_PROP_TRANSITION_DELAY] = {"transition-delay", K_EFFECT, 0, NULL},
+    [CSS_PROP_ANIMATION_NAME] = {"animation-name", K_EFFECT, 0, NULL},
+    [CSS_PROP_ANIMATION_DURATION] = {"animation-duration", K_EFFECT, 0, NULL},
+    [CSS_PROP_ANIMATION_TIMING_FUNCTION] = {"animation-timing-function", K_EFFECT, 0, NULL},
+    [CSS_PROP_ANIMATION_DELAY] = {"animation-delay", K_EFFECT, 0, NULL},
+    [CSS_PROP_ANIMATION_ITERATION_COUNT] = {"animation-iteration-count", K_EFFECT, 0, NULL},
+    [CSS_PROP_ANIMATION_DIRECTION] = {"animation-direction", K_EFFECT, 0, NULL},
+    [CSS_PROP_ANIMATION_FILL_MODE] = {"animation-fill-mode", K_EFFECT, 0, NULL},
+    [CSS_PROP_ANIMATION_PLAY_STATE] = {"animation-play-state", K_EFFECT, 0, NULL},
+    [CSS_PROP_TRANSFORM] = {"transform", K_EFFECT, 0, NULL},
+    [CSS_PROP_TRANSFORM_ORIGIN] = {"transform-origin", K_EFFECT, 0, NULL},
     [CSS_PROP_COLOR] = {"color", K_COLOR, 1, NULL},
     [CSS_PROP_BACKGROUND_COLOR] = {"background-color", K_COLOR, 0, NULL},
     [CSS_PROP_OPACITY] = {"opacity", K_OPACITY, 0, NULL},
@@ -918,6 +933,16 @@ css_value css_prop_initial(css_prop prop) {
   case CSS_PROP_TRANSITION_DURATION:
   case CSS_PROP_TRANSITION_TIMING_FUNCTION:
   case CSS_PROP_TRANSITION_DELAY:
+  case CSS_PROP_ANIMATION_NAME:
+  case CSS_PROP_ANIMATION_DURATION:
+  case CSS_PROP_ANIMATION_TIMING_FUNCTION:
+  case CSS_PROP_ANIMATION_DELAY:
+  case CSS_PROP_ANIMATION_ITERATION_COUNT:
+  case CSS_PROP_ANIMATION_DIRECTION:
+  case CSS_PROP_ANIMATION_FILL_MODE:
+  case CSS_PROP_ANIMATION_PLAY_STATE:
+  case CSS_PROP_TRANSFORM:
+  case CSS_PROP_TRANSFORM_ORIGIN: /* the middle */
     return kw(CSS_KW_NONE);
   case CSS_PROP_GRID_AUTO_FLOW:
     return kw(0);
@@ -1142,6 +1167,28 @@ static int parse_text_decoration(const comp *c, size_t n, css_value *v,
   return 1;
 }
 
+/* One value for both directions, or one along x and one along y. */
+static pv parse_radius(const comp *x, const comp *y, css_value *v,
+                       css_arena **arena, int *nomem) {
+  css_value two[2];
+  if (!parse_length(x, LEN_PERCENT, &two[0]) ||
+      !parse_length(y, LEN_PERCENT, &two[1]))
+    return PV_INVALID;
+  if (x == y) {
+    *v = two[0];
+    return PV_OK;
+  }
+  css_value *kept = css_arena_alloc(arena, sizeof two);
+  if (kept == NULL) {
+    *nomem = 1;
+    return PV_INVALID;
+  }
+  memcpy(kept, two, sizeof two);
+  *v = kind_only(CSS_V_PAIR);
+  v->pair = kept;
+  return PV_OK;
+}
+
 /* Parses one value of a longhand of `kind` from a single component list. */
 static pv parse_kind(css_prop prop, const comp *c, size_t n, css_value *v,
                      css_arena **arena, int *nomem) {
@@ -1150,6 +1197,8 @@ static pv parse_kind(css_prop prop, const comp *c, size_t n, css_value *v,
     return parse_font_family(c, n, v, arena, nomem);
   if (info->kind == K_TEXT_DECORATION)
     return parse_text_decoration(c, n, v, 0) ? PV_OK : PV_INVALID;
+  if (info->kind == K_RADIUS && n == 2)
+    return parse_radius(c, c + 1, v, arena, nomem);
   if (n != 1)
     return PV_INVALID;
   uint16_t ident;
@@ -1307,6 +1356,7 @@ enum {
   SH_LIST_STYLE,
   SH_PLACE, /* align-x justify-x? */
   SH_TRANSITION,
+  SH_ANIMATION,
   SH_GRID   /* + css_grid_shorthand */
 };
 
@@ -1378,6 +1428,12 @@ static const shorthand k_shorthands[] = {
      {CSS_PROP_TRANSITION_PROPERTY, CSS_PROP_TRANSITION_DURATION,
       CSS_PROP_TRANSITION_TIMING_FUNCTION, CSS_PROP_TRANSITION_DELAY},
      4, SH_TRANSITION},
+    {"animation",
+     {CSS_PROP_ANIMATION_NAME, CSS_PROP_ANIMATION_DURATION,
+      CSS_PROP_ANIMATION_TIMING_FUNCTION, CSS_PROP_ANIMATION_DELAY,
+      CSS_PROP_ANIMATION_ITERATION_COUNT, CSS_PROP_ANIMATION_DIRECTION,
+      CSS_PROP_ANIMATION_FILL_MODE, CSS_PROP_ANIMATION_PLAY_STATE},
+     8, SH_ANIMATION},
     {"grid-gap", {CSS_PROP_ROW_GAP, CSS_PROP_COLUMN_GAP}, 2, SH_GAP},
     {"place-items", {CSS_PROP_ALIGN_ITEMS, CSS_PROP_JUSTIFY_ITEMS}, 2,
      SH_PLACE},
@@ -1403,6 +1459,10 @@ static const shorthand k_shorthands[] = {
      6, SH_GRID + CSS_GRID_ALL},
 };
 
+/* top, right = top, bottom = top, left = right */
+static const uint8_t k_box4[4][4] = {
+    {0, 0, 0, 0}, {0, 1, 0, 1}, {0, 1, 2, 1}, {0, 1, 2, 3}};
+
 static pv expand_box4(const shorthand *sh, const comp *c, size_t n,
                       emitter *em, css_arena **arena) {
   if (n < 1 || n > 4)
@@ -1412,11 +1472,8 @@ static pv expand_box4(const shorthand *sh, const comp *c, size_t n,
     if (parse_kind(sh->longhands[0], &c[i], 1, &v[i], arena, &em->nomem) !=
         PV_OK)
       return PV_INVALID;
-  /* top, right = top, bottom = top, left = right */
-  static const uint8_t map[4][4] = {
-      {0, 0, 0, 0}, {0, 1, 0, 1}, {0, 1, 2, 1}, {0, 1, 2, 3}};
   for (int side = 0; side < 4; ++side)
-    emit(em, sh->longhands[side], v[map[n - 1][side]]);
+    emit(em, sh->longhands[side], v[k_box4[n - 1][side]]);
   return PV_OK;
 }
 
@@ -1538,22 +1595,26 @@ static pv expand(const shorthand *sh, const comp *c, size_t n, emitter *em,
   case SH_BOX4:
     return expand_box4(sh, c, n, em, arena);
   case SH_RADIUS: {
-    /* Horizontal radii only: anything after '/' is validated, not used. */
+    /* after a '/': those along y */
     size_t slash = n;
     for (size_t i = 0; i < n; ++i)
       if (comp_is_delim(&c[i], '/')) {
         slash = i;
         break;
       }
-    if (slash < n) {
-      css_value tmp;
-      if (n - slash - 1 < 1 || n - slash - 1 > 4)
+    if (slash == n)
+      return expand_box4(sh, c, n, em, arena);
+    size_t ny = n - slash - 1;
+    if (slash < 1 || slash > 4 || ny < 1 || ny > 4)
+      return PV_INVALID;
+    for (int i = 0; i < 4; ++i) {
+      if (parse_radius(&c[k_box4[slash - 1][i]],
+                       &c[slash + 1 + k_box4[ny - 1][i]], &v[0], arena,
+                       &em->nomem) != PV_OK)
         return PV_INVALID;
-      for (size_t i = slash + 1; i < n; ++i)
-        if (!parse_length(&c[i], LEN_PERCENT, &tmp))
-          return PV_INVALID;
+      emit(em, sh->longhands[i], v[0]);
     }
-    return expand_box4(sh, c, slash, em, arena);
+    return PV_OK;
   }
   case SH_BORDER:
     if (parse_border_parts(c, n, v) != PV_OK)
@@ -1658,7 +1719,8 @@ int css_property_known(const char *name, size_t len) {
   return 0;
 }
 
-void css_property_mask(const char *name, size_t len, uint32_t mask[3]) {
+void css_property_mask(const char *name, size_t len,
+                       uint32_t mask[CSS_MASK_WORDS]) {
   int all = css_str_ieq(name, len, "all");
   for (int p = 0; p < CSS_PROP_COUNT; ++p)
     if (all || css_str_ieq(name, len, k_props[p].name))
@@ -1689,7 +1751,8 @@ static int global_keyword(const comp *c, size_t n, css_value *v) {
 /* Properties we recognize but do not implement: reported, not errors. */
 static int is_known_unsupported(const char *name, size_t len) {
   static const char *const names[] = {
-      "text-shadow",     "transform",        "animation",
+      "text-shadow",     "perspective",      "transform-style",
+      "backface-visibility", "translate",    "rotate", "scale",
       "background-image",
       "background-size", "background-position", "background-repeat",
       "outline",         "filter",           "user-select",
@@ -1807,7 +1870,7 @@ css_parse_result css_parse_declaration(const char *name, size_t name_len,
 
   comp c[MAX_COMPS];
   size_t n = split(begin, end, c);
-  css_value v, many[6];
+  css_value v, many[8];
   pv r = PV_INVALID;
   int grid = sh != NULL ? sh->kind >= SH_GRID : css_grid_prop(one);
   if (n == 0) {
@@ -1820,15 +1883,18 @@ css_parse_result css_parse_declaration(const char *name, size_t name_len,
       emit(&em, longhands[i], many[i]);
     em.nomem |= g == CSS_GRID_NOMEM;
     r = g == CSS_GRID_OK ? PV_OK : PV_INVALID;
-  } else if (sh != NULL ? sh->kind == SH_TRANSITION : css_effect_prop(one)) {
+  } else if (sh != NULL ? sh->kind == SH_TRANSITION || sh->kind == SH_ANIMATION
+                        : css_effect_prop(one)) {
     if (global_keyword(c, n, &v)) {
       for (int i = 0; i < nlong; ++i)
         emit(&em, longhands[i], v);
       r = PV_OK;
     } else {
       css_effect_result x =
-          sh != NULL ? css_transition_expand(begin, end, many, arena)
-                     : css_effect_parse(one, begin, end, many, arena);
+          sh == NULL ? css_effect_parse(one, begin, end, many, arena)
+          : sh->kind == SH_ANIMATION
+              ? css_animation_expand(begin, end, many, arena)
+              : css_transition_expand(begin, end, many, arena);
       for (int i = 0; i < nlong && x == CSS_EFFECT_OK; ++i)
         emit(&em, longhands[i], many[i]);
       em.nomem |= x == CSS_EFFECT_NOMEM;

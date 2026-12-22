@@ -47,6 +47,7 @@ struct ui_app {
   int32_t cursor;
   double now; /* the clock of ui_app_set_time */
   int own_clock;
+  int atlas_retry; /* this frame is the second try */
 };
 
 static void mark_dirty(ui_app *a) { os_atomic_swap(&a->dirty, 1); }
@@ -159,7 +160,10 @@ static void draw(ui_app *a) {
     return;
   }
   ++a->frames;
-  if (ui_animating(a->ui))
+  /* glyphs were left out for want of room: again with an empty atlas */
+  int again = a->tl.status == TEXT_ERR_ATLAS_FULL && !a->atlas_retry;
+  a->atlas_retry = again;
+  if (again || ui_animating(a->ui))
     mark_dirty(a); /* the next frame; showing this one sets the pace */
   if (!a->headless) {
     int c = ui_cursor(a->ui);

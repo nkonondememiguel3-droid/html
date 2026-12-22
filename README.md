@@ -192,8 +192,8 @@ combinators, `:hover :active :focus :focus-within :checked :disabled
 families, `:not() :is() :where()`, and `!important`. The cascade orders
 user-agent, author and inline declarations, applies inheritance and the
 `inherit`/`initial`/`unset` keywords, and resolves `em rem vw vh vmin vmax`
-and `currentColor`. Not yet: at-rules other than `@media` (so no
-`@keyframes`), pseudo-elements other than `::before` and `::after`, CSS nesting, `env()`, `attr()`. They are skipped and reported to the log.
+and `currentColor`. Not yet: at-rules other than `@media` and
+`@keyframes`, pseudo-elements other than `::before` and `::after`, CSS nesting, `env()`, `attr()`. They are skipped and reported to the log.
 
 - **Custom properties** (`--accent: teal`, `var(--accent, fallback)`)
   cascade and inherit like any property, may refer to each other, and work
@@ -224,6 +224,18 @@ and `currentColor`. Not yet: at-rules other than `@media` (so no
   the clock; with the layers below, call `style_set_time` (or
   `page_set_time`, `ui_set_time`) for each frame while `style_animating`.
   Changes that only affect paint do not lay the page out again.
+- **`transform`** in two dimensions: `translate`, `scale`, `rotate`, `skew`
+  (and their `X`/`Y` forms), `matrix`, `translate3d` with the depth
+  ignored, about `transform-origin`. Nested transforms, clips inside and
+  outside them and hit testing all follow; text is drawn sharp when
+  enlarged. Not yet: 3D rotation and `perspective`, and the separate
+  `translate`, `rotate` and `scale` properties.
+- **`@keyframes`** and the `animation` properties: several at once, delays,
+  iteration counts, directions, fill modes, pausing, a timing function per
+  step. They mix the properties that transitions do, and `transform`; others
+  change halfway between two steps. Like transitions they need the clock.
+- **`border-radius`** with different radii along the two axes
+  (`20px / 10px`, `50%` on any box is an ellipse).
 
 ## Layout and painting
 
@@ -268,6 +280,10 @@ too); items placed by line, name, area or `span`; the shorthands `grid`,
 `subgrid`, baseline alignment, and grid areas as the containing block of
 absolutely positioned children. `examples/dashboard` has it all: grid,
 variables, math and `@media`, and shadows and transitions besides.
+
+Transforms do not move anything in the layout, as in CSS: `layout_box` gives
+the box before them, `layout_bounding_box` where it shows, and
+`layout_to_local` takes a point on screen back into the box.
 
 The engine follows two layout libraries' designs. From Clay: all memory of
 a run in arenas, reset rather than freed; boxes in one flat array in

@@ -228,6 +228,116 @@ static void parse_rule(parser *p, css_sheet *s, const css_token *prelude_b,
       p->nomem = 1;
 }
 
+/* Makes room for one more item in an array that doubles; 0: no memory. */
+static int room_for_one(void **items, size_t count, size_t *cap,
+                        size_t size) {
+  if (count < *cap)
+    return 1;
+  size_t n = *cap ? *cap * 2 : 8;
+  void *q = ui_mem_realloc(*items, n * size);
+  if (q == NULL)
+    return 0;
+  *items = q;
+  *cap = n;
+  return 1;
+}
+
+/* The offset a keyframe selector stands for, or -1. */
+static float frame_offset(const css_token *t) {
+  if (t->type == CSS_TOK_IDENT && css_str_ieq(t->str, t->len, "from"))
+    return 0;
+  if (t->type == CSS_TOK_IDENT && css_str_ieq(t->str, t->len, "to"))
+    return 1;
+  if (t->type == CSS_TOK_PERCENTAGE && t->number >= 0 && t->number <= 100)
+    return (float)(t->number / 100);
+  return -1;
+}
+
+/* One "from, 50% { ... }": [b, q) are its offsets. */
+static void parse_keyframe(parser *p, css_sheet *s, const css_token *b,
+                           const css_token *q, const css_token *block_e) {
+  const css_token *at = b;
+  float offset[32];
+  size_t n = 0;
+  int comma = 1; /* expecting an offset */
+  for (; b < q; ++b) {
+    if (b->type == CSS_TOK_WHITESPACE)
+      continue;
+    if (comma ? (n == 32 || (offset[n++] = frame_offset(b)) < 0)
+              : b->type != CSS_TOK_COMMA)
+      break;
+    comma = !comma;
+  }
+  if (b < q || comma) {
+    report(p, at, "invalid keyframe selector; skipped", NULL, 0);
+    return;
+  }
+  size_t begin = s->decls.count, keep = begin;
+  parse_declarations(p, q + 1, block_e, &s->decls, &s->arena);
+  for (size_t i = begin; i < s->decls.count; ++i)
+    if (!s->decls.items[i].important) /* CSS: those are ignored here */
+      s->decls.items[keep++] = s->decls.items[i];
+  s->decls.count = keep;
+  for (size_t i = 0; i < n && !p->nomem; ++i) {
+    if (!room_for_one((void **)&s->frames, s->frame_count, &s->frame_cap,
+                      sizeof *s->frames)) {
+      p->nomem = 1;
+      return;
+    }
+    css_keyframe f = {offset[i], begin, keep - begin};
+    /* by offset, those of one offset in the order they were written */
+    size_t k = s->frame_count++;
+    size_t first = s->keyframes[s->keyframes_count - 1].begin;
+    for (; k > first && s->frames[k - 1].offset > f.offset; --k)
+      s->frames[k] = s->frames[k - 1];
+    s->frames[k] = f;
+  }
+}
+
+/* @keyframes name { ... }: t is the at-keyword, q the '{'. */
+static void parse_keyframes(parser *p, css_sheet *s, const css_token *t,
+                            const css_token *q, const css_token *end,
+                            int media) {
+  const css_token *b = t + 1, *e = q;
+  while (b < e && b->type == CSS_TOK_WHITESPACE)
+    ++b;
+  while (e > b && e[-1].type == CSS_TOK_WHITESPACE)
+    --e;
+  if (e - b != 1 || (b->type != CSS_TOK_IDENT && b->type != CSS_TOK_STRING)) {
+    report(p, t, "@keyframes needs one name; skipped", NULL, 0);
+    return;
+  }
+  const char *name = css_arena_strdup(&s->arena, b->str, b->len);
+  if (name == NULL ||
+      !room_for_one((void **)&s->keyframes, s->keyframes_count,
+                    &s->keyframes_cap, sizeof *s->keyframes)) {
+    p->nomem = 1;
+    return;
+  }
+  css_keyframes *k = &s->keyframes[s->keyframes_count++];
+  k->name = name;
+  k->media = media;
+  k->begin = s->frame_count;
+  for (b = q + 1; b < end && !p->nomem;) {
+    if (b->type == CSS_TOK_WHITESPACE) {
+      ++b;
+      continue;
+    }
+    const css_token *open = b;
+    while (open < end && open->type != CSS_TOK_LBRACE)
+      open = is_open(open) ? skip_block(open, end) : open + 1;
+    if (open >= end) {
+      report(p, b, "expected '{' after the keyframe selector", NULL, 0);
+      break;
+    }
+    const css_token *next = skip_block(open, end);
+    parse_keyframe(p, s, b, open,
+                   next[-1].type == CSS_TOK_RBRACE ? next - 1 : next);
+    b = next;
+  }
+  k->count = s->frame_count - k->begin;
+}
+
 static void parse_rules(parser *p, css_sheet *out, const css_token *t,
                         const css_token *end, uint32_t *order, int media,
                         int depth);
@@ -242,15 +352,10 @@ static void parse_media(parser *p, css_sheet *s, const css_token *t,
   css_media_matches(t + 1, q, &any, &invalid);
   if (invalid)
     report(p, t, "invalid media query; it never applies", NULL, 0);
-  if (s->media_count == s->media_cap) {
-    size_t cap = s->media_cap ? s->media_cap * 2 : 4;
-    css_media *m = ui_mem_realloc(s->media, cap * sizeof *m);
-    if (m == NULL) {
-      p->nomem = 1;
-      return;
-    }
-    s->media = m;
-    s->media_cap = cap;
+  if (!room_for_one((void **)&s->media, s->media_count, &s->media_cap,
+                    sizeof *s->media)) {
+    p->nomem = 1;
+    return;
   }
   int index = (int)s->media_count;
   css_media *m = &s->media[s->media_count++];
@@ -298,6 +403,9 @@ static void parse_rules(parser *p, css_sheet *out, const css_token *t,
       parse_rule(p, out, prelude, q, q + 1, inner_end, order, media);
     else if (css_str_ieq(t->str, t->len, "media") && depth < 16)
       parse_media(p, out, t, q, inner_end, order, media, depth);
+    else if (css_str_ieq(t->str, t->len, "keyframes") ||
+             css_str_ieq(t->str, t->len, "-webkit-keyframes"))
+      parse_keyframes(p, out, t, q, inner_end, media);
     else
       report(p, t, "@%.*s is not supported yet; skipped", t->str, t->len);
     t = block_end;
@@ -337,6 +445,8 @@ int css_sheet_eval_media(css_sheet *s, const css_media_env *env) {
 void css_sheet_free(css_sheet *sheet) {
   ui_mem_free(sheet->rules);
   ui_mem_free(sheet->media);
+  ui_mem_free(sheet->keyframes);
+  ui_mem_free(sheet->frames);
   css_decl_list_free(&sheet->decls);
   css_arena_free(&sheet->arena);
   memset(sheet, 0, sizeof *sheet);

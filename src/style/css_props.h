@@ -87,6 +87,16 @@ typedef enum css_prop {
   CSS_PROP_TRANSITION_DURATION,
   CSS_PROP_TRANSITION_TIMING_FUNCTION,
   CSS_PROP_TRANSITION_DELAY,
+  CSS_PROP_ANIMATION_NAME, /* .. in the order of style_computed.animation */
+  CSS_PROP_ANIMATION_DURATION,
+  CSS_PROP_ANIMATION_TIMING_FUNCTION,
+  CSS_PROP_ANIMATION_DELAY,
+  CSS_PROP_ANIMATION_ITERATION_COUNT,
+  CSS_PROP_ANIMATION_DIRECTION,
+  CSS_PROP_ANIMATION_FILL_MODE,
+  CSS_PROP_ANIMATION_PLAY_STATE,
+  CSS_PROP_TRANSFORM,
+  CSS_PROP_TRANSFORM_ORIGIN,
   CSS_PROP_COLOR,
   CSS_PROP_BACKGROUND_COLOR,
   CSS_PROP_OPACITY,
@@ -130,8 +140,9 @@ typedef enum css_value_kind {
   CSS_V_TRACKS, /* tracks */
   CSS_V_AREAS,  /* areas */
   CSS_V_LINE,   /* line */
-  CSS_V_ITEMS,  /* items: box-shadow, content */
-  CSS_V_TRANSITION /* transition */
+  CSS_V_ITEMS,  /* items: box-shadow, content, transform */
+  CSS_V_TRANSITION, /* transition */
+  CSS_V_PAIR    /* pair: along x and along y */
 } css_value_kind;
 
 /* Keyword idents shared by length-like properties (css_value.ident). */
@@ -174,6 +185,7 @@ typedef struct css_value {
     const struct style_grid_line *line;
     const struct css_items *items; /* css_effects.h */
     const struct style_transition_list *transition;
+    const struct css_value *pair; /* two */
   };
 } css_value;
 
@@ -219,10 +231,15 @@ int css_parse_length_percent(const css_token *t, css_value *v);
 
 /* A length of any sign, no percentages. */
 int css_parse_length_any(const css_token *t, css_value *v);
+/* A length or percentage of any sign. */
+int css_parse_length_percent_any(const css_token *t, css_value *v);
 
+/* A bit per css_prop. */
+#define CSS_MASK_WORDS 4
 /* Sets the bits of the longhands `name` stands for: a property, a shorthand
- * or "all"; none for other names. (CSS_MASK_WORDS of css_effects.h) */
-void css_property_mask(const char *name, size_t len, uint32_t mask[3]);
+ * or "all"; none for other names. */
+void css_property_mask(const char *name, size_t len,
+                       uint32_t mask[CSS_MASK_WORDS]);
 
 /* Whether `name` is a property or shorthand this parser implements. */
 int css_property_known(const char *name, size_t len);

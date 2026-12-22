@@ -155,7 +155,8 @@ text_status text_prepare(text_system *ts, const text_item *items,
 
 /* Appends glyph commands for the run with its left edge at x and its
  * baseline at `baseline` (physical px). Rasterizes glyphs missing from
- * the atlas; TEXT_ERR_ATLAS_FULL means some were skipped. */
+ * the atlas; TEXT_ERR_ATLAS_FULL means some were skipped (the next
+ * text_prepare then empties the atlas, so draw the frame again). */
 text_status text_draw(text_system *ts, dl_list *list, const char *utf8,
                       size_t len, const text_font *font, int rtl, float x,
                       float baseline, dl_color color);

@@ -31,7 +31,9 @@ typedef struct rvk_texture {
   int initialized;  /* the image has been written once */
 } rvk_texture;
 
-enum { RVK_TEX_GLYPHS = 0, RVK_TEX_IMAGES = 1 };
+/* .. and DL_TEXTURES of their own for images that ask for one */
+enum { RVK_TEX_GLYPHS = 0, RVK_TEX_IMAGES = 1, RVK_TEX_OWN = 2,
+       RVK_TEX_COUNT = RVK_TEX_OWN + DL_TEXTURES };
 
 typedef struct frame_slot {
   VkCommandPool pool;
@@ -39,7 +41,9 @@ typedef struct frame_slot {
   VkSemaphore image_acquired; /* window mode only */
   VkFence in_flight;
   vk_buffer instances; /* this frame's instance data */
-  vk_buffer atlas_staging[2]; /* atlas rows uploaded by this frame */
+  vk_buffer states;    /* and the states it refers to */
+  VkDescriptorSet states_set;
+  vk_buffer atlas_staging[RVK_TEX_COUNT]; /* rows uploaded by this frame */
   VkCommandPool upload_pool; /* atlas uploads: their own submission */
   VkCommandBuffer upload_cmd;
   VkFence upload_done;
@@ -85,11 +89,12 @@ struct render {
   dl_instances pending; /* instances submitted this frame */
 
   /* atlases, one descriptor set: binding 0 the R8 glyph atlas (sampled
-   * 1:1), binding 1 the RGBA image atlas (bilinear) */
-  VkDescriptorSetLayout atlas_set_layout;
+   * 1:1), binding 1 the RGBA image atlas (bilinear), binding 2 the other
+   * textures; and a set per frame slot for its states */
+  VkDescriptorSetLayout atlas_set_layout, states_set_layout;
   VkDescriptorPool atlas_pool;
   VkDescriptorSet atlas_set;
-  rvk_texture tex[2];
+  rvk_texture tex[RVK_TEX_COUNT];
 
   /* frame state */
   frame_slot frames[FRAMES_IN_FLIGHT];

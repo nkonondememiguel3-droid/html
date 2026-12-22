@@ -725,6 +725,259 @@ UT_TEST(bad_transitions_are_refused) {
   UT_ASSERT(!refused("transition: width 1s ease-in .5s, --x 1s, zoom 2s"));
 }
 
+/* The transform of #p as a matrix, its box being 200 x 100. */
+static const float *matrix(const char *css) {
+  static float m[6];
+  char html[512];
+  snprintf(html, sizeof html,
+           "<p id=p style='font-size: 10px; transform: %s'>x", css);
+  setup("", html);
+  style_transform_matrix(cs("p")->transform, 200, 100, m);
+  return m;
+}
+#define MATRIX(m, a, b, c, d, e, f)                                            \
+  do {                                                                         \
+    const float *m_ = (m);                                                     \
+    NEAR(a, m_[0]);                                                            \
+    NEAR(b, m_[1]);                                                            \
+    NEAR(c, m_[2]);                                                            \
+    NEAR(d, m_[3]);                                                            \
+    NEAR(e, m_[4]);                                                            \
+    NEAR(f, m_[5]);                                                            \
+  } while (0)
+
+UT_TEST(transform_functions) {
+  MATRIX(matrix("none"), 1, 0, 0, 1, 0, 0);
+  MATRIX(matrix("translate(10px)"), 1, 0, 0, 1, 10, 0);
+  MATRIX(matrix("translate(-50%, 2em)"), 1, 0, 0, 1, -100, 20);
+  MATRIX(matrix("translate(calc(50% - 10px), 0)"), 1, 0, 0, 1, 90, 0);
+  MATRIX(matrix("translateX(5px) translateY(10%)"), 1, 0, 0, 1, 5, 10);
+  MATRIX(matrix("translate3d(1px, 2px, 3px) translateZ(0)"), 1, 0, 0, 1, 1, 2);
+  MATRIX(matrix("scale(2)"), 2, 0, 0, 2, 0, 0);
+  MATRIX(matrix("scale(2, 50%)"), 2, 0, 0, 0.5f, 0, 0);
+  MATRIX(matrix("scaleY(-1)"), 1, 0, 0, -1, 0, 0);
+  MATRIX(matrix("rotate(90deg)"), 0, 1, -1, 0, 0, 0);
+  MATRIX(matrix("rotate(0.5turn)"), -1, 0, 0, -1, 0, 0);
+  MATRIX(matrix("rotate(100grad)"), 0, 1, -1, 0, 0, 0);
+  MATRIX(matrix("skewX(45deg)"), 1, 0, 1, 1, 0, 0);
+  MATRIX(matrix("matrix(1, 2, 3, 4, 5, 6)"), 1, 2, 3, 4, 5, 6);
+  /* in the order written: moved in the scaled system */
+  MATRIX(matrix("scale(2) translate(10px, 0)"), 2, 0, 0, 2, 20, 0);
+  MATRIX(matrix("translate(10px, 0) scale(2)"), 2, 0, 0, 2, 10, 0);
+  static const char *const bad[] = {
+      "translate()", "translate(1px, 2px, 3px)", "scale(1px)", "rotate(10)",
+      "matrix(1, 2)", "rotate(1deg) none", "5px", "rotateX(3deg)", "blah(1)"};
+  for (size_t i = 0; i < sizeof bad / sizeof bad[0]; ++i) {
+    matrix(bad[i]);
+    UT_ASSERT_MSG(logs[0] != '\0' && cs("p")->transform == NULL, "%s", bad[i]);
+  }
+}
+
+UT_TEST(transform_origins) {
+  static const struct {
+    const char *css;
+    float x, y; /* percent */
+  } good[] = {{"left", 0, 50},        {"top", 50, 0},
+              {"bottom right", 100, 100}, {"right bottom", 100, 100},
+              {"10% 20%", 10, 20},     {"center", 50, 50},
+              {"30%", 30, 50},         {"top left 5px", 0, 0},
+              {"center top", 50, 0},   {"center left", 0, 50}};
+  char html[256];
+  for (size_t i = 0; i < sizeof good / sizeof good[0]; ++i) {
+    snprintf(html, sizeof html, "<p id=p style='transform-origin: %s'>x",
+             good[i].css);
+    setup("", html);
+    UT_ASSERT_EQ_STR("", logs);
+    UT_ASSERT_MSG(cs("p")->transform_origin[0].value == good[i].x &&
+                      cs("p")->transform_origin[1].value == good[i].y,
+                  "%s", good[i].css);
+  }
+  static const char *const bad[] = {"left right", "top top", "top 10%",
+                                    "1px 2px 3%", "1px 2px 3px 4px"};
+  for (size_t i = 0; i < sizeof bad / sizeof bad[0]; ++i) {
+    snprintf(html, sizeof html, "<p id=p style='transform-origin: %s'>x",
+             bad[i]);
+    setup("", html);
+    UT_ASSERT_MSG(logs[0] != '\0', "%s", bad[i]);
+  }
+}
+
+UT_TEST(radii_along_both_axes) {
+  setup("#p { border-radius: 10px 20px / 5px }"
+        "#q { border-top-left-radius: 50% 10px }",
+        "<p id=p>x<p id=q>y");
+  UT_ASSERT_EQ_STR("", logs);
+  NEAR(10, cs("p")->border_radius[STYLE_BOTTOM_RIGHT].value);
+  NEAR(20, cs("p")->border_radius[STYLE_BOTTOM_LEFT].value);
+  NEAR(5, cs("p")->border_radius_y[STYLE_BOTTOM_LEFT].value);
+  NEAR(50, cs("q")->border_radius[0].value);
+  NEAR(10, cs("q")->border_radius_y[0].value);
+}
+
+UT_TEST(transforms_mix) {
+  float m[6];
+  setup("#p { transition: transform 100ms linear }"
+        "#p:hover { transform: translate(50%, 10px) rotate(180deg) }"
+        "#q { transition: all 100ms linear; transform: rotate(0deg) }"
+        "#q:hover { transform: scale(3) }", "<p id=p>x<p id=q>y");
+  at(0);
+  hover("p", 1);
+  hover("q", 1);
+  at(0);
+  uint32_t laid = style_layout_generation(eng);
+  at(50);
+  style_transform_matrix(cs("p")->transform, 200, 100, m);
+  MATRIX(m, 0, 1, -1, 0, 50, 5); /* the angle halfway, not the matrix */
+  style_transform_matrix(cs("q")->transform, 200, 100, m);
+  MATRIX(m, 2, 0, 0, 2, 0, 0);
+  UT_ASSERT_EQ_UINT(laid, style_layout_generation(eng)); /* only painted */
+  at(100);
+  style_transform_matrix(cs("q")->transform, 200, 100, m);
+  MATRIX(m, 3, 0, 0, 3, 0, 0);
+}
+
+UT_TEST(keyframes_play) {
+  setup("@keyframes grow { from { width: 0px } 50% { width: 100px }"
+        "                  to { width: 120px } }"
+        "#p { width: 7px; animation: grow 200ms linear 100ms }",
+        "<p id=p>x");
+  UT_ASSERT_EQ_STR("", logs);
+  NEAR(7, cs("p")->width.value); /* no clock, no animation */
+  dom_mark_dirty(dom_get_by_id(doc, "p"), DOM_DIRTY_STYLE);
+  at(1000);
+  NEAR(7, cs("p")->width.value); /* the delay */
+  UT_ASSERT(style_animating(eng));
+  at(1150);
+  NEAR(50, cs("p")->width.value);
+  at(1200);
+  NEAR(100, cs("p")->width.value);
+  at(1250);
+  NEAR(110, cs("p")->width.value);
+  at(1300);
+  NEAR(7, cs("p")->width.value); /* and back */
+  UT_ASSERT(!style_animating(eng));
+}
+
+UT_TEST(animation_options) {
+  setup("@keyframes a { to { width: 100px } }"
+        "@keyframes b { 0%, 100% { height: 0px } 50% { height: 40px } }"
+        "p { width: 0px }"
+        "#p { animation: a 100ms linear infinite alternate }"
+        "#q { animation: 100ms linear 50ms 2 reverse both a }"
+        "#r { animation-name: a, b; animation-duration: 100ms;"
+        "     animation-timing-function: linear; animation-fill-mode: none,"
+        "     forwards; animation-iteration-count: 1, 1.5 }"
+        "#s { animation: a 100ms steps(2) forwards }",
+        "<p id=p>x<p id=q>y<p id=r>z<p id=s>s");
+  UT_ASSERT_EQ_STR("", logs);
+  at(0);
+  NEAR(100, cs("q")->width.value); /* backwards, from its first step */
+  at(30);
+  NEAR(30, cs("p")->width.value);
+  NEAR(30, cs("r")->width.value);
+  NEAR(24, cs("r")->height.value);
+  NEAR(0, cs("s")->width.value);
+  at(80);
+  NEAR(70, cs("q")->width.value);
+  NEAR(50, cs("s")->width.value);
+  at(130);
+  NEAR(70, cs("p")->width.value); /* on its way back */
+  at(230);
+  NEAR(30, cs("p")->width.value);
+  NEAR(0, cs("r")->width.value);
+  NEAR(40, cs("r")->height.value); /* stays where 1.5 times ends */
+  at(1000);
+  NEAR(0, cs("q")->width.value); /* forwards */
+  NEAR(100, cs("s")->width.value);
+  UT_ASSERT(style_animating(eng)); /* p, for ever */
+}
+
+UT_TEST(animations_pause_and_restart) {
+  setup("@keyframes a { from { width: 0px } to { width: 100px } }"
+        "#p.on { animation: a 100ms linear }"
+        "#p.held { animation-play-state: paused }", "<p id=p class=on>x");
+  dom_node *p = dom_get_by_id(doc, "p");
+  dom_mark_dirty(p, DOM_DIRTY_STYLE);
+  at(0);
+  at(40);
+  dom_add_class(p, "held");
+  at(40);
+  at(5000);
+  NEAR(40, cs("p")->width.value);
+  UT_ASSERT(!style_animating(eng)); /* nothing to wait for */
+  dom_remove_class(p, "held");
+  at(5000);
+  at(5020);
+  NEAR(60, cs("p")->width.value); /* on from there */
+  dom_remove_class(p, "on");
+  at(5030);
+  UT_ASSERT_EQ_INT(STYLE_UNIT_AUTO, cs("p")->width.unit);
+  dom_add_class(p, "on");
+  at(5040);
+  NEAR(0, cs("p")->width.value); /* from the start */
+}
+
+UT_TEST(animations_in_the_cascade) {
+  setup("@keyframes a { from { color: rgb(0,0,0); width: 1em; display: block }"
+        "  to { color: rgb(200,0,0); width: 3em; font-size: 20px;"
+        "       animation-timing-function: linear } }"
+        "@keyframes a2 { from { width: var(--w) } to { width: 0px } }"
+        "@keyframes a2 { from { width: var(--w); opacity: 0.5 !important }"
+        "                to { width: 30px } }"
+        "#o { font-size: 10px; animation: a 100ms linear }"
+        "#o::before { content: 'x'; width: 0px; --w: 10px;"
+        "             animation: a2 100ms linear }"
+        "#q { width: 5px !important; animation: a 100ms linear;"
+        "     transition: width 1s }",
+        "<div id=o><p id=p>x</p></div><p id=q>y");
+  UT_ASSERT_EQ_STR("", logs);
+  dom_mark_dirty(dom_body(doc), DOM_DIRTY_STYLE);
+  at(0);
+  uint32_t laid = style_layout_generation(eng);
+  at(50);
+  NEAR(15, cs("o")->font_size);
+  NEAR((10 + 60) / 2.0f, cs("o")->width.value); /* em of each step's own */
+  UT_ASSERT_EQ_INT(100, cs("p")->color.r); /* passed on */
+  NEAR(15, cs("p")->font_size);
+  UT_ASSERT(style_layout_generation(eng) != laid);
+  NEAR(20, pseudo("o", STYLE_BEFORE)->width.value);
+  NEAR(1, pseudo("o", STYLE_BEFORE)->opacity);
+  NEAR(5, cs("q")->width.value); /* !important wins */
+  at(100);
+  UT_ASSERT(!style_animating(eng));
+  NEAR(10, cs("p")->font_size);
+}
+
+UT_TEST(keyframes_change_with_the_sheet_and_media) {
+  setup("@media (min-width: 700px) { @keyframes a { to { width: 100px } } }"
+        "p { width: 0px; animation: a 100ms linear 1 forwards }",
+        "<p id=p>x");
+  dom_mark_dirty(dom_get_by_id(doc, "p"), DOM_DIRTY_STYLE);
+  at(0);
+  at(100);
+  NEAR(100, cs("p")->width.value);
+  style_set_viewport(eng, 600, 600);
+  at(100);
+  NEAR(0, cs("p")->width.value);
+}
+
+UT_TEST(bad_animations_are_refused) {
+  static const char *const bad[] = {
+      "animation: a 1s 2s 3s", "animation: a b 1s", "animation-duration: -1s",
+      "animation-iteration-count: -1", "animation-direction: sideways",
+      "animation-name: 5px", "animation-fill-mode: both, "};
+  for (size_t i = 0; i < sizeof bad / sizeof bad[0]; ++i) {
+    char css[128];
+    snprintf(css, sizeof css, "p { %s }", bad[i]);
+    setup(css, "<p id=p>x");
+    UT_ASSERT_MSG(logs[0] != '\0', "%s", bad[i]);
+  }
+  setup("@keyframes { to { width: 1px } } @keyframes a { 120% { width: 1px }"
+        " 50%, { width: 2px } to { width: 3px } }", "<p id=p>x");
+  UT_ASSERT(strstr(logs, "@keyframes needs one name") != NULL);
+  UT_ASSERT(strstr(logs, "invalid keyframe selector") != NULL);
+}
+
 int main(void) {
   static const ut_case cases[] = {
       UT_CASE(calc_adds_and_scales),
@@ -763,6 +1016,16 @@ int main(void) {
       UT_CASE(what_cannot_be_mixed_changes_at_once),
       UT_CASE(removed_while_in_transition),
       UT_CASE(bad_transitions_are_refused),
+      UT_CASE(transform_functions),
+      UT_CASE(transform_origins),
+      UT_CASE(radii_along_both_axes),
+      UT_CASE(transforms_mix),
+      UT_CASE(keyframes_play),
+      UT_CASE(animation_options),
+      UT_CASE(animations_pause_and_restart),
+      UT_CASE(animations_in_the_cascade),
+      UT_CASE(keyframes_change_with_the_sheet_and_media),
+      UT_CASE(bad_animations_are_refused),
   };
   ut_set_teardown(teardown);
   return ut_run("css_values", cases, UT_COUNT(cases));

@@ -458,8 +458,9 @@ void render_destroy(render *r) {
     for (int i = 0; i < FRAMES_IN_FLIGHT; ++i) {
       frame_slot *f = &r->frames[i];
       rvk_buffer_destroy(r, &f->instances);
-      rvk_buffer_destroy(r, &f->atlas_staging[0]);
-      rvk_buffer_destroy(r, &f->atlas_staging[1]);
+      rvk_buffer_destroy(r, &f->states);
+      for (int k = 0; k < RVK_TEX_COUNT; ++k)
+        rvk_buffer_destroy(r, &f->atlas_staging[k]);
       vkDestroyFence(r->device, f->in_flight, NULL);
       vkDestroyFence(r->device, f->upload_done, NULL);
       vkDestroyCommandPool(r->device, f->upload_pool, NULL);

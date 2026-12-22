@@ -138,7 +138,7 @@ static void paint_cb(void *ud, const dom_node *el, dl_list *list,
    * size, or the image itself when that is no smaller */
   uint32_t natural = en->img.width > en->img.height ? en->img.width
                                                     : en->img.height;
-  float drawn = ceilf(rect.w > rect.h ? rect.w : rect.h);
+  float drawn = ceilf((rect.w > rect.h ? rect.w : rect.h) * dl_scale(list));
   uint32_t side = 1;
   while ((float)side < drawn && side < natural)
     side *= 2;

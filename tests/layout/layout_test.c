@@ -1682,6 +1682,103 @@ UT_TEST(shadows_are_painted_around_and_inside) {
   UT_ASSERT(inner);
 }
 
+static layout_rect bounds(const char *id) {
+  layout_rect r = {0, 0, 0, 0};
+  UT_ASSERT(layout_bounding_box(lay, dom_get_by_id(doc, id), &r));
+  return r;
+}
+
+UT_TEST(transforms_move_what_is_seen_not_the_layout) {
+  setup("<div id=a></div><div id=b></div>",
+        "div { width: 100px; height: 40px }"
+        "#a { transform: translate(50px, 10px) scale(2) }");
+  ASSERT_RECT(box("a").border_box, 0, 0, 100, 40);
+  ASSERT_RECT(box("b").border_box, 0, 40, 100, 40); /* unmoved */
+  ASSERT_RECT(bounds("a"), 0, -10, 200, 80); /* about its middle */
+  UT_ASSERT(layout_hit_test(lay, 190, 60) == dom_get_by_id(doc, "a"));
+  UT_ASSERT(layout_hit_test(lay, 90, 75) == dom_get_by_id(doc, "b"));
+  UT_ASSERT(layout_hit_test(lay, 90, 45) == dom_get_by_id(doc, "a")); /* on top */
+  float x = 0, y = -10;
+  UT_ASSERT(layout_to_local(lay, dom_get_by_id(doc, "a"), &x, &y));
+  ASSERT_NEAR(0, x);
+  ASSERT_NEAR(0, y);
+}
+
+UT_TEST(turned_boxes_are_hit_where_they_show) {
+  setup("<div id=a><div id=b></div></div>",
+        "#a { width: 100px; height: 20px; transform: rotate(90deg);"
+        "     transform-origin: 0 0; margin-left: 50px }"
+        "#b { width: 10px; height: 20px; margin-left: 90px }");
+  ASSERT_RECT(bounds("a"), 30, 0, 20, 100);
+  ASSERT_RECT(bounds("b"), 30, 90, 20, 10);
+  UT_ASSERT(layout_hit_test(lay, 40, 95) == dom_get_by_id(doc, "b"));
+  UT_ASSERT(layout_hit_test(lay, 40, 50) == dom_get_by_id(doc, "a"));
+  UT_ASSERT(layout_hit_test(lay, 100, 10) == dom_html(doc) ||
+            layout_hit_test(lay, 100, 10) == dom_body(doc));
+}
+
+UT_TEST(transformed_boxes_hold_positioned_ones) {
+  setup("<div id=a><p><i id=f></i><i id=g></i></p></div>",
+        "p { margin: 0 } #a { margin: 30px; width: 200px; height: 100px;"
+        "     border: 5px solid; transform: translate(10px, 0) }"
+        "i { position: absolute; width: 10px; height: 10px; top: 0; right: 0 }"
+        "#f { position: fixed; top: auto; bottom: 0 }");
+  ASSERT_RECT(box("g").border_box, 225, 35, 10, 10);
+  ASSERT_RECT(box("f").border_box, 225, 125, 10, 10); /* fixed, but in #a */
+  ASSERT_RECT(bounds("f"), 235, 125, 10, 10);
+  /* with the page scrolled it goes along */
+  UT_ASSERT(layout_hit_test_viewport(lay, 240, 30, 100) ==
+            dom_get_by_id(doc, "f"));
+}
+
+UT_TEST(transforms_count_for_scrolling_and_clips) {
+  setup("<div id=o><div id=a></div></div><div id=w></div>",
+        "#o { width: 100px; height: 100px; overflow: hidden }"
+        "#a { width: 50px; height: 50px; transform: translateY(200px) }"
+        "#w { width: 10px; height: 10px; transform: translate(900px, 0) }");
+  layout_scroll s;
+  UT_ASSERT(layout_scroll_get(lay, dom_get_by_id(doc, "o"), &s));
+  ASSERT_NEAR(150, s.max_y);
+  ASSERT_NEAR(910, layout_document_width(lay));
+  UT_ASSERT(layout_hit_test(lay, 10, 210) != dom_get_by_id(doc, "a"));
+  UT_ASSERT_EQ_INT(LAYOUT_OK,
+                   layout_scroll_set(lay, dom_get_by_id(doc, "o"), 0, 150));
+  relayout();
+  UT_ASSERT(layout_hit_test(lay, 10, 60) == dom_get_by_id(doc, "a"));
+  UT_ASSERT(layout_hit_test(lay, 10, 40) != dom_get_by_id(doc, "a"));
+}
+
+UT_TEST(transforms_are_painted) {
+  setup("<div id=a>x</div><div id=n>y</div>",
+        "#a { width: 100px; height: 20px; background: red;"
+        "     transform: rotate(90deg) }"
+        "#n { transform: scale(0); background: blue }");
+  dl_list *l;
+  UT_ASSERT_EQ_INT(DL_OK, dl_create(&l));
+  UT_ASSERT_EQ_INT(LAYOUT_OK, layout_paint(lay, l, 10, 2, NULL, NULL));
+  const dl_cmd *c = dl_commands(l);
+  UT_ASSERT_EQ_UINT(3, dl_count(l)); /* and nothing of #n */
+  UT_ASSERT_EQ_INT(DL_CMD_PUSH_TRANSFORM, c[0].type);
+  UT_ASSERT_EQ_INT(DL_CMD_FILL, c[1].type);
+  UT_ASSERT_EQ_INT(DL_CMD_POP_TRANSFORM, c[2].type);
+  /* the middle, (50, 10) scrolled by 10 and doubled, stays */
+  dl_matrix m = c[0].matrix;
+  ASSERT_NEAR(100, m.a * 100 + m.c * 0 + m.e);
+  ASSERT_NEAR(0, m.b * 100 + m.d * 0 + m.f);
+  dl_destroy(l);
+}
+
+UT_TEST(radii_follow_each_side) {
+  setup("<div id=a></div>", "#a { width: 100px; height: 40px;"
+                            "     background: red; border-radius: 50% }");
+  dl_list *l;
+  UT_ASSERT_EQ_INT(DL_OK, dl_create(&l));
+  UT_ASSERT_EQ_INT(LAYOUT_OK, layout_paint(lay, l, 0, 1, NULL, NULL));
+  ASSERT_NEAR(50, dl_commands(l)[0].radii.tl);
+  ASSERT_NEAR(20, dl_commands(l)[0].radii.tl_y);
+  dl_destroy(l);
+}
+
 int main(void) {
   static const ut_case cases[] = {
       UT_CASE(rejects_bad_arguments),
@@ -1773,6 +1870,12 @@ int main(void) {
       UT_CASE(generated_boxes_are_laid_out),
       UT_CASE(generated_boxes_can_be_positioned),
       UT_CASE(shadows_are_painted_around_and_inside),
+      UT_CASE(transforms_move_what_is_seen_not_the_layout),
+      UT_CASE(turned_boxes_are_hit_where_they_show),
+      UT_CASE(transformed_boxes_hold_positioned_ones),
+      UT_CASE(transforms_count_for_scrolling_and_clips),
+      UT_CASE(transforms_are_painted),
+      UT_CASE(radii_follow_each_side),
   };
   ut_set_teardown(teardown);
   return ut_run("layout", cases, UT_COUNT(cases));

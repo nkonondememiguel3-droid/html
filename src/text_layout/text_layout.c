@@ -141,14 +141,33 @@ static void decoration(dl_list *list, const layout_text_run *run, float size,
   dl_fill_rect(list, dl_make_rect(run->x, roundf(y), run->width, t), color);
 }
 
+/* The size to draw glyphs at for a transform that enlarges by s: one of a
+ * few, so that a growing text does not need new ones for every frame. */
+static float glyph_scale(float s) {
+  static const float sizes[] = {1, 1.25f, 1.5f, 2, 3, 4, 6, 8};
+  size_t i = 0;
+  while (i + 1 < sizeof sizes / sizeof sizes[0] && sizes[i] < s * 0.999f)
+    ++i;
+  return sizes[i];
+}
+
 void text_layout_paint(dl_list *list, const layout_text_run *run,
                        dl_color color, void *ud) {
   text_layout *tl = ud;
   const style_computed *cs = run->style;
   text_font f = text_layout_font(cs, tl->scale);
   if (run->len > 0) {
-    text_status st = text_draw(tl->ts, list, run->text, run->len, &f,
-                               run->level & 1, run->x, run->baseline, color);
+    /* enlarged by a transform: larger glyphs, scaled back down to fit */
+    float k = glyph_scale(dl_scale(list));
+    dl_matrix down = {1 / k, 0, 0, 1 / k, 0, 0};
+    text_font g = text_layout_font(cs, tl->scale * k);
+    if (k > 1)
+      dl_push_transform(list, down);
+    text_status st = text_draw(tl->ts, list, run->text, run->len, &g,
+                               run->level & 1, run->x * k, run->baseline * k,
+                               color);
+    if (k > 1)
+      dl_pop_transform(list);
     if (st != TEXT_OK && tl->status == TEXT_OK)
       tl->status = st;
   }

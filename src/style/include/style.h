@@ -14,8 +14,8 @@
  * sRGB with straight alpha.
  *
  * Not supported yet (declarations are ignored and reported): pseudo-
- * elements, at-rules other than @media, transforms, shadows, gradients,
- * background images.
+ * elements other than ::before and ::after, at-rules other than @media and
+ * @keyframes, 3D transforms, gradients, background images.
  */
 #ifndef STYLE_H
 #define STYLE_H
@@ -190,6 +190,27 @@ typedef struct style_shadows {
   uint32_t n;
 } style_shadows;
 
+/* One function of `transform`. */
+typedef enum { STYLE_TRANSFORM_TRANSLATE = 0, /* v: x, y in px, then in % */
+               STYLE_TRANSFORM_SCALE,         /* v: x, y */
+               STYLE_TRANSFORM_ROTATE,        /* v: degrees, clockwise */
+               STYLE_TRANSFORM_SKEW,          /* v: x, y in degrees */
+               STYLE_TRANSFORM_MATRIX         /* v: a b c d e f */
+} style_transform_kind;
+typedef struct style_transform_fn {
+  uint8_t kind; /* style_transform_kind */
+  float v[6];
+} style_transform_fn;
+typedef struct style_transform {
+  const style_transform_fn *items;
+  uint32_t n;
+} style_transform;
+
+/* All of its functions as one matrix a b c d e f, for a border box of
+ * width x height px, about the point (0, 0). NULL: none, the identity. */
+void style_transform_matrix(const style_transform *transform, float width,
+                            float height, float out[6]);
+
 typedef struct style_transition_list style_transition_list;
 
 typedef struct style_computed {
@@ -203,7 +224,8 @@ typedef struct style_computed {
   float border_width[4];                        /* px; 0 if style is none */
   uint8_t border_style[4];
   style_color border_color[4];
-  style_length border_radius[4]; /* STYLE_TOP_LEFT.. */
+  style_length border_radius[4];   /* STYLE_TOP_LEFT..: along x, */
+  style_length border_radius_y[4]; /* and along y */
   int z_index;
   uint8_t z_index_auto;
 
@@ -228,6 +250,8 @@ typedef struct style_computed {
   float opacity;
   uint8_t cursor;
   const style_shadows *box_shadow; /* NULL: none */
+  const style_transform *transform; /* NULL: none */
+  style_length transform_origin[2]; /* in the border box: x, y */
 
   /* the text ::before or ::after shows; NULL on elements */
   const char *content;
@@ -235,6 +259,9 @@ typedef struct style_computed {
   /* how changes of this style take place (see style_set_time) */
   const style_transition_list *transition_property, *transition_duration,
       *transition_timing, *transition_delay;
+  /* animation-name, -duration, -timing-function, -delay, -iteration-count,
+   * -direction, -fill-mode, -play-state */
+  const style_transition_list *animation[8];
 
   /* text */
   const char *font_family; /* comma-separated, never NULL, engine-owned */
@@ -312,8 +339,9 @@ const style_computed *style_get_pseudo(const style_engine *engine,
                                        const dom_node *element,
                                        style_pseudo which);
 
-/* Transitions need to know the time: until this is called, every change
- * takes effect at once. `ms` counts from any fixed point. While
+/* Transitions and animations need to know the time: until this is called,
+ * every change takes effect at once and no animation runs. `ms` counts from
+ * any fixed point. While
  * style_animating says that some are running, call this and style_compute
  * for each frame; styles then hold the values in between. */
 void style_set_time(style_engine *engine, double ms);

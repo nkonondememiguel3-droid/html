@@ -137,6 +137,7 @@ typedef struct box {
   size_t text_len;
   const char *marker; /* outside list marker text */
   float ax, ay, opacity;
+  uint32_t space; /* what ax, ay are in: index in spaces */
   layout_rect clip, cclip; /* clip from ancestors / for contents */
   uint8_t has_cclip;
   /* scrolling: own offset (scroll containers), shift of this box from
@@ -157,7 +158,20 @@ typedef struct box {
 
 /* --- paint list --------------------------------------------------------- */
 
-enum { P_BOX, P_FRAG, P_TEXT, P_PUSH, P_POP, P_THUMB, P_REPLACED };
+enum { P_BOX, P_FRAG, P_TEXT, P_PUSH, P_POP, P_THUMB, P_REPLACED, P_ENTER,
+       P_LEAVE };
+
+/* The coordinates that a transformed element and everything in it are laid
+ * out in. Space 0 is the document's own. */
+typedef struct xspace {
+  dl_matrix own;     /* to the space around it */
+  dl_matrix m, inv;  /* to the document's, and back */
+  uint32_t outer;
+  uint8_t flat;      /* nothing can be seen in it: no way back */
+  uint8_t has_clip;  /* in the space around it, by the element's ancestors */
+  uint8_t clipped;   /* so is it or one further out */
+  layout_rect clip;
+} xspace;
 
 typedef struct scroll_rec {
   const dom_node *node;
@@ -166,6 +180,7 @@ typedef struct scroll_rec {
 
 typedef struct pitem {
   uint8_t type, fixed, first, last, has_clip, rtl;
+  uint32_t space;
   const box *b;
   layout_rect r;
   layout_rect clip;
@@ -190,6 +205,9 @@ struct layout_engine {
   size_t nbox;
   box *root;
   box *icb_abs;
+  box *fixed_cb; /* building: what position: fixed is in; NULL: viewport */
+  xspace *spaces;
+  size_t nspaces, cap_spaces;
 
   float vw, vh;
   int laid_out;
@@ -420,6 +438,16 @@ static int positioned(const box *b) {
   return b->cs->position != STYLE_POSITION_STATIC && b->kind != K_TEXT &&
          b->kind != K_INLINE;
 }
+
+static int transformed(const box *b) {
+  return b->cs->transform != NULL && b->kind != K_TEXT && b->kind != K_INLINE;
+}
+
+/* Absolutely positioned boxes inside hang on it. */
+static int holds_abs(const box *b) { return positioned(b) || transformed(b); }
+
+/* Painted as one, in the order of z-index. */
+static int stacked(const box *b) { return positioned(b) || transformed(b); }
 
 static int bfc_root(const layout_engine *e, const box *b) {
   return b->kind == K_FLEX || b->kind == K_GRID || b->atomic || b->is_abs || b->flex_item ||
@@ -761,7 +789,7 @@ static const style_computed *anon_style(layout_engine *e,
     s->inset[i] = autol;
     s->border_width[i] = 0;
     s->border_style[i] = STYLE_BORDER_NONE;
-    s->border_radius[i] = zero;
+    s->border_radius[i] = s->border_radius_y[i] = zero;
   }
   s->z_index_auto = 1;
   s->z_index = 0;
@@ -776,6 +804,7 @@ static const style_computed *anon_style(layout_engine *e,
   s->background_color = clear;
   s->opacity = 1;
   s->box_shadow = NULL;
+  s->transform = NULL;
   return s;
 }
 
@@ -903,7 +932,9 @@ static void build_pseudo(layout_engine *e, box *p, const dom_node *el,
 
 static void build_children(layout_engine *e, box *p, dom_node *el,
                            box *pos_anc) {
-  box *anc = positioned(p) ? p : pos_anc;
+  box *anc = holds_abs(p) ? p : pos_anc, *fixed_cb = e->fixed_cb;
+  if (transformed(p))
+    e->fixed_cb = p;
   build_pseudo(e, p, el, anc, STYLE_BEFORE);
   for (dom_node *c = dom_first_child(el); c != NULL && !e->nomem;
        c = dom_next_sibling(c)) {
@@ -926,6 +957,7 @@ static void build_children(layout_engine *e, box *p, dom_node *el,
     }
   }
   build_pseudo(e, p, el, anc, STYLE_AFTER);
+  e->fixed_cb = fixed_cb;
   fixup(e, p);
 }
 
@@ -997,7 +1029,7 @@ static box *make_box(layout_engine *e, dom_node *el, const style_computed *cs,
     b->atomic = 0;
     if (b->kind == K_INLINE)
       b->kind = K_BLOCK;
-    b->cb = cs->position == STYLE_POSITION_FIXED ? NULL : pos_anc;
+    b->cb = cs->position == STYLE_POSITION_FIXED ? e->fixed_cb : pos_anc;
     box **list = b->cb ? &b->cb->abs_list : &e->icb_abs;
     b->abs_next = *list;
     *list = b;
@@ -3594,7 +3626,7 @@ static void lay_box(layout_engine *e, box *b, float cbw, float cbh,
     }
     b->mt = mc_of(b->m[T]);
     b->mb = mc_of(b->m[B]);
-    if (positioned(b))
+    if (holds_abs(b))
       for (box *a = b->abs_list; a; a = a->abs_next)
         layout_abs(e, a);
     return;
@@ -3673,7 +3705,7 @@ static void lay_box(layout_engine *e, box *b, float cbw, float cbh,
     b->through = 0;
 
   /* abspos boxes for which this is the containing block */
-  if (positioned(b))
+  if (holds_abs(b))
     for (box *a = b->abs_list; a; a = a->abs_next)
       layout_abs(e, a);
 }
@@ -3730,6 +3762,84 @@ static scroll_rec *scroll_find(const layout_engine *e, const dom_node *n) {
 }
 
 static void finalize(layout_engine *e, box *b, box *parent);
+
+/* The matrix the other way round; 0 if there is none. */
+static int invert(dl_matrix m, dl_matrix *out) {
+  float det = m.a * m.d - m.b * m.c;
+  if (!(det > 1e-9f || det < -1e-9f))
+    return 0;
+  dl_matrix i = {m.d / det, -m.b / det, -m.c / det, m.a / det, 0, 0};
+  i.e = -(i.a * m.e + i.c * m.f);
+  i.f = -(i.b * m.e + i.d * m.f);
+  *out = i;
+  return 1;
+}
+
+static void through(dl_matrix m, float x, float y, float *ox, float *oy) {
+  *ox = m.a * x + m.c * y + m.e;
+  *oy = m.b * x + m.d * y + m.f;
+}
+
+/* The upright rectangle around a transformed one. */
+static layout_rect rect_through(dl_matrix m, layout_rect r) {
+  float x0 = INF, y0 = INF, x1 = -INF, y1 = -INF;
+  for (int i = 0; i < 4; ++i) {
+    float x, y;
+    through(m, i & 1 ? r.x + r.w : r.x, i & 2 ? r.y + r.h : r.y, &x, &y);
+    x0 = minf(x0, x);
+    x1 = maxf(x1, x);
+    y0 = minf(y0, y);
+    y1 = maxf(y1, y);
+  }
+  layout_rect o = {x0, y0, x1 - x0, y1 - y0};
+  return o;
+}
+
+/* A rectangle of space `from` as it is in space `to`. */
+static layout_rect rect_between(const layout_engine *e, layout_rect r,
+                                uint32_t from, uint32_t to) {
+  if (from == to)
+    return r;
+  return rect_through(dl_matrix_mul(e->spaces[to].inv, e->spaces[from].m), r);
+}
+
+static xspace *add_space(layout_engine *e) {
+  if (!grow((void **)&e->spaces, &e->cap_spaces, e->nspaces + 1,
+            sizeof *e->spaces)) {
+    e->nomem = 1;
+    return NULL;
+  }
+  xspace *s = &e->spaces[e->nspaces++];
+  memset(s, 0, sizeof *s);
+  s->own.a = s->own.d = 1;
+  s->m = s->inv = s->own;
+  return s;
+}
+
+/* Gives a transformed box, whose place is known, a space of its own. */
+static void enter_space(layout_engine *e, box *b) {
+  xspace *s = add_space(e);
+  if (s == NULL)
+    return;
+  const xspace *outer = &e->spaces[b->space];
+  float t[6];
+  style_transform_matrix(b->cs->transform, b->w, b->h, t);
+  /* about the origin, which is given from the box's corner */
+  float ox = b->ax + style_length_px(b->cs->transform_origin[0], b->w);
+  float oy = b->ay + style_length_px(b->cs->transform_origin[1], b->h);
+  dl_matrix own = {t[0], t[1], t[2], t[3], t[4], t[5]};
+  own.e += ox - (own.a * ox + own.c * oy);
+  own.f += oy - (own.b * ox + own.d * oy);
+  s->own = own;
+  s->m = dl_matrix_mul(outer->m, own);
+  s->flat = (uint8_t)(outer->flat || !invert(s->m, &s->inv));
+  s->outer = b->space;
+  s->has_clip = b->has_clip;
+  s->clip = b->clip;
+  s->clipped = outer->clipped || b->has_clip;
+  b->space = (uint32_t)(e->nspaces - 1);
+  b->has_clip = 0;
+}
 
 /* After a scroll container's contents are placed: its range from their
  * unscrolled extent; if the offset had to be clamped, place them again. */
@@ -3811,11 +3921,15 @@ static void finalize(layout_engine *e, box *b, box *parent) {
       b->ay -= v;
   }
   b->opacity = (parent ? parent->opacity : 1) * b->cs->opacity;
-  b->in_fixed = (uint8_t)((parent && parent->in_fixed) ||
-                          b->cs->position == STYLE_POSITION_FIXED);
+  b->in_fixed =
+      (uint8_t)((parent && parent->in_fixed) ||
+                (b->cs->position == STYLE_POSITION_FIXED && b->cb == NULL));
+  b->space = parent ? parent->space : 0;
   b->has_clip = parent ? parent->has_cclip : 0;
   if (b->has_clip)
     b->clip = parent->cclip;
+  if (transformed(b))
+    enter_space(e, b);
   b->clips = b->kind != K_TEXT && b->kind != K_INLINE &&
              (b->cs->overflow_x != STYLE_OVERFLOW_VISIBLE ||
               b->cs->overflow_y != STYLE_OVERFLOW_VISIBLE);
@@ -3829,17 +3943,20 @@ static void finalize(layout_engine *e, box *b, box *parent) {
       b->cclip = pr;
     b->has_cclip = 1;
   }
-  if (!b->has_clip && b->kind != K_TEXT) {
-    e->doc_w = maxf(e->doc_w, b->ax + b->w);
-    e->doc_h = maxf(e->doc_h, b->ay + b->h);
+  layout_rect all = {b->ax, b->ay, b->w, b->h};
+  if (!b->has_clip && b->kind != K_TEXT && !e->spaces[b->space].clipped) {
+    layout_rect r = rect_between(e, all, b->space, 0);
+    e->doc_w = maxf(e->doc_w, r.x + r.w);
+    e->doc_h = maxf(e->doc_h, r.y + r.h);
   }
   /* this box's unscrolled extent counts for its scroll container */
   box *outer = e->cur_scroller;
   if (outer != NULL && b->kind != K_TEXT && !b->in_fixed) {
-    float rx0 = b->ax + outer->scx - (outer->ax + outer->bd[L]);
-    float ry0 = b->ay + outer->scy - (outer->ay + outer->bd[T]);
-    outer->ext_x = maxf(outer->ext_x, rx0 + b->w + b->m[R]);
-    outer->ext_y = maxf(outer->ext_y, ry0 + b->h + b->m[B]);
+    layout_rect r = rect_between(e, all, b->space, outer->space);
+    float rx0 = r.x + outer->scx - (outer->ax + outer->bd[L]);
+    float ry0 = r.y + outer->scy - (outer->ay + outer->bd[T]);
+    outer->ext_x = maxf(outer->ext_x, rx0 + r.w + b->m[R]);
+    outer->ext_y = maxf(outer->ext_y, ry0 + r.h + b->m[B]);
   }
   b->scrolls = b->clips && b->node != NULL;
   b->scx = b->scy = 0;
@@ -3872,25 +3989,47 @@ static pitem *pi_push(layout_engine *e, int type, const box *b) {
   p->type = (uint8_t)type;
   p->b = b;
   p->fixed = b ? b->in_fixed : 0;
+  p->space = b ? b->space : 0;
   return p;
 }
 
+/* The corners of a w x h border box: percentages along x are of its width,
+ * along y of its height. */
 static dl_radii box_radii(const box *b, float w, float h) {
-  float r[4];
-  float base = minf(w, h);
+  float x[4], y[4];
   for (int i = 0; i < 4; ++i) {
-    style_length l = b->cs->border_radius[i];
-    r[i] = maxf(0, style_length_px(l, base));
+    x[i] = maxf(0, style_length_px(b->cs->border_radius[i], w));
+    y[i] = maxf(0, style_length_px(b->cs->border_radius_y[i], h));
   }
   /* scale down so adjacent radii fit each side */
   float f = 1;
-  float sides[4] = {r[0] + r[1], r[3] + r[2], r[0] + r[3], r[1] + r[2]};
+  float sides[4] = {x[0] + x[1], x[3] + x[2], y[0] + y[3], y[1] + y[2]};
   float lens[4] = {w, w, h, h};
   for (int i = 0; i < 4; ++i)
     if (sides[i] > lens[i] && sides[i] > 0)
       f = minf(f, lens[i] / sides[i]);
-  dl_radii d = {r[0] * f, r[1] * f, r[2] * f, r[3] * f};
+  dl_radii d = {x[0] * f, x[1] * f, x[2] * f, x[3] * f,
+                y[0] * f, y[1] * f, y[2] * f, y[3] * f};
   return d;
+}
+
+/* The corners of what is inside: `in` less on each side. */
+static dl_radii inner_radii(dl_radii o, const float in[4]) {
+  dl_radii d = {maxf(0, o.tl - in[L]),   maxf(0, o.tr - in[R]),
+                maxf(0, o.br - in[R]),   maxf(0, o.bl - in[L]),
+                maxf(0, o.tl_y - in[T]), maxf(0, o.tr_y - in[T]),
+                maxf(0, o.br_y - in[B]), maxf(0, o.bl_y - in[B])};
+  return d;
+}
+
+static dl_radii scaled_radii(dl_radii r, float s) {
+  dl_radii d = {r.tl * s,   r.tr * s,   r.br * s,   r.bl * s,
+                r.tl_y * s, r.tr_y * s, r.br_y * s, r.bl_y * s};
+  return d;
+}
+
+static int any_round(dl_radii r) {
+  return r.tl > 0 || r.tr > 0 || r.br > 0 || r.bl > 0;
 }
 
 static int visible(const box *b) {
@@ -4000,7 +4139,7 @@ static void paint_ifc(layout_engine *e, box *b) {
         continue;
       push_run(e, b, r->b, r->b->text + r->start, r->len, ox + r->x,
                oy + r->baseline, r->w, r->ascent, r->descent, r->level);
-    } else if (!positioned(s->b)) {
+    } else if (!stacked(s->b)) {
       paint_context(e, s->b);
     }
   }
@@ -4041,28 +4180,28 @@ static void emit_scrollbars(layout_engine *e, const box *b) {
   }
 }
 
+/* Clips to b's padding box from here on. */
+static void push_own_clip(layout_engine *e, const box *b) {
+  pitem *p = pi_push(e, P_PUSH, b);
+  if (p != NULL) {
+    p->r = padding_rect(b);
+    p->radii = inner_radii(box_radii(b, b->w, b->h), b->bd);
+  }
+}
+
 static void paint_flow(layout_engine *e, box *b) {
   if (b->inline_kids) {
     paint_ifc(e, b);
     return;
   }
   for (box *c = b->first; c && !e->nomem; c = c->next) {
-    if (c->is_abs || positioned(c) || c->kind == K_TEXT ||
+    if (c->is_abs || stacked(c) || c->kind == K_TEXT ||
         c->kind == K_INLINE)
       continue;
     emit_box(e, c);
     emit_marker(e, c);
-    if (c->clips) {
-      pitem *p = pi_push(e, P_PUSH, c);
-      if (p != NULL) {
-        p->r = padding_rect(c);
-        dl_radii o = box_radii(c, c->w, c->h);
-        p->radii.tl = maxf(0, o.tl - maxf(c->bd[T], c->bd[L]));
-        p->radii.tr = maxf(0, o.tr - maxf(c->bd[T], c->bd[R]));
-        p->radii.br = maxf(0, o.br - maxf(c->bd[B], c->bd[R]));
-        p->radii.bl = maxf(0, o.bl - maxf(c->bd[B], c->bd[L]));
-      }
-    }
+    if (c->clips)
+      push_own_clip(e, c);
     paint_flow(e, c);
     if (c->clips) {
       emit_scrollbars(e, c);
@@ -4071,14 +4210,14 @@ static void paint_flow(layout_engine *e, box *b) {
   }
 }
 
-/* Positioned descendants that belong to b's stacking context, in tree
+/* Positioned and transformed descendants that belong to b's stacking context, in tree
  * order. Atomic inlines collect their own. */
 static void collect_positioned(layout_engine *e, box *b, box ***out,
                                size_t *n, size_t *cap) {
   for (box *c = b->first; c && !e->nomem; c = c->next) {
     if (c->kind == K_TEXT)
       continue;
-    if (positioned(c)) {
+    if (stacked(c)) {
       if (!grow((void **)out, cap, *n + 1, sizeof **out)) {
         e->nomem = 1;
         return;
@@ -4093,19 +4232,22 @@ static void collect_positioned(layout_engine *e, box *b, box ***out,
 static int zof(const box *b) { return b->cs->z_index_auto ? 0 : b->cs->z_index; }
 
 static void paint_context(layout_engine *e, box *b) {
-  int outer_clip = positioned(b) && b->has_clip;
+  int moved = transformed(b);
+  const xspace *s = &e->spaces[b->space];
+  if (moved && s->flat)
+    return;
+  int outer_clip = moved ? s->has_clip : positioned(b) && b->has_clip;
   if (outer_clip) {
     pitem *p = pi_push(e, P_PUSH, b);
     if (p != NULL)
-      p->r = b->clip;
+      p->r = moved ? s->clip : b->clip;
   }
+  if (moved)
+    pi_push(e, P_ENTER, b);
   emit_box(e, b);
   emit_marker(e, b);
-  if (b->clips) {
-    pitem *p = pi_push(e, P_PUSH, b);
-    if (p != NULL)
-      p->r = padding_rect(b);
-  }
+  if (b->clips)
+    push_own_clip(e, b);
   box **pos = NULL;
   size_t np = 0, cap = 0;
   collect_positioned(e, b, &pos, &np, &cap);
@@ -4130,8 +4272,22 @@ static void paint_context(layout_engine *e, box *b) {
     emit_scrollbars(e, b);
     pi_push(e, P_POP, b);
   }
+  if (moved)
+    pi_push(e, P_LEAVE, b);
   if (outer_clip)
     pi_push(e, P_POP, b);
+}
+
+/* Places the boxes and lists what to paint. */
+static void place_all(layout_engine *e) {
+  box *r = e->root;
+  e->nruns = e->nitems = e->nspaces = 0;
+  if (add_space(e) == NULL)
+    return;
+  finalize(e, r, NULL);
+  e->doc_h = maxf(e->doc_h, r->ay + r->h + r->m[B]);
+  if (!e->nomem)
+    paint_context(e, r);
 }
 
 /* --- public API --------------------------------------------------------- */
@@ -4174,6 +4330,7 @@ void layout_destroy(layout_engine *e) {
   mcache_destroy(e->mcache);
   ui_mem_free(e->runs);
   ui_mem_free(e->items);
+  ui_mem_free(e->spaces);
   ui_mem_free(e->scratch);
   ui_mem_free(e->ptext);
   ui_mem_free(e->vx);
@@ -4266,14 +4423,10 @@ layout_status layout_run(layout_engine *e, float vw, float vh, int force,
      * and list what to paint again, no reflow */
     e->style_gen = gen;
     e->scroll_dirty = 0;
-    e->nruns = e->nitems = 0;
     e->doc_w = vw;
     e->doc_h = 0;
     e->cur_scroller = NULL;
-    box *r = e->root;
-    finalize(e, r, NULL);
-    e->doc_h = maxf(e->doc_h, r->ay + r->h + r->m[B]);
-    paint_context(e, r);
+    place_all(e);
     if (e->nomem) {
       e->nruns = e->nitems = 0;
       e->laid_out = 0;
@@ -4292,7 +4445,7 @@ layout_status layout_run(layout_engine *e, float vw, float vh, int force,
   e->nbox = 0;
   e->nomem = 0;
   e->root = NULL;
-  e->icb_abs = NULL;
+  e->icb_abs = e->fixed_cb = NULL;
   e->nruns = e->nitems = 0;
   e->vw = vw;
   e->vh = vh;
@@ -4312,9 +4465,7 @@ layout_status layout_run(layout_engine *e, float vw, float vh, int force,
     r->y = r->m[T];
     for (box *a = e->icb_abs; a; a = a->abs_next)
       layout_abs(e, a);
-    finalize(e, r, NULL);
-    e->doc_h = maxf(e->doc_h, r->ay + r->h + r->m[B]);
-    paint_context(e, r);
+    place_all(e);
   }
   if (e->nomem) {
     e->nruns = e->nitems = 0;
@@ -4348,6 +4499,24 @@ int layout_box(const layout_engine *e, const dom_node *el,
     out->border[i] = b->bd[i];
     out->padding[i] = b->pd[i];
   }
+  return 1;
+}
+
+int layout_bounding_box(const layout_engine *e, const dom_node *el,
+                        layout_rect *out) {
+  layout_box_info bi;
+  if (out == NULL || !layout_box(e, el, &bi))
+    return 0;
+  *out = rect_between(e, bi.border_box, box_of(e, el)->space, 0);
+  return 1;
+}
+
+int layout_to_local(const layout_engine *e, const dom_node *el, float *x,
+                    float *y) {
+  const box *b = box_of(e, el);
+  if (b == NULL || x == NULL || y == NULL || e->spaces[b->space].flat)
+    return 0;
+  through(e->spaces[b->space].inv, *x, *y, x, y);
   return 1;
 }
 
@@ -4397,6 +4566,22 @@ static int contains(layout_rect r, float x, float y) {
   return x >= r.x && y >= r.y && x < r.x + r.w && y < r.y + r.h;
 }
 
+/* Is a point of the document within an item, as far as it is shown? */
+static int hits(const layout_engine *e, const pitem *p, float dx, float dy) {
+  const xspace *s = &e->spaces[p->space];
+  float x, y;
+  through(s->inv, dx, dy, &x, &y);
+  if (!contains(p->r, x, y) || (p->has_clip && !contains(p->clip, x, y)))
+    return 0;
+  for (uint32_t i = p->space; i != 0; i = s->outer) {
+    s = &e->spaces[i];
+    through(e->spaces[s->outer].inv, dx, dy, &x, &y);
+    if (s->has_clip && !contains(s->clip, x, y))
+      return 0;
+  }
+  return 1;
+}
+
 dom_node *layout_hit_test(const layout_engine *e, float x, float y) {
   return layout_hit_test_viewport(e, x, y, 0);
 }
@@ -4408,10 +4593,10 @@ dom_node *layout_hit_test_viewport(const layout_engine *e, float x, float vy,
   float y = vy + scroll_y;
   for (size_t i = e->nitems; i-- > 0;) {
     const pitem *p = &e->items[i];
-    if (p->type == P_PUSH || p->type == P_POP)
+    if (p->type == P_PUSH || p->type == P_POP || p->type == P_ENTER ||
+        p->type == P_LEAVE)
       continue;
-    float py = p->fixed ? vy : y;
-    if (!contains(p->r, x, py) || (p->has_clip && !contains(p->clip, x, py)))
+    if (!hits(e, p, x, p->fixed ? vy : y))
       continue;
     for (const box *b = p->b; b; b = b->parent)
       if (b->node != NULL && dom_type(b->node) == DOM_NODE_ELEMENT)
@@ -4488,13 +4673,22 @@ layout_status layout_paint(const layout_engine *e, dl_list *list,
                  p->r.h * scale};
     switch (p->type) {
     case P_PUSH: {
-      dl_radii rr = {p->radii.tl * scale, p->radii.tr * scale,
-                     p->radii.br * scale, p->radii.bl * scale};
-      dl_push_clip(list, r, rr);
+      dl_push_clip(list, r, scaled_radii(p->radii, scale));
       break;
     }
     case P_POP:
       dl_pop_clip(list);
+      break;
+    case P_ENTER: {
+      /* the same in the list's coordinates, scrolled and scaled */
+      dl_matrix m = e->spaces[p->space].own;
+      m.e = (m.e + m.c * sy) * scale;
+      m.f = (m.f + m.d * sy - sy) * scale;
+      dl_push_transform(list, m);
+      break;
+    }
+    case P_LEAVE:
+      dl_pop_transform(list);
       break;
     case P_TEXT:
       if (paint_text != NULL) {
@@ -4512,13 +4706,11 @@ layout_status layout_paint(const layout_engine *e, dl_list *list,
     case P_REPLACED: {
       /* the inner radii: the outer ones less the borders and padding */
       const box *b = p->b;
-      dl_radii o = box_radii(b, b->w, b->h);
-      float dx0 = b->bd[L] + b->pd[L], dx1 = b->bd[R] + b->pd[R];
-      float dy0 = b->bd[T] + b->pd[T], dy1 = b->bd[B] + b->pd[B];
-      dl_radii in = {maxf(0, o.tl - minf(dx0, dy0)) * scale,
-                     maxf(0, o.tr - minf(dx1, dy0)) * scale,
-                     maxf(0, o.br - minf(dx1, dy1)) * scale,
-                     maxf(0, o.bl - minf(dx0, dy1)) * scale};
+      float edge[4];
+      for (int s = 0; s < 4; ++s)
+        edge[s] = b->bd[s] + b->pd[s];
+      dl_radii in =
+          scaled_radii(inner_radii(box_radii(b, b->w, b->h), edge), scale);
       if (r.w > 0 && r.h > 0 && b->opacity > 0)
         e->repl.paint(e->repl.userdata, b->node, list, r, in, b->opacity);
       break;
@@ -4534,18 +4726,13 @@ layout_status layout_paint(const layout_engine *e, dl_list *list,
       const style_computed *cs = b->cs;
       if (r.w <= 0 || r.h <= 0)
         break;
-      dl_radii rad = {0, 0, 0, 0};
-      if (p->type == P_BOX) {
-        rad = box_radii(b, p->r.w, p->r.h);
-        rad.tl *= scale;
-        rad.tr *= scale;
-        rad.br *= scale;
-        rad.bl *= scale;
-      }
+      dl_radii rad = {0};
+      if (p->type == P_BOX)
+        rad = scaled_radii(box_radii(b, p->r.w, p->r.h), scale);
       paint_shadows(b, 0, list, r, rad, scale);
       dl_color bg = with_opacity(cs->background_color, b->opacity);
       if (bg.a > 0 && b != canvas) {
-        if (rad.tl > 0 || rad.tr > 0 || rad.br > 0 || rad.bl > 0)
+        if (any_round(rad))
           dl_fill_rounded_rect(list, r, rad, bg);
         else
           dl_fill_rect(list, r, bg);
@@ -4554,11 +4741,10 @@ layout_status layout_paint(const layout_engine *e, dl_list *list,
         dl_rect in = {r.x + b->bd[L] * scale, r.y + b->bd[T] * scale,
                       maxf(0, r.w - (b->bd[L] + b->bd[R]) * scale),
                       maxf(0, r.h - (b->bd[T] + b->bd[B]) * scale)};
-        dl_radii ir = {maxf(0, rad.tl - maxf(b->bd[T], b->bd[L]) * scale),
-                       maxf(0, rad.tr - maxf(b->bd[T], b->bd[R]) * scale),
-                       maxf(0, rad.br - maxf(b->bd[B], b->bd[R]) * scale),
-                       maxf(0, rad.bl - maxf(b->bd[B], b->bd[L]) * scale)};
-        paint_shadows(b, 1, list, in, ir, scale);
+        float edge[4];
+        for (int s = 0; s < 4; ++s)
+          edge[s] = b->bd[s] * scale;
+        paint_shadows(b, 1, list, in, inner_radii(rad, edge), scale);
       }
       float w[4];
       for (int s = 0; s < 4; ++s)

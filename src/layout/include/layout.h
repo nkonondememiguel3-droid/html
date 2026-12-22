@@ -4,9 +4,12 @@
  *
  * Supported: block flow with margin collapsing, inline formatting with
  * line breaking and white-space modes, inline-block, flexbox (direction,
- * wrap, grow/shrink, basis, alignment, gaps, order, auto margins),
- * relative/absolute/fixed positioning, overflow clipping, list markers.
- * Coordinates are CSS pixels from the top-left of the document.
+ * wrap, grow/shrink, basis, alignment, gaps, order, auto margins), grid,
+ * relative/absolute/fixed positioning, overflow clipping, list markers,
+ * transforms.
+ * Coordinates are CSS pixels from the top-left of the document. As in
+ * CSS, boxes are laid out as if there were no transforms; those apply to
+ * the painted result, to hit tests and to how far one can scroll.
  *
  * Text is measured through a callback so the text module (or a test) can
  * supply real font metrics; without one, a fixed-advance approximation
@@ -135,6 +138,16 @@ layout_status layout_run(layout_engine *engine, float viewport_w,
  * lines this is the union of its fragments. */
 int layout_box(const layout_engine *engine, const dom_node *element,
                layout_box_info *out);
+
+/* Where the border box shows in the document, transforms included: the
+ * upright rectangle around it. 0 as for layout_box. */
+int layout_bounding_box(const layout_engine *engine, const dom_node *element,
+                        layout_rect *out);
+/* Turns a point of the document as seen (*x, *y) into the coordinates that
+ * layout_box gives for `element`: undoes the transforms on it and around
+ * it. 0 if it has no box or is scaled down to nothing. */
+int layout_to_local(const layout_engine *engine, const dom_node *element,
+                    float *x, float *y);
 
 /* The document's scrollable size: the union of the root's box and all
  * boxes that are not clipped. */

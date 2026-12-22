@@ -1,11 +1,12 @@
 /*
- * vk_atlas.c - the two atlases, in one descriptor set: binding 0 is the
+ * vk_atlas.c - the textures, in one descriptor set: binding 0 is the
  * R8 glyph atlas, sampled 1:1 (texelFetch) by glyph instances; binding 1
- * is the RGBA image atlas, sampled with bilinear filtering by images.
+ * is the RGBA image atlas, sampled with bilinear filtering by images;
+ * binding 2 holds DL_TEXTURES more like it, one image each.
  *
- * render_update_atlas / render_update_image_atlas only copy rows into a
+ * render_update_atlas and the like only copy rows into a
  * CPU mirror and widen its dirty row range. render_begin_frame then
- * uploads the dirty rows of both in a submission of their own, through
+ * uploads the dirty rows of all in a submission of their own, through
  * the frame slot's staging buffers. The barriers order the copies after
  * earlier frames' fragment shading and before later ones (same queue,
  * submission order), so a frame in flight never sees a half-written
@@ -69,7 +70,9 @@ static render_status create_image(render *r, int which, uint32_t w,
   VkWriteDescriptorSet write = {
       .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
       .dstSet = r->atlas_set,
-      .dstBinding = (uint32_t)which,
+      .dstBinding = (uint32_t)(which < RVK_TEX_OWN ? which : RVK_TEX_OWN),
+      .dstArrayElement =
+          (uint32_t)(which < RVK_TEX_OWN ? 0 : which - RVK_TEX_OWN),
       .descriptorCount = 1,
       .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
       .pImageInfo = &image,
@@ -115,24 +118,35 @@ static render_status create_sampler(render *r, VkFilter filter,
 }
 
 render_status rvk_atlas_init(render *r) {
-  VkDescriptorSetLayoutBinding bindings[2] = {
+  VkDescriptorSetLayoutBinding bindings[3] = {
       {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1,
        VK_SHADER_STAGE_FRAGMENT_BIT, NULL},
       {1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1,
+       VK_SHADER_STAGE_FRAGMENT_BIT, NULL},
+      {2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, DL_TEXTURES,
        VK_SHADER_STAGE_FRAGMENT_BIT, NULL}};
   VkDescriptorSetLayoutCreateInfo layout = {
       .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
-      .bindingCount = 2,
+      .bindingCount = 3,
       .pBindings = bindings,
   };
   RVK_TRY(r, vkCreateDescriptorSetLayout(r->device, &layout, NULL,
                                          &r->atlas_set_layout));
-  VkDescriptorPoolSize size = {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2};
+  VkDescriptorSetLayoutBinding states = {
+      0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1,
+      VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, NULL};
+  layout.bindingCount = 1;
+  layout.pBindings = &states;
+  RVK_TRY(r, vkCreateDescriptorSetLayout(r->device, &layout, NULL,
+                                         &r->states_set_layout));
+  VkDescriptorPoolSize sizes[2] = {
+      {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, RVK_TEX_COUNT},
+      {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, FRAMES_IN_FLIGHT}};
   VkDescriptorPoolCreateInfo pool = {
       .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
-      .maxSets = 1,
-      .poolSizeCount = 1,
-      .pPoolSizes = &size,
+      .maxSets = 1 + FRAMES_IN_FLIGHT,
+      .poolSizeCount = 2,
+      .pPoolSizes = sizes,
   };
   RVK_TRY(r, vkCreateDescriptorPool(r->device, &pool, NULL, &r->atlas_pool));
   VkDescriptorSetAllocateInfo alloc = {
@@ -142,31 +156,33 @@ render_status rvk_atlas_init(render *r) {
       .pSetLayouts = &r->atlas_set_layout,
   };
   RVK_TRY(r, vkAllocateDescriptorSets(r->device, &alloc, &r->atlas_set));
-  r->tex[RVK_TEX_GLYPHS].format = VK_FORMAT_R8_UNORM;
-  r->tex[RVK_TEX_GLYPHS].bpp = 1;
-  r->tex[RVK_TEX_IMAGES].format = VK_FORMAT_R8G8B8A8_UNORM;
-  r->tex[RVK_TEX_IMAGES].bpp = 4;
-  render_status st =
-      create_sampler(r, VK_FILTER_NEAREST, &r->tex[RVK_TEX_GLYPHS].sampler);
-  if (st == RENDER_OK)
-    st = create_sampler(r, VK_FILTER_LINEAR, &r->tex[RVK_TEX_IMAGES].sampler);
-  /* empty until the first update */
-  if (st == RENDER_OK)
-    st = create_image(r, RVK_TEX_GLYPHS, 1, 1);
-  if (st == RENDER_OK)
-    st = create_image(r, RVK_TEX_IMAGES, 1, 1);
+  alloc.pSetLayouts = &r->states_set_layout;
+  for (int i = 0; i < FRAMES_IN_FLIGHT; ++i)
+    RVK_TRY(r, vkAllocateDescriptorSets(r->device, &alloc,
+                                        &r->frames[i].states_set));
+  render_status st = RENDER_OK;
+  for (int i = 0; i < RVK_TEX_COUNT && st == RENDER_OK; ++i) {
+    int glyphs = i == RVK_TEX_GLYPHS;
+    r->tex[i].format = glyphs ? VK_FORMAT_R8_UNORM : VK_FORMAT_R8G8B8A8_UNORM;
+    r->tex[i].bpp = glyphs ? 1 : 4;
+    st = create_sampler(r, glyphs ? VK_FILTER_NEAREST : VK_FILTER_LINEAR,
+                        &r->tex[i].sampler);
+    if (st == RENDER_OK)
+      st = create_image(r, i, 1, 1); /* empty until the first update */
+  }
   return st;
 }
 
 void rvk_atlas_destroy(render *r) {
-  for (int i = 0; i < 2; ++i) {
+  for (int i = 0; i < RVK_TEX_COUNT; ++i) {
     destroy_image(r, i);
     vkDestroySampler(r->device, r->tex[i].sampler, NULL);
     r->tex[i].sampler = VK_NULL_HANDLE;
     ui_mem_free(r->tex[i].mirror);
     r->tex[i].mirror = NULL;
   }
-  vkDestroyDescriptorPool(r->device, r->atlas_pool, NULL); /* frees the set */
+  vkDestroyDescriptorPool(r->device, r->atlas_pool, NULL); /* frees the sets */
+  vkDestroyDescriptorSetLayout(r->device, r->states_set_layout, NULL);
   vkDestroyDescriptorSetLayout(r->device, r->atlas_set_layout, NULL);
 }
 
@@ -218,6 +234,14 @@ render_status render_update_image_atlas(render *r, const uint8_t *rgba,
   return update(r, RVK_TEX_IMAGES, rgba, width, height, y0, y1);
 }
 
+render_status render_update_texture(render *r, int texture,
+                                    const uint8_t *rgba, uint32_t width,
+                                    uint32_t height) {
+  if (texture < 1 || texture > DL_TEXTURES)
+    return RENDER_ERR_INVALID_ARG;
+  return update(r, RVK_TEX_OWN + texture - 1, rgba, width, height, 0, height);
+}
+
 /* Records the copy of one texture's dirty rows. */
 static render_status record(render *r, frame_slot *f, int which) {
   rvk_texture *t = &r->tex[which];
@@ -262,8 +286,10 @@ static render_status record(render *r, frame_slot *f, int which) {
 }
 
 render_status rvk_atlas_upload(render *r, frame_slot *f) {
-  int dirty[2] = {r->tex[0].y0 != r->tex[0].y1, r->tex[1].y0 != r->tex[1].y1};
-  if (!dirty[0] && !dirty[1])
+  int dirty[RVK_TEX_COUNT], any = 0;
+  for (int i = 0; i < RVK_TEX_COUNT; ++i)
+    any |= dirty[i] = r->tex[i].y0 != r->tex[i].y1;
+  if (!any)
     return RENDER_OK;
   /* This slot's previous upload must be done before its staging buffers
    * and command buffer are reused. */
@@ -275,7 +301,7 @@ render_status rvk_atlas_upload(render *r, frame_slot *f) {
       .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
   };
   RVK_TRY(r, vkBeginCommandBuffer(f->upload_cmd, &begin));
-  for (int i = 0; i < 2; ++i)
+  for (int i = 0; i < RVK_TEX_COUNT; ++i)
     if (dirty[i]) {
       render_status st = record(r, f, i);
       if (st != RENDER_OK) {
@@ -295,7 +321,7 @@ render_status rvk_atlas_upload(render *r, frame_slot *f) {
       .pCommandBufferInfos = &cmd,
   };
   RVK_TRY(r, vkQueueSubmit2(r->graphics_queue, 1, &submit, f->upload_done));
-  for (int i = 0; i < 2; ++i)
+  for (int i = 0; i < RVK_TEX_COUNT; ++i)
     if (dirty[i]) {
       r->tex[i].initialized = 1;
       r->tex[i].y0 = r->tex[i].y1 = 0;
