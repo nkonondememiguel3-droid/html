@@ -49,7 +49,7 @@ and a Vulkan 1.3 renderer draws it in a native window, on Windows and Linux.
 ./scripts/run-example.ps1 profile                        # images and forms
 ./scripts/run-example.ps1 profile --selftest             # typing, clicks, submit, headless
 ./scripts/run-example.ps1 profile --screenshot p.ppm     # the self-test's last frame
-./scripts/run-example.ps1 dashboard                      # grid, var(), calc(), @media
+./scripts/run-example.ps1 dashboard                      # grid, var(), @media, transitions
 ./scripts/run-example.ps1 java_notes                     # htmlui.dll driven from Java
 ./scripts/run-example.ps1 java_notes --selftest          # the same, headless
 ./scripts/run-example.ps1 conc_pages -Config Release     # parallel layout of 400 pages
@@ -192,8 +192,8 @@ combinators, `:hover :active :focus :focus-within :checked :disabled
 families, `:not() :is() :where()`, and `!important`. The cascade orders
 user-agent, author and inline declarations, applies inheritance and the
 `inherit`/`initial`/`unset` keywords, and resolves `em rem vw vh vmin vmax`
-and `currentColor`. Not yet: at-rules other than `@media`, pseudo-elements,
-CSS nesting, `env()`, `attr()`. They are skipped and reported to the log.
+and `currentColor`. Not yet: at-rules other than `@media` (so no
+`@keyframes`), pseudo-elements other than `::before` and `::after`, CSS nesting, `env()`, `attr()`. They are skipped and reported to the log.
 
 - **Custom properties** (`--accent: teal`, `var(--accent, fallback)`)
   cascade and inherit like any property, may refer to each other, and work
@@ -210,6 +210,20 @@ CSS nesting, `env()`, `attr()`. They are skipped and reported to the log.
   `prefers-color-scheme` (always light for now) and
   `prefers-reduced-motion`, with `and`, `or`, `not` and lists; blocks can be
   nested. They are looked at again when the window changes size.
+- **`::before` and `::after`** with `content`: strings, `attr()`,
+  `open-quote`, `close-quote`. They are boxes like others: positioned, flex
+  or grid items, with transitions of their own. Input on them goes to their
+  element.
+- **`box-shadow`**: any number up to 16, outer and `inset`, blurred on the
+  GPU without textures.
+- **`transition`** for colours, opacity, shadows, sizes, margins, padding,
+  borders, radii, offsets, gaps, flex factors and font size, with the
+  `ease` family, `cubic-bezier()` and `steps()`. Lengths move between two
+  values of one unit; from `auto` or to a `calc()` with percentages they
+  jump. Turning round halfway takes only as long as it got. `ui_app` runs
+  the clock; with the layers below, call `style_set_time` (or
+  `page_set_time`, `ui_set_time`) for each frame while `style_animating`.
+  Changes that only affect paint do not lay the page out again.
 
 ## Layout and painting
 
@@ -252,8 +266,8 @@ too); items placed by line, name, area or `span`; the shorthands `grid`,
 `grid-template`, `grid-area`, `grid-row`, `grid-column` and `place-*`;
 `justify-*` and `align-*`, gaps, `order`, right-to-left. Not yet:
 `subgrid`, baseline alignment, and grid areas as the containing block of
-absolutely positioned children. `examples/dashboard` uses all four: grid,
-variables, math and `@media`.
+absolutely positioned children. `examples/dashboard` has it all: grid,
+variables, math and `@media`, and shadows and transitions besides.
 
 The engine follows two layout libraries' designs. From Clay: all memory of
 a run in arenas, reset rather than freed; boxes in one flat array in

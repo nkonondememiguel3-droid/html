@@ -106,7 +106,10 @@ UT_TEST(rejects_invalid_selectors) {
     UT_ASSERT_EQ_INT(CSS_SEL_INVALID, r);
   }
   css_selector_list list;
-  UT_ASSERT_EQ_INT(CSS_SEL_UNSUPPORTED, parse("p::before", &list));
+  UT_ASSERT_EQ_INT(CSS_SEL_UNSUPPORTED, parse("p::marker", &list));
+  UT_ASSERT_EQ_INT(CSS_SEL_INVALID, parse("p::before b", &list));
+  UT_ASSERT_EQ_INT(CSS_SEL_INVALID, parse("p::before:hover", &list));
+  UT_ASSERT_EQ_INT(CSS_SEL_INVALID, parse("p:not(::before)", &list));
   UT_ASSERT_EQ_INT(CSS_SEL_UNSUPPORTED, parse("svg|rect", &list));
   cleanup();
 }

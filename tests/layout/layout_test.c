@@ -1618,6 +1618,70 @@ UT_TEST(grid_survives_extremes) {
   AT("b", 200, 0, 200, 12);
 }
 
+/* --- generated content ------------------------------------------------------ */
+
+UT_TEST(generated_boxes_are_laid_out) {
+  setup("<p id=a>b</p><div id=f><span id=x>x</span></div>",
+        "p { margin: 0 } #a::before { content: 'aaaa' }"
+        "#a::after { content: ''; display: block; height: 7px }"
+        "#f { display: flex; width: 100px } #f::before { content: ''; flex: 1 }"
+        "#x { width: 30px }");
+  UT_ASSERT(box("a").border_box.h == 19);
+  AT("x", 70, 19, 30, 12); /* pushed over by the ::before item */
+  const layout_text_run *run;
+  UT_ASSERT(layout_text_runs(lay, &run) >= 2);
+  UT_ASSERT(run[0].node == NULL && run[0].len == 4 && run[0].x == 0);
+  UT_ASSERT(run[1].x == 20); /* the text follows it on the line */
+  /* a click on generated content is one on the element */
+  UT_ASSERT(layout_hit_test(lay, 5, 5) == dom_get_by_id(doc, "a"));
+  UT_ASSERT(layout_hit_test(lay, 10, 25) == dom_get_by_id(doc, "f"));
+}
+
+UT_TEST(generated_boxes_can_be_positioned) {
+  setup("<div id=a>x</div>",
+        "#a { position: relative; width: 50px; height: 20px }"
+        "#a::after { content: ''; position: absolute; left: 100%; top: 5px;"
+        "            width: 10px; height: 10px; background: red }");
+  dl_list *l = NULL;
+  UT_ASSERT_EQ_INT(DL_OK, dl_create(&l));
+  UT_ASSERT_EQ_INT(LAYOUT_OK, layout_paint(lay, l, 0, 1, NULL, NULL));
+  const dl_cmd *c = dl_commands(l);
+  int found = 0;
+  for (size_t i = 0; i < dl_count(l); ++i)
+    found |= c[i].type == DL_CMD_FILL && c[i].rect.x == 50 &&
+             c[i].rect.y == 5 && c[i].rect.w == 10;
+  dl_destroy(l);
+  UT_ASSERT(found);
+}
+
+UT_TEST(shadows_are_painted_around_and_inside) {
+  setup("<div id=a></div>",
+        "#a { width: 50px; height: 20px; border: 2px solid; background: white;"
+        "     border-radius: 6px; box-shadow: 1px 2px 3px 4px red,"
+        "     inset 5px 6px 7px blue, 9px 9px green }");
+  dl_list *l = NULL;
+  UT_ASSERT_EQ_INT(DL_OK, dl_create(&l));
+  UT_ASSERT_EQ_INT(LAYOUT_OK, layout_paint(lay, l, 0, 2, NULL, NULL));
+  const dl_cmd *c = dl_commands(l);
+  size_t n = dl_count(l);
+  int types[8] = {0};
+  for (size_t i = 0; i < n && i < 8; ++i)
+    types[i] = (int)c[i].type;
+  int order = n == 5 && types[0] == DL_CMD_SHADOW &&
+              types[1] == DL_CMD_SHADOW && types[2] == DL_CMD_FILL &&
+              types[3] == DL_CMD_SHADOW && types[4] == DL_CMD_BORDER;
+  int green_first = order && c[0].color.g == 128;
+  int scaled = order && c[1].shadow.dx == 2 && c[1].shadow.blur == 6 &&
+               c[1].shadow.spread == 8;
+  int inner = order && c[3].shadow.inset && c[3].rect.x == 4 &&
+              c[3].rect.w == 100 && c[3].radii.tl == 8;
+  dl_destroy(l);
+  UT_ASSERT(order);
+  UT_ASSERT(green_first);
+  UT_ASSERT(scaled);
+  UT_ASSERT(inner);
+}
+
 int main(void) {
   static const ut_case cases[] = {
       UT_CASE(rejects_bad_arguments),
@@ -1706,6 +1770,9 @@ int main(void) {
       UT_CASE(grid_right_to_left),
       UT_CASE(grid_text_and_absolute_children),
       UT_CASE(grid_survives_extremes),
+      UT_CASE(generated_boxes_are_laid_out),
+      UT_CASE(generated_boxes_can_be_positioned),
+      UT_CASE(shadows_are_painted_around_and_inside),
   };
   ut_set_teardown(teardown);
   return ut_run("layout", cases, UT_COUNT(cases));

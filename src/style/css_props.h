@@ -80,6 +80,13 @@ typedef enum css_prop {
   CSS_PROP_GRID_COLUMN_START,
   CSS_PROP_GRID_ROW_END,
   CSS_PROP_GRID_COLUMN_END,
+  /* css_effect_prop needs these in one piece */
+  CSS_PROP_BOX_SHADOW,
+  CSS_PROP_CONTENT,
+  CSS_PROP_TRANSITION_PROPERTY,
+  CSS_PROP_TRANSITION_DURATION,
+  CSS_PROP_TRANSITION_TIMING_FUNCTION,
+  CSS_PROP_TRANSITION_DELAY,
   CSS_PROP_COLOR,
   CSS_PROP_BACKGROUND_COLOR,
   CSS_PROP_OPACITY,
@@ -122,7 +129,9 @@ typedef enum css_value_kind {
   CSS_V_TOKENS, /* tokens: not parsed yet, for var() */
   CSS_V_TRACKS, /* tracks */
   CSS_V_AREAS,  /* areas */
-  CSS_V_LINE    /* line */
+  CSS_V_LINE,   /* line */
+  CSS_V_ITEMS,  /* items: box-shadow, content */
+  CSS_V_TRANSITION /* transition */
 } css_value_kind;
 
 /* Keyword idents shared by length-like properties (css_value.ident). */
@@ -163,6 +172,8 @@ typedef struct css_value {
     const struct css_tracks *tracks; /* css_grid.h */
     const struct style_grid_areas *areas;
     const struct style_grid_line *line;
+    const struct css_items *items; /* css_effects.h */
+    const struct style_transition_list *transition;
   };
 } css_value;
 
@@ -205,6 +216,13 @@ void css_decl_list_free(css_decl_list *list);
 
 /* A non-negative length or percentage in one token. */
 int css_parse_length_percent(const css_token *t, css_value *v);
+
+/* A length of any sign, no percentages. */
+int css_parse_length_any(const css_token *t, css_value *v);
+
+/* Sets the bits of the longhands `name` stands for: a property, a shorthand
+ * or "all"; none for other names. (CSS_MASK_WORDS of css_effects.h) */
+void css_property_mask(const char *name, size_t len, uint32_t mask[3]);
 
 /* Whether `name` is a property or shorthand this parser implements. */
 int css_property_known(const char *name, size_t len);

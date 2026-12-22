@@ -178,6 +178,20 @@ enum { STYLE_GRID_ROW_START = 0, STYLE_GRID_COLUMN_START, STYLE_GRID_ROW_END,
        STYLE_GRID_COLUMN_END };
 enum { STYLE_GRID_FLOW_COLUMN = 1, STYLE_GRID_FLOW_DENSE = 2 }; /* bits */
 
+/* --- effects -------------------------------------------------------------- */
+
+typedef struct style_shadow {
+  float x, y, blur, spread; /* px */
+  style_color color;
+  uint8_t inset;
+} style_shadow;
+typedef struct style_shadows {
+  const style_shadow *items; /* the first is drawn on top */
+  uint32_t n;
+} style_shadows;
+
+typedef struct style_transition_list style_transition_list;
+
 typedef struct style_computed {
   /* box */
   uint8_t display, position, box_sizing, visibility;
@@ -213,6 +227,14 @@ typedef struct style_computed {
   style_color color, background_color;
   float opacity;
   uint8_t cursor;
+  const style_shadows *box_shadow; /* NULL: none */
+
+  /* the text ::before or ::after shows; NULL on elements */
+  const char *content;
+
+  /* how changes of this style take place (see style_set_time) */
+  const style_transition_list *transition_property, *transition_duration,
+      *transition_timing, *transition_delay;
 
   /* text */
   const char *font_family; /* comma-separated, never NULL, engine-owned */
@@ -282,6 +304,21 @@ style_status style_compute(style_engine *engine, size_t *restyled);
 const style_computed *style_get(const style_engine *engine,
                                 const dom_node *element);
 
+/* ::before and ::after: their style, or NULL if the element has none (no
+ * rule gives it `content`). */
+typedef enum { STYLE_BEFORE = 0, STYLE_AFTER, STYLE_PSEUDO_COUNT }
+    style_pseudo;
+const style_computed *style_get_pseudo(const style_engine *engine,
+                                       const dom_node *element,
+                                       style_pseudo which);
+
+/* Transitions need to know the time: until this is called, every change
+ * takes effect at once. `ms` counts from any fixed point. While
+ * style_animating says that some are running, call this and style_compute
+ * for each frame; styles then hold the values in between. */
+void style_set_time(style_engine *engine, double ms);
+int style_animating(const style_engine *engine);
+
 /* A pointer-sized slot per element for the layout engine. NULL for nodes
  * that have no computed style yet. */
 void **style_layout_slot(const style_engine *engine, const dom_node *element);
@@ -290,6 +327,9 @@ void **style_layout_slot(const style_engine *engine, const dom_node *element);
  * later stages (layout) can tell whether styles moved since they last
  * looked, including after sheet or viewport changes. */
 uint32_t style_generation(const style_engine *engine);
+/* The same, except that it stays when all that changed is how things are
+ * painted (a colour or shadow in transition), not where they are. */
+uint32_t style_layout_generation(const style_engine *engine);
 
 /* Elements matching a CSS selector list, in document order, within
  * `root` (its descendants and itself; NULL = the whole document).

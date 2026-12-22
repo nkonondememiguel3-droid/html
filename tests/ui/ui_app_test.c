@@ -330,6 +330,37 @@ UT_TEST(typed_text_appears_in_a_field) {
   teardown();
 }
 
+UT_TEST(transitions_run_by_the_clock) {
+  setup_page(0,
+             "<!doctype html><link rel=stylesheet href=app.css>"
+             "<style>#box { transition: background-color 100ms linear }"
+             "</style><div id=box></div>",
+             NULL);
+  ui_app_set_time(app, 1000);
+  frame();
+  inject(PLAT_EV_MOUSE_MOVE, 10, 10, 0); /* red to blue */
+  frame();
+  UT_ASSERT_EQ_UINT(0xFF0000, rgb(10, 10));
+  ui_app_set_time(app, 1050);
+  frame();
+  UT_ASSERT_EQ_UINT(0x800080, rgb(10, 10));
+  ui_app_stats s;
+  ui_app_get_stats(app, &s);
+  uint64_t frames = s.frames;
+  frame(); /* the last one asked for another */
+  ui_app_get_stats(app, &s);
+  UT_ASSERT_EQ_UINT(frames + 1, s.frames);
+  ui_app_set_time(app, 1100);
+  frame();
+  UT_ASSERT_EQ_UINT(0x0000FF, rgb(10, 10));
+  ui_app_get_stats(app, &s);
+  frames = s.frames;
+  frame(); /* and now there is nothing to do */
+  ui_app_get_stats(app, &s);
+  UT_ASSERT_EQ_UINT(frames, s.frames);
+  teardown();
+}
+
 int main(void) {
   static const ut_case cases[] = {
       UT_CASE(input_changes_what_is_drawn),
@@ -340,6 +371,7 @@ int main(void) {
       UT_CASE(saved_images_reload),
       UT_CASE(a_full_image_atlas_is_cleared_for_the_frame),
       UT_CASE(typed_text_appears_in_a_field),
+      UT_CASE(transitions_run_by_the_clock),
   };
   text_global_init(); /* HarfBuzz's process-wide tables, freed at exit */
   ut_set_teardown(teardown);

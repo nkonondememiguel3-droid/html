@@ -161,6 +161,23 @@ dl_status dl_image(dl_list *list, dl_rect rect, dl_radii radii, dl_rect uv,
   return push(list, &c);
 }
 
+dl_status dl_shadow(dl_list *list, dl_rect rect, dl_radii radii,
+                    dl_shadow_shape shape, dl_color color) {
+  DL_ENTER(list);
+  if (!valid_rect(rect) || !valid_radii(radii) || !isfinite(shape.dx) ||
+      !isfinite(shape.dy) || !isfinite(shape.spread) ||
+      !isfinite(shape.blur) || shape.blur < 0)
+    return fail(list, DL_ERR_INVALID_ARG);
+  dl_cmd c;
+  memset(&c, 0, sizeof c);
+  c.type = DL_CMD_SHADOW;
+  c.rect = rect;
+  c.radii = radii;
+  c.shadow = shape;
+  c.color = color;
+  return push(list, &c);
+}
+
 dl_status dl_error(const dl_list *list) {
   if (list == NULL)
     return DL_ERR_INVALID_ARG;

@@ -193,7 +193,7 @@ struct layout_engine {
 
   float vw, vh;
   int laid_out;
-  uint32_t style_gen;
+  uint32_t style_gen, style_layout_gen;
 
   /* scroll offsets by element, kept across layouts */
   scroll_rec *scrolls;
@@ -775,6 +775,7 @@ static const style_computed *anon_style(layout_engine *e,
   style_color clear = {0, 0, 0, 0};
   s->background_color = clear;
   s->opacity = 1;
+  s->box_shadow = NULL;
   return s;
 }
 
@@ -875,10 +876,35 @@ static const char *marker_text(layout_engine *e, const box *li, dom_node *el,
 static void fixup(layout_engine *e, box *p);
 
 static box *build_element(layout_engine *e, dom_node *el, box *pos_anc);
+static box *make_box(layout_engine *e, dom_node *el, const style_computed *cs,
+                     box *pos_anc);
+
+/* The box of ::before or ::after, with its text; anonymous, so what is
+ * asked about it falls to the element. */
+static void build_pseudo(layout_engine *e, box *p, const dom_node *el,
+                         box *anc, style_pseudo which) {
+  const style_computed *cs = style_get_pseudo(e->styles, el, which);
+  if (cs == NULL)
+    return;
+  box *b = make_box(e, NULL, cs, anc);
+  if (b == NULL)
+    return;
+  if (cs->content[0] != '\0') {
+    box *t = new_box(e, NULL, cs, K_TEXT);
+    if (t == NULL)
+      return;
+    t->text = cs->content;
+    t->text_len = strlen(cs->content);
+    append(b, t);
+  }
+  fixup(e, b);
+  append(p, b);
+}
 
 static void build_children(layout_engine *e, box *p, dom_node *el,
                            box *pos_anc) {
   box *anc = positioned(p) ? p : pos_anc;
+  build_pseudo(e, p, el, anc, STYLE_BEFORE);
   for (dom_node *c = dom_first_child(el); c != NULL && !e->nomem;
        c = dom_next_sibling(c)) {
     dom_node_type t = dom_type(c);
@@ -899,6 +925,7 @@ static void build_children(layout_engine *e, box *p, dom_node *el,
       append(p, b);
     }
   }
+  build_pseudo(e, p, el, anc, STYLE_AFTER);
   fixup(e, p);
 }
 
@@ -931,12 +958,10 @@ static int is_replaced(layout_engine *e, const dom_node *el, float *w,
                               : LAYOUT_NOT_REPLACED;
 }
 
-static box *build_element(layout_engine *e, dom_node *el, box *pos_anc) {
-  const style_computed *cs = style_get(e->styles, el);
-  if (cs == NULL || cs->display == STYLE_DISPLAY_NONE)
-    return NULL;
-  float nat_w = -1, nat_h = -1;
-  int replaced = is_replaced(e, el, &nat_w, &nat_h);
+/* A box for a style: what kind it is and, if it is absolutely positioned,
+ * whose list it is on. el is NULL for generated content. */
+static box *make_box(layout_engine *e, dom_node *el, const style_computed *cs,
+                     box *pos_anc) {
   int kind = K_BLOCK, atomic = 0;
   switch (cs->display) {
   case STYLE_DISPLAY_INLINE:
@@ -966,16 +991,6 @@ static box *build_element(layout_engine *e, dom_node *el, box *pos_anc) {
   if (b == NULL)
     return NULL;
   b->atomic = (uint8_t)atomic;
-  if (replaced) {
-    b->replaced = 1;
-    b->no_ratio = replaced == LAYOUT_REPLACED_NO_RATIO;
-    b->nat_w = nat_w;
-    b->nat_h = nat_h;
-    if (b->kind != K_BLOCK) { /* inline or flex: an atomic inline or a box */
-      b->atomic = b->kind == K_INLINE || atomic;
-      b->kind = K_BLOCK;
-    }
-  }
   if (cs->position == STYLE_POSITION_ABSOLUTE ||
       cs->position == STYLE_POSITION_FIXED) {
     b->is_abs = 1;
@@ -986,6 +1001,28 @@ static box *build_element(layout_engine *e, dom_node *el, box *pos_anc) {
     box **list = b->cb ? &b->cb->abs_list : &e->icb_abs;
     b->abs_next = *list;
     *list = b;
+  }
+  return b;
+}
+
+static box *build_element(layout_engine *e, dom_node *el, box *pos_anc) {
+  const style_computed *cs = style_get(e->styles, el);
+  if (cs == NULL || cs->display == STYLE_DISPLAY_NONE)
+    return NULL;
+  float nat_w = -1, nat_h = -1;
+  int replaced = is_replaced(e, el, &nat_w, &nat_h);
+  box *b = make_box(e, el, cs, pos_anc);
+  if (b == NULL)
+    return NULL;
+  if (replaced) {
+    b->replaced = 1;
+    b->no_ratio = replaced == LAYOUT_REPLACED_NO_RATIO;
+    b->nat_w = nat_w;
+    b->nat_h = nat_h;
+    if (b->kind != K_BLOCK) { /* inline or flex: an atomic inline or a box */
+      b->atomic = !b->is_abs && (b->kind == K_INLINE || b->atomic);
+      b->kind = K_BLOCK;
+    }
   }
   if (cs->display == STYLE_DISPLAY_LIST_ITEM &&
       cs->list_style_type != STYLE_LIST_NONE) {
@@ -4220,11 +4257,14 @@ layout_status layout_run(layout_engine *e, float vw, float vh, int force,
   /* styles may have been recomputed (and moved) since the last call */
   e->mcache->last_cs = NULL;
   uint32_t gen = style_generation(e->styles);
+  uint32_t layout_gen = style_layout_generation(e->styles);
   if (e->laid_out && !force && vw == e->vw && vh == e->vh &&
-      gen == e->style_gen && dom_dirty(dom_root(e->doc)) == 0) {
-    if (!e->scroll_dirty)
+      layout_gen == e->style_layout_gen && dom_dirty(dom_root(e->doc)) == 0) {
+    if (!e->scroll_dirty && gen == e->style_gen)
       return LAYOUT_OK;
-    /* only scroll offsets changed: move boxes, no reflow */
+    /* only scroll offsets, or colours and the like, changed: move the boxes
+     * and list what to paint again, no reflow */
+    e->style_gen = gen;
     e->scroll_dirty = 0;
     e->nruns = e->nitems = 0;
     e->doc_w = vw;
@@ -4257,6 +4297,7 @@ layout_status layout_run(layout_engine *e, float vw, float vh, int force,
   e->vw = vw;
   e->vh = vh;
   e->style_gen = gen;
+  e->style_layout_gen = layout_gen;
   e->doc_w = vw;
   e->doc_h = 0;
   e->laid_out = 0;
@@ -4410,6 +4451,22 @@ static const box *canvas_box(const layout_engine *e) {
   return NULL;
 }
 
+/* The box-shadows of a kind; the first of the list ends up on top. r and
+ * rad: the box they belong to, in pixels. */
+static void paint_shadows(const box *b, int inset, dl_list *list, dl_rect r,
+                          dl_radii rad, float scale) {
+  const style_shadows *s = b->cs->box_shadow;
+  for (uint32_t i = s != NULL ? s->n : 0; i-- > 0;) {
+    const style_shadow *w = &s->items[i];
+    dl_color c = with_opacity(w->color, b->opacity);
+    if (w->inset != inset || c.a == 0)
+      continue;
+    dl_shadow_shape shape = {w->x * scale, w->y * scale, w->blur * scale,
+                             w->spread * scale, (uint8_t)inset};
+    dl_shadow(list, r, rad, shape, c);
+  }
+}
+
 layout_status layout_paint(const layout_engine *e, dl_list *list,
                            float scroll_y, float scale,
                            layout_text_paint_fn paint_text, void *ud) {
@@ -4485,12 +4542,23 @@ layout_status layout_paint(const layout_engine *e, dl_list *list,
         rad.br *= scale;
         rad.bl *= scale;
       }
+      paint_shadows(b, 0, list, r, rad, scale);
       dl_color bg = with_opacity(cs->background_color, b->opacity);
       if (bg.a > 0 && b != canvas) {
         if (rad.tl > 0 || rad.tr > 0 || rad.br > 0 || rad.bl > 0)
           dl_fill_rounded_rect(list, r, rad, bg);
         else
           dl_fill_rect(list, r, bg);
+      }
+      if (cs->box_shadow != NULL) { /* inside the borders */
+        dl_rect in = {r.x + b->bd[L] * scale, r.y + b->bd[T] * scale,
+                      maxf(0, r.w - (b->bd[L] + b->bd[R]) * scale),
+                      maxf(0, r.h - (b->bd[T] + b->bd[B]) * scale)};
+        dl_radii ir = {maxf(0, rad.tl - maxf(b->bd[T], b->bd[L]) * scale),
+                       maxf(0, rad.tr - maxf(b->bd[T], b->bd[R]) * scale),
+                       maxf(0, rad.br - maxf(b->bd[B], b->bd[R]) * scale),
+                       maxf(0, rad.bl - maxf(b->bd[B], b->bd[L]) * scale)};
+        paint_shadows(b, 1, list, in, ir, scale);
       }
       float w[4];
       for (int s = 0; s < 4; ++s)

@@ -27,7 +27,9 @@ extern "C" {
 #endif
 
 /* Vertex-input layout used by the renderer (100 bytes, tightly packed).
- * Glyph instances have uv[2] > 0 and sample the glyph atlas. */
+ * Glyph instances have uv[2] > 0 and sample the glyph atlas. Shadows have
+ * uv[2] == 0 and uv[3] < 0 (-1 outer, -2 inset); `widths` then holds the
+ * offset x, y, the spread and the blur's standard deviation. */
 typedef struct dl_instance {
   float rect[4];       /* x, y, w, h */
   float radii[4];      /* tl, tr, br, bl (normalized) */

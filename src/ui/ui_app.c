@@ -45,6 +45,8 @@ struct ui_app {
   uint64_t frames;
   unsigned reloads;
   int32_t cursor;
+  double now; /* the clock of ui_app_set_time */
+  int own_clock;
 };
 
 static void mark_dirty(ui_app *a) { os_atomic_swap(&a->dirty, 1); }
@@ -102,6 +104,7 @@ static void draw(ui_app *a) {
   if (!a->headless)
     a->scale = (float)plat_window_dpi(a->window) / 96.0f;
   ui_set_scale(a->ui, a->scale);
+  ui_set_time(a->ui, a->own_clock ? a->now : (double)os_ticks_ms());
   if (ui_update(a->ui, (float)pw / a->scale, (float)ph / a->scale, NULL) !=
       UI_OK) {
     a->failed = 1;
@@ -156,6 +159,8 @@ static void draw(ui_app *a) {
     return;
   }
   ++a->frames;
+  if (ui_animating(a->ui))
+    mark_dirty(a); /* the next frame; showing this one sets the pace */
   if (!a->headless) {
     int c = ui_cursor(a->ui);
     if (c != a->cursor) {
@@ -220,6 +225,14 @@ void ui_app_inject(ui_app *a, const plat_event *e) {
     handle(a, e);
 }
 
+void ui_app_set_time(ui_app *a, double ms) {
+  if (a == NULL)
+    return;
+  a->now = ms;
+  a->own_clock = 1;
+  mark_dirty(a);
+}
+
 void ui_app_invalidate(ui_app *a) {
   if (a == NULL)
     return;
@@ -239,7 +252,9 @@ int ui_app_step(ui_app *a, int wait) {
   }
   if (plat_should_close(a->window))
     return 0;
-  if (wait && !a->dirty)
+  /* (minimized, nothing can be drawn: sleep all the same) */
+  if (wait && (!a->dirty ||
+               plat_window_get_state(a->window) == PLAT_WINDOW_MINIMIZED))
     plat_wait_events(a->window);
   else
     plat_poll_events(a->window);

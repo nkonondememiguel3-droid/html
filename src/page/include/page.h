@@ -95,6 +95,12 @@ unsigned page_file_changed(page *page, const char *path);
  * when an image's natural size changed). */
 void page_invalidate_layout(page *page);
 
+/* The time, in ms from any fixed point, for CSS transitions; without it
+ * they take effect at once. While page_animating, set it and update for
+ * every frame. */
+void page_set_time(page *page, double ms);
+int page_animating(const page *page);
+
 /* Restyles and lays out for a viewport in CSS px; *changed (may be NULL)
  * is set when the layout changed. */
 page_status page_update(page *page, float width, float height,

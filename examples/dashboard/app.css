@@ -1,4 +1,5 @@
-/* Variables, math, a grid and a media query. Save this file while the
+/* Variables, math, a grid, a media query, shadows, generated content and
+ * transitions. Save this file while the
  * window is open to see changes at once. */
 :root {
   --gap: 16px;
@@ -22,6 +23,7 @@ body {
   font: 15px/1.4 sans-serif;
   color: var(--ink);
   background: var(--page);
+  transition: background-color .3s, color .3s;
   display: grid;
   grid-template:
     "top  top"  auto
@@ -46,8 +48,10 @@ body {
   color: var(--accent);
   text-decoration: none;
   border-radius: 6px;
+  transition: background-color .15s, padding-left .15s;
 }
-#side a:hover { background: var(--card) }
+#side a::before { content: "\203A"; margin-right: 8px; opacity: .5 }
+#side a:hover { background: var(--card); padding-left: 16px }
 #foot { grid-area: foot; padding: 10px var(--gap); color: var(--soft); font-size: 13px }
 
 /* as many columns as fit, each at least 200px (or all there is) */
@@ -59,7 +63,14 @@ body {
   align-content: start;
   padding: var(--gap) var(--gap) var(--gap) 0;
 }
-.card { padding: var(--gap); border-radius: 10px; background: var(--card) }
+.card {
+  padding: var(--gap);
+  border-radius: 10px;
+  background: var(--card);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, .15);
+  transition: box-shadow .2s, background-color .3s;
+}
+.card:hover { box-shadow: 0 6px 18px rgba(0, 0, 0, .25) }
 .card.wide { grid-column: 1 / -1 }
 .card h2 { margin: 0; font-size: 14px; color: var(--soft) }
 .card b { font-size: clamp(20px, 4vw, 30px) }
@@ -72,12 +83,24 @@ body {
   gap: 8px;
   align-items: end;
   height: 110px;
-  margin: 10px 0;
+  margin: 24px 0 10px;
 }
 .chart i {
   height: calc(var(--v) * 1%);
   background: var(--accent);
   border-radius: 4px 4px 0 0;
+  position: relative;
+  transition: background-color .3s;
+}
+.chart i::after { /* how much, on top of the bar */
+  content: attr(title);
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: -18px;
+  text-align: center;
+  font: 11px sans-serif;
+  color: var(--soft);
 }
 
 @media (max-width: 640px) {

@@ -369,6 +369,38 @@ UT_TEST(images_sample_the_image_atlas) {
   teardown(f);
 }
 
+/* A shadow fades from the box outwards, never shows under it, and its middle
+ * edge value is half the colour. */
+UT_TEST(shadows_blur_outside_and_inside) {
+  fixture *f = setup();
+  dl_rect box = dl_make_rect(20, 20, 24, 24);
+  dl_shadow_shape s = {0, 0, 8, 0, 0};
+  dl_shadow(f->list, box, dl_uniform_radii(0), s, dl_rgba(0, 0, 0, 255));
+  draw(f, white);
+  int at_edge = f->px[(32 * W + 44) * 4], out = f->px[(32 * W + 48) * 4],
+      far_out = f->px[(32 * W + 56) * 4], inside = f->px[(32 * W + 32) * 4];
+  UT_ASSERT_MSG(at_edge > 100 && at_edge < 220 && at_edge < out,
+                "edge %d, out %d", at_edge, out);
+  UT_ASSERT_EQ_INT(255, inside);
+  UT_ASSERT_EQ_INT(255, far_out);
+  dl_reset(f->list);
+  s.inset = 1;
+  dl_shadow(f->list, box, dl_uniform_radii(0), s, dl_rgba(0, 0, 0, 255));
+  draw(f, white);
+  UT_ASSERT(f->px[(32 * W + 20) * 4] < f->px[(32 * W + 24) * 4]);
+  UT_ASSERT(f->px[(32 * W + 32) * 4] >= 250); /* three sigmas away */
+  UT_ASSERT_EQ_INT(255, f->px[(32 * W + 46) * 4]);
+  /* no blur: a hard copy, moved and grown */
+  dl_reset(f->list);
+  dl_shadow_shape hard = {4, 0, 0, 2, 0};
+  dl_shadow(f->list, box, dl_uniform_radii(0), hard, dl_rgba(0, 0, 0, 255));
+  draw(f, white);
+  UT_ASSERT_EQ_INT(0, f->px[(32 * W + 49) * 4]);
+  UT_ASSERT_EQ_INT(255, f->px[(32 * W + 50) * 4]);
+  UT_ASSERT_EQ_INT(255, f->px[(32 * W + 43) * 4]);
+  teardown(f);
+}
+
 int main(void) {
   static const ut_case cases[] = {
       UT_CASE(headless_requires_size),
@@ -385,6 +417,7 @@ int main(void) {
       UT_CASE(submit_and_readback_check_state),
       UT_CASE(glyphs_sample_the_atlas),
       UT_CASE(images_sample_the_image_atlas),
+      UT_CASE(shadows_blur_outside_and_inside),
   };
   return ut_run("render_draw", cases, UT_COUNT(cases));
 }

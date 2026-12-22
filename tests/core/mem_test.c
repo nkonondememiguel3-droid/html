@@ -212,8 +212,10 @@ static int pipeline(int text) {
     text_layout_measurer(&tl, &m);
     po.measurer = &m;
   }
-  if (ui_create(page_path, &po, &u) != UI_OK ||
-      ui_update(u, 400, 300, NULL) != UI_OK)
+  if (ui_create(page_path, &po, &u) != UI_OK)
+    goto done;
+  ui_set_time(u, 0);
+  if (ui_update(u, 400, 300, NULL) != UI_OK)
     goto done;
   if (text && text_layout_prepare(&tl, page_layout(ui_page(u))) != TEXT_OK)
     goto done;
@@ -237,7 +239,12 @@ static int pipeline(int text) {
     goto done;
   if (ui_file_changed(u, "app.css") == 0) /* a CSS reload */
     goto done;
+  /* the items' text changes colour, halfway through its transition */
+  dom_set_attr(dom_body(ui_document(u)), "style", "color:rgb(9,99,9)");
   if (ui_update(u, 300, 300, NULL) != UI_OK)
+    goto done;
+  ui_set_time(u, 500);
+  if (ui_update(u, 300, 300, NULL) != UI_OK || !ui_animating(u))
     goto done;
   if (image_decode(bmp, sizeof bmp, &img) != IMAGE_OK || img.width != 2)
     goto done;
@@ -396,6 +403,8 @@ int main(void) {
              ".a:hover,li:nth-child(2){color:red}"
              ":root{--gap:4px;--wide:calc(100% - var(--gap))}"
              "@media (min-width:350px){ul{width:var(--wide)}}"
+             "h1::before{content:attr(id) '>'}li{box-shadow:0 1px 2px red;"
+             "transition:color 1s}"
              "form{display:grid;grid:[x] 'a a' 'b c' / repeat(auto-fit,"
              "minmax(90px,1fr))}button{grid-area:c;justify-self:end}"
              "ul{display:flex;gap:var(--gap);margin:var(--none,2px 3px)}");

@@ -489,6 +489,242 @@ UT_TEST(bad_grid_values_are_refused) {
     UT_ASSERT_MSG(refused(bad[i]), "'%s' was accepted", bad[i]);
 }
 
+/* --- shadows ----------------------------------------------------------------- */
+
+UT_TEST(box_shadows) {
+  setup("#p { font-size: 10px; color: rgb(1, 2, 3);"
+        "     box-shadow: 1px 2em, red 1px 2px 3px 4px inset,"
+        "                 inset -1px calc(1px + 1em) blue }",
+        "<p id=p>x");
+  const style_shadows *s = cs("p")->box_shadow;
+  UT_ASSERT_EQ_STR("", logs);
+  UT_ASSERT_NOT_NULL(s);
+  UT_ASSERT_EQ_UINT(3, s->n);
+  NEAR(20, s->items[0].y);
+  UT_ASSERT(rgb(s->items[0].color, 0x010203)); /* currentColor */
+  UT_ASSERT(!s->items[0].inset && s->items[1].inset && s->items[2].inset);
+  NEAR(3, s->items[1].blur);
+  NEAR(4, s->items[1].spread);
+  NEAR(-1, s->items[2].x);
+  NEAR(11, s->items[2].y);
+  static const char *const bad[] = {
+      "box-shadow: 1px", "box-shadow: 1px 1px -1px", "box-shadow: red",
+      "box-shadow: 1px 1px, none", "box-shadow: 1px 1px 1px 1px 1px",
+      "box-shadow: 1px red 1px", "box-shadow: 1px 1% red",
+      "box-shadow: 1px 1px red blue", "box-shadow: 1px 1px,"};
+  for (size_t i = 0; i < UT_COUNT(bad); ++i)
+    UT_ASSERT_MSG(refused(bad[i]), "'%s' was accepted", bad[i]);
+}
+
+/* --- ::before and ::after ------------------------------------------------------ */
+
+static const style_computed *pseudo(const char *id, style_pseudo which) {
+  return style_get_pseudo(eng, dom_get_by_id(doc, id), which);
+}
+
+UT_TEST(generated_content) {
+  setup("p { color: red } #a::before { content: 'x' attr(data-n) \"\\201C\";"
+        "  font-size: 2em } p:after { content: open-quote; --c: blue;"
+        "  color: var(--c) } #b::after { content: none }"
+        "#c::before { color: red } ::before { width: 5px }",
+        "<div style='font-size:10px'><p id=a data-n=42>.<p id=b>.<p id=c>.");
+  UT_ASSERT_EQ_STR("", logs);
+  UT_ASSERT_EQ_STR("x42\xE2\x80\x9C", pseudo("a", STYLE_BEFORE)->content);
+  NEAR(20, pseudo("a", STYLE_BEFORE)->font_size);
+  NEAR(5, pseudo("a", STYLE_BEFORE)->width.value);
+  UT_ASSERT(rgb(pseudo("a", STYLE_BEFORE)->color, 0xFF0000)); /* inherited */
+  UT_ASSERT(rgb(pseudo("a", STYLE_AFTER)->color, 0x0000FF));
+  UT_ASSERT_NULL(pseudo("b", STYLE_AFTER));
+  UT_ASSERT_NULL(pseudo("c", STYLE_BEFORE)); /* no content, no box */
+  UT_ASSERT_NULL(cs("a")->content);
+  /* the element's own style is untouched */
+  UT_ASSERT_EQ_INT(STYLE_UNIT_AUTO, cs("a")->width.unit);
+  /* attr() follows the attribute, and hover reaches it */
+  dom_clear_dirty_subtree(dom_root(doc));
+  dom_set_attr(dom_get_by_id(doc, "a"), "data-n", "7");
+  compute();
+  UT_ASSERT_EQ_STR("x7\xE2\x80\x9C", pseudo("a", STYLE_BEFORE)->content);
+  size_t n;
+  UT_ASSERT_EQ_INT(STYLE_ERR_INVALID_ARG,
+                   style_query(eng, NULL, "p::before", NULL, 0, &n));
+}
+
+/* --- transitions ------------------------------------------------------------------ */
+
+static void at(double ms) {
+  style_set_time(eng, ms);
+  compute();
+  dom_clear_dirty_subtree(dom_root(doc)); /* as after layout */
+}
+
+static void hover(const char *id, int on) {
+  style_set_state(eng, dom_get_by_id(doc, id), on ? STYLE_STATE_HOVER : 0);
+}
+
+UT_TEST(a_transition_passes_through_the_values_between) {
+  setup("#p { width: 100px; opacity: 1; transition: width 200ms linear }"
+        "#p:hover { width: 200px; opacity: 0 }", "<p id=p>x");
+  at(1000);
+  NEAR(100, cs("p")->width.value); /* the first style is just there */
+  UT_ASSERT(!style_animating(eng));
+  hover("p", 1);
+  compute();
+  NEAR(100, cs("p")->width.value);
+  NEAR(0, cs("p")->opacity); /* not listed: at once */
+  UT_ASSERT(style_animating(eng));
+  at(1050);
+  NEAR(125, cs("p")->width.value);
+  at(1150);
+  NEAR(175, cs("p")->width.value);
+  at(1200);
+  NEAR(200, cs("p")->width.value);
+  UT_ASSERT(!style_animating(eng));
+}
+
+UT_TEST(without_a_clock_changes_are_immediate) {
+  setup("#p { width: 100px; transition: all 1s } #p:hover { width: 200px }",
+        "<p id=p>x");
+  hover("p", 1);
+  compute();
+  NEAR(200, cs("p")->width.value);
+  UT_ASSERT(!style_animating(eng));
+}
+
+UT_TEST(transition_delay_and_timing) {
+  setup("#p { width: 0; height: 0px; top: 0; left: 0; position: relative;"
+        "     transition: width 100ms steps(4) 50ms, height 100ms ease,"
+        "                 top 100ms cubic-bezier(0, 2, 1, 2), left 1s -500ms"
+        "                 linear }"
+        "#p:hover { width: 100px; height: 100px; top: 100px; left: 100px }",
+        "<p id=p>x");
+  UT_ASSERT_EQ_STR("", logs);
+  at(0);
+  hover("p", 1);
+  at(0);
+  NEAR(50, cs("p")->inset[STYLE_LEFT].value); /* starts halfway */
+  at(50);
+  NEAR(0, cs("p")->width.value);
+  UT_ASSERT(fabsf(cs("p")->height.value - 80.24f) < 0.1f); /* ease(0.5) */
+  UT_ASSERT(cs("p")->inset[STYLE_TOP].value > 110); /* overshoots */
+  at(80); /* 30% of the width's time: one step of four */
+  NEAR(25, cs("p")->width.value);
+  at(2000);
+  NEAR(100, cs("p")->width.value);
+  NEAR(100, cs("p")->inset[STYLE_TOP].value);
+  UT_ASSERT(!style_animating(eng));
+}
+
+UT_TEST(turning_round_takes_as_long_as_it_got) {
+  setup("#p { width: 0px; transition: width 100ms linear }"
+        "#p:hover { width: 100px }", "<p id=p>x");
+  at(0);
+  hover("p", 1);
+  at(0);
+  at(30);
+  NEAR(30, cs("p")->width.value);
+  hover("p", 0);
+  at(30);
+  NEAR(30, cs("p")->width.value); /* no jump */
+  at(45);
+  NEAR(15, cs("p")->width.value);
+  at(60);
+  NEAR(0, cs("p")->width.value);
+  UT_ASSERT(!style_animating(eng));
+}
+
+UT_TEST(colours_and_shadows_mix) {
+  setup("#p { background: transparent; transition: all 100ms linear }"
+        "#p:hover { background: rgb(200, 0, 0);"
+        "           box-shadow: 0 10px 20px rgb(0, 0, 0) }", "<p id=p>x");
+  at(0);
+  hover("p", 1);
+  at(0);
+  at(50);
+  style_color c = cs("p")->background_color;
+  UT_ASSERT_EQ_INT(200, c.r); /* only fainter, not darker */
+  UT_ASSERT_EQ_INT(128, c.a);
+  UT_ASSERT_EQ_UINT(1, cs("p")->box_shadow->n);
+  NEAR(5, cs("p")->box_shadow->items[0].y);
+  NEAR(10, cs("p")->box_shadow->items[0].blur);
+  hover("p", 0);
+  at(50);
+  at(500);
+  UT_ASSERT_NULL(cs("p")->box_shadow);
+}
+
+UT_TEST(transitions_reach_children_and_generated_content) {
+  setup("#o { color: rgb(0, 0, 0); transition: color 100ms linear }"
+        "#o:hover { color: rgb(100, 0, 0) }"
+        "#o::after { content: 'x'; width: 0px; transition: width 100ms linear }"
+        "#o:hover::after { width: 50px }",
+        "<div id=o><p id=p>x</p></div>");
+  at(0);
+  hover("o", 1);
+  at(0);
+  uint32_t laid = style_layout_generation(eng), gen = style_generation(eng);
+  at(40);
+  UT_ASSERT_EQ_INT(40, cs("p")->color.r);
+  UT_ASSERT_EQ_INT(40, pseudo("o", STYLE_AFTER)->color.r);
+  NEAR(20, pseudo("o", STYLE_AFTER)->width.value);
+  UT_ASSERT(style_generation(eng) != gen);
+  UT_ASSERT(style_layout_generation(eng) != laid); /* a width moved */
+  at(100);
+  UT_ASSERT_EQ_INT(100, cs("p")->color.r);
+  UT_ASSERT(!style_animating(eng));
+  /* colours alone need no layout */
+  setup("#p { transition: color 1s } #p:hover { color: red }", "<p id=p>x");
+  at(0);
+  hover("p", 1);
+  at(0);
+  laid = style_layout_generation(eng);
+  at(500);
+  UT_ASSERT_EQ_UINT(laid, style_layout_generation(eng));
+}
+
+UT_TEST(what_cannot_be_mixed_changes_at_once) {
+  setup("#p { width: auto; height: 10px; margin-left: 0; display: block;"
+        "     transition: all 1s linear }"
+        "#p:hover { width: 100px; height: 50%; margin-left: 50% }",
+        "<p id=p>x");
+  at(0);
+  hover("p", 1);
+  at(0);
+  NEAR(100, cs("p")->width.value);
+  UT_ASSERT_EQ_INT(STYLE_UNIT_PERCENT, cs("p")->height.unit);
+  at(500);
+  UT_ASSERT_EQ_INT(STYLE_UNIT_PERCENT, cs("p")->margin[STYLE_LEFT].unit);
+  NEAR(25, cs("p")->margin[STYLE_LEFT].value); /* 0 is 0% */
+}
+
+UT_TEST(removed_while_in_transition) {
+  setup("p { opacity: 1; transition: opacity 1s } p:hover { opacity: 0 }",
+        "<div><p id=a>x</p><p id=b>x</p></div>");
+  at(0);
+  hover("a", 1);
+  style_set_state(eng, dom_get_by_id(doc, "b"), STYLE_STATE_HOVER);
+  at(0);
+  at(10);
+  dom_remove(dom_get_by_id(doc, "a"));
+  at(20);
+  UT_ASSERT(style_animating(eng));
+  dom_set_attr(dom_get_by_id(doc, "b"), "style", "display: none");
+  compute();
+  UT_ASSERT(!style_animating(eng));
+}
+
+UT_TEST(bad_transitions_are_refused) {
+  static const char *const bad[] = {
+      "transition: 1s 1s 1s", "transition: width -1s", "transition: width 1",
+      "transition: none, width 1s", "transition: width height 1s",
+      "transition: width 1s,", "transition-duration: 1px",
+      "transition-timing-function: cubic-bezier(2, 0, 0, 0)",
+      "transition-timing-function: steps(0)",
+      "transition-timing-function: bounce", "transition-property: 1px"};
+  for (size_t i = 0; i < UT_COUNT(bad); ++i)
+    UT_ASSERT_MSG(refused(bad[i]), "'%s' was accepted", bad[i]);
+  UT_ASSERT(!refused("transition: width 1s ease-in .5s, --x 1s, zoom 2s"));
+}
+
 int main(void) {
   static const ut_case cases[] = {
       UT_CASE(calc_adds_and_scales),
@@ -516,6 +752,17 @@ int main(void) {
       UT_CASE(grid_shorthands),
       UT_CASE(grid_values_with_variables_and_media),
       UT_CASE(bad_grid_values_are_refused),
+      UT_CASE(box_shadows),
+      UT_CASE(generated_content),
+      UT_CASE(a_transition_passes_through_the_values_between),
+      UT_CASE(without_a_clock_changes_are_immediate),
+      UT_CASE(transition_delay_and_timing),
+      UT_CASE(turning_round_takes_as_long_as_it_got),
+      UT_CASE(colours_and_shadows_mix),
+      UT_CASE(transitions_reach_children_and_generated_content),
+      UT_CASE(what_cannot_be_mixed_changes_at_once),
+      UT_CASE(removed_while_in_transition),
+      UT_CASE(bad_transitions_are_refused),
   };
   ut_set_teardown(teardown);
   return ut_run("css_values", cases, UT_COUNT(cases));

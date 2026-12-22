@@ -117,3 +117,8 @@ EXPORTS
   htmlui_click_at
   htmlui_type
   htmlui_key
+  page_set_time
+  page_animating
+  ui_set_time
+  ui_animating
+  ui_app_set_time

@@ -5,6 +5,7 @@ add_library(ui_style STATIC
   css_vars.c
   css_media.c
   css_grid.c
+  css_effects.c
   css_props.c
   css_selector.c
   css_sheet.c

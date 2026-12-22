@@ -14,7 +14,8 @@
  *   }
  *
  * It sleeps until something happens (input, resize, a file saved) and
- * draws a frame only then. Headless mode renders offscreen at a fixed
+ * draws a frame only then, or one after the other while CSS transitions
+ * run. Headless mode renders offscreen at a fixed
  * size with no window: feed it events with ui_app_inject and read the
  * frame back, for tests and screenshots.
  *
@@ -72,6 +73,10 @@ void ui_app_inject(ui_app *app, const plat_event *event);
 /* Marks the page for a redraw (after changing the DOM from outside a
  * handler, e.g. a timer). Thread-safe: may be called from any thread. */
 void ui_app_invalidate(ui_app *app);
+
+/* Runs CSS transitions by this clock (ms) instead of the real one, for
+ * tests and screenshots: each step then shows the given moment. */
+void ui_app_set_time(ui_app *app, double ms);
 
 /* Headless: the last frame as RGBA8 rows, width * height * 4 bytes. */
 ui_status ui_app_read_pixels(ui_app *app, uint8_t *rgba, size_t size);

@@ -9,7 +9,7 @@
  * :enabled, :link, :any-link, :visited, :root, :empty, :first-child,
  * :last-child, :only-child, :first-of-type, :last-of-type, :only-of-type,
  * :nth-child(), :nth-last-child(), :nth-of-type(), :nth-last-of-type(),
- * :not(), :is(), :where().
+ * :not(), :is(), :where(). ::before and ::after may end a selector.
  */
 #ifndef CSS_SELECTOR_H
 #define CSS_SELECTOR_H
@@ -101,7 +101,8 @@ enum {
   CSS_SEL_F_SIBLING = 2,      /* + or ~ combinators */
   CSS_SEL_F_ATTR = 4,         /* attribute selectors */
   CSS_SEL_F_STRUCTURAL = 8,   /* :nth-*, :first-*, :last-*, :only-*, :empty */
-  CSS_SEL_F_FOCUS_WITHIN = 16 /* :focus-within */
+  CSS_SEL_F_FOCUS_WITHIN = 16, /* :focus-within */
+  CSS_SEL_F_ELEMENT = 32       /* ::before, ::after */
 };
 
 typedef struct css_selector {
@@ -109,6 +110,7 @@ typedef struct css_selector {
   size_t count;
   uint32_t specificity; /* a << 20 | b << 10 | c */
   uint8_t flags;
+  uint8_t element; /* 0, or style_pseudo + 1: ::before, ::after */
 } css_selector;
 
 typedef struct css_selector_list {
@@ -119,7 +121,7 @@ typedef struct css_selector_list {
 typedef enum css_sel_result {
   CSS_SEL_OK = 0,
   CSS_SEL_INVALID,
-  CSS_SEL_UNSUPPORTED, /* valid CSS we do not implement (::before) */
+  CSS_SEL_UNSUPPORTED, /* valid CSS we do not implement (::marker) */
   CSS_SEL_NOMEM
 } css_sel_result;
 

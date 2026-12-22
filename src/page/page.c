@@ -48,6 +48,8 @@ struct page {
   binding *binds;
   size_t nbinds;
   float vw, vh;
+  double now;
+  int has_time;
 };
 
 /* --- helpers ------------------------------------------------------------ */
@@ -428,6 +430,17 @@ void page_invalidate_layout(page *p) {
     p->force_layout = 1;
 }
 
+void page_set_time(page *p, double ms) {
+  if (p != NULL) {
+    p->now = ms;
+    p->has_time = 1;
+  }
+}
+
+int page_animating(const page *p) {
+  return p != NULL && style_animating(p->g.styles);
+}
+
 page_status page_update(page *p, float w, float h, int *changed) {
   if (changed != NULL)
     *changed = 0;
@@ -436,6 +449,8 @@ page_status page_update(page *p, float w, float h, int *changed) {
   p->vw = w;
   p->vh = h;
   style_set_viewport(p->g.styles, w, h);
+  if (p->has_time)
+    style_set_time(p->g.styles, p->now);
   style_status ss = style_compute(p->g.styles, NULL);
   if (ss != STYLE_OK)
     return ss == STYLE_ERR_NOMEM ? PAGE_ERR_NOMEM : PAGE_ERR_INVALID_ARG;

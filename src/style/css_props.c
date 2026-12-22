@@ -4,6 +4,7 @@
 #include "ui_mem.h"
 #include "css_props.h"
 #include "css_calc.h"
+#include "css_effects.h"
 #include "css_grid.h"
 #include "css_vars.h"
 #include "style.h"
@@ -506,6 +507,11 @@ int css_parse_length_percent(const css_token *t, css_value *v) {
   return parse_length(&c, LEN_PERCENT, v);
 }
 
+int css_parse_length_any(const css_token *t, css_value *v) {
+  comp c = {t, t + 1};
+  return parse_length(&c, LEN_NEGATIVE, v);
+}
+
 /* A number of at least `min`; math below it is raised to it. */
 static int parse_number(const comp *c, double min, float *out) {
   if (!is_single(c) || c->b->type != CSS_TOK_NUMBER)
@@ -751,7 +757,8 @@ typedef enum {
   K_LINE_HEIGHT,
   K_LETTER_SPACING,
   K_TEXT_DECORATION,
-  K_GRID /* css_grid.c */
+  K_GRID,  /* css_grid.c */
+  K_EFFECT /* css_effects.c */
 } prop_kind;
 
 typedef struct {
@@ -843,6 +850,12 @@ static const prop_info k_props[CSS_PROP_COUNT] = {
     [CSS_PROP_GRID_COLUMN_START] = {"grid-column-start", K_GRID, 0, NULL},
     [CSS_PROP_GRID_ROW_END] = {"grid-row-end", K_GRID, 0, NULL},
     [CSS_PROP_GRID_COLUMN_END] = {"grid-column-end", K_GRID, 0, NULL},
+    [CSS_PROP_BOX_SHADOW] = {"box-shadow", K_EFFECT, 0, NULL},
+    [CSS_PROP_CONTENT] = {"content", K_EFFECT, 0, NULL},
+    [CSS_PROP_TRANSITION_PROPERTY] = {"transition-property", K_EFFECT, 0, NULL},
+    [CSS_PROP_TRANSITION_DURATION] = {"transition-duration", K_EFFECT, 0, NULL},
+    [CSS_PROP_TRANSITION_TIMING_FUNCTION] = {"transition-timing-function", K_EFFECT, 0, NULL},
+    [CSS_PROP_TRANSITION_DELAY] = {"transition-delay", K_EFFECT, 0, NULL},
     [CSS_PROP_COLOR] = {"color", K_COLOR, 1, NULL},
     [CSS_PROP_BACKGROUND_COLOR] = {"background-color", K_COLOR, 0, NULL},
     [CSS_PROP_OPACITY] = {"opacity", K_OPACITY, 0, NULL},
@@ -899,6 +912,12 @@ css_value css_prop_initial(css_prop prop) {
   case CSS_PROP_GRID_TEMPLATE_ROWS:
   case CSS_PROP_GRID_TEMPLATE_COLUMNS:
   case CSS_PROP_GRID_TEMPLATE_AREAS:
+  case CSS_PROP_BOX_SHADOW:
+  case CSS_PROP_CONTENT:
+  case CSS_PROP_TRANSITION_PROPERTY: /* all, but it lasts 0s */
+  case CSS_PROP_TRANSITION_DURATION:
+  case CSS_PROP_TRANSITION_TIMING_FUNCTION:
+  case CSS_PROP_TRANSITION_DELAY:
     return kw(CSS_KW_NONE);
   case CSS_PROP_GRID_AUTO_FLOW:
     return kw(0);
@@ -1229,6 +1248,7 @@ static pv parse_kind(css_prop prop, const comp *c, size_t n, css_value *v,
   case K_FONT_FAMILY:
   case K_TEXT_DECORATION:
   case K_GRID:
+  case K_EFFECT:
     break;
   }
   return PV_INVALID;
@@ -1286,6 +1306,7 @@ enum {
   SH_TEXT_DECORATION,
   SH_LIST_STYLE,
   SH_PLACE, /* align-x justify-x? */
+  SH_TRANSITION,
   SH_GRID   /* + css_grid_shorthand */
 };
 
@@ -1353,6 +1374,10 @@ static const shorthand k_shorthands[] = {
      SH_TEXT_DECORATION},
     {"list-style", {CSS_PROP_LIST_STYLE_TYPE, CSS_PROP_LIST_STYLE_POSITION},
      2, SH_LIST_STYLE},
+    {"transition",
+     {CSS_PROP_TRANSITION_PROPERTY, CSS_PROP_TRANSITION_DURATION,
+      CSS_PROP_TRANSITION_TIMING_FUNCTION, CSS_PROP_TRANSITION_DELAY},
+     4, SH_TRANSITION},
     {"grid-gap", {CSS_PROP_ROW_GAP, CSS_PROP_COLUMN_GAP}, 2, SH_GAP},
     {"place-items", {CSS_PROP_ALIGN_ITEMS, CSS_PROP_JUSTIFY_ITEMS}, 2,
      SH_PLACE},
@@ -1633,6 +1658,19 @@ int css_property_known(const char *name, size_t len) {
   return 0;
 }
 
+void css_property_mask(const char *name, size_t len, uint32_t mask[3]) {
+  int all = css_str_ieq(name, len, "all");
+  for (int p = 0; p < CSS_PROP_COUNT; ++p)
+    if (all || css_str_ieq(name, len, k_props[p].name))
+      mask[p / 32] |= 1u << (p % 32);
+  for (size_t i = 0; i < sizeof k_shorthands / sizeof k_shorthands[0]; ++i)
+    if (css_str_ieq(name, len, k_shorthands[i].name))
+      for (int k = 0; k < k_shorthands[i].count; ++k) {
+        css_prop p = k_shorthands[i].longhands[k];
+        mask[p / 32] |= 1u << (p % 32);
+      }
+}
+
 static int global_keyword(const comp *c, size_t n, css_value *v) {
   if (n != 1)
     return 0;
@@ -1651,13 +1689,13 @@ static int global_keyword(const comp *c, size_t n, css_value *v) {
 /* Properties we recognize but do not implement: reported, not errors. */
 static int is_known_unsupported(const char *name, size_t len) {
   static const char *const names[] = {
-      "box-shadow",      "text-shadow",      "transform",
-      "transition",      "animation",        "background-image",
+      "text-shadow",     "transform",        "animation",
+      "background-image",
       "background-size", "background-position", "background-repeat",
       "outline",         "filter",           "user-select",
       "pointer-events",  "text-overflow",    "word-break",
       "overflow-wrap",   "list-style-image",
-      "content",         "vertical-align",   "text-transform",
+      "vertical-align",   "text-transform",
       "font-variant",    "will-change",      "appearance",
       "outline-offset",  "resize",           "object-fit",
       NULL};
@@ -1747,7 +1785,7 @@ css_parse_result css_parse_declaration(const char *name, size_t name_len,
     out->count = em.start;
     return CSS_DECL_NOMEM;
   }
-  if (has_unsupported_function(begin, end))
+  if (one != CSS_PROP_CONTENT && has_unsupported_function(begin, end))
     return CSS_DECL_UNSUPPORTED;
 
   css_token small[32], *folded = NULL;
@@ -1782,6 +1820,20 @@ css_parse_result css_parse_declaration(const char *name, size_t name_len,
       emit(&em, longhands[i], many[i]);
     em.nomem |= g == CSS_GRID_NOMEM;
     r = g == CSS_GRID_OK ? PV_OK : PV_INVALID;
+  } else if (sh != NULL ? sh->kind == SH_TRANSITION : css_effect_prop(one)) {
+    if (global_keyword(c, n, &v)) {
+      for (int i = 0; i < nlong; ++i)
+        emit(&em, longhands[i], v);
+      r = PV_OK;
+    } else {
+      css_effect_result x =
+          sh != NULL ? css_transition_expand(begin, end, many, arena)
+                     : css_effect_parse(one, begin, end, many, arena);
+      for (int i = 0; i < nlong && x == CSS_EFFECT_OK; ++i)
+        emit(&em, longhands[i], many[i]);
+      em.nomem |= x == CSS_EFFECT_NOMEM;
+      r = x == CSS_EFFECT_OK ? PV_OK : PV_INVALID;
+    }
   } else if (n > MAX_COMPS) {
   } else if (global_keyword(c, n, &v)) {
     for (int i = 0; i < nlong; ++i)

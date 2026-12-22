@@ -137,11 +137,23 @@ dl_status dl_encode(const dl_list *list, float viewport_w, float viewport_h,
     case DL_CMD_BORDER:
     case DL_CMD_GLYPH:
     case DL_CMD_IMAGE:
+    case DL_CMD_SHADOW:
       break;
     }
 
     const clip_state *clip = &stack[depth];
     box b = to_box(c->rect);
+    const dl_shadow_shape *sh = &c->shadow;
+    if (c->type == DL_CMD_SHADOW && !sh->inset) {
+      /* what the shadow covers; none if the spread leaves nothing of it */
+      float grow = sh->spread + sh->blur * 1.5f;
+      if (c->rect.w + 2 * sh->spread <= 0 || c->rect.h + 2 * sh->spread <= 0)
+        continue;
+      b.x0 += sh->dx - grow;
+      b.y0 += sh->dy - grow;
+      b.x1 += sh->dx + grow;
+      b.y1 += sh->dy + grow;
+    }
     if (c->color.a == 0 || is_empty(b) || is_empty(intersect(b, clip->b)))
       continue;
 
@@ -191,6 +203,13 @@ dl_status dl_encode(const dl_list *list, float viewport_w, float viewport_h,
       inst->uv[3] = c->uv.h;
     } else {
       memset(inst->uv, 0, sizeof inst->uv);
+      if (c->type == DL_CMD_SHADOW) {
+        inst->uv[3] = sh->inset ? -2.0f : -1.0f;
+        inst->widths[0] = sh->dx;
+        inst->widths[1] = sh->dy;
+        inst->widths[2] = sh->spread;
+        inst->widths[3] = sh->blur * 0.5f;
+      }
     }
   }
   return DL_OK;

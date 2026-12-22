@@ -129,6 +129,10 @@ void ui_prevent_default(ui_event *event);
 /* Physical pixels per CSS px (default 1). */
 void ui_set_scale(ui *ui, float scale);
 
+/* The time, for CSS transitions: see page_set_time. */
+void ui_set_time(ui *ui, double ms);
+int ui_animating(const ui *ui);
+
 /* Styles and lays out for a viewport of width x height CSS px, and
  * updates hover for the pointer's last position (the page may have moved
  * under it). *changed (may be NULL) is set when the layout changed. */

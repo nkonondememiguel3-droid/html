@@ -1,6 +1,7 @@
 /*
  * dashboard - a page laid out with CSS grid, coloured through variables,
- * that rearranges itself in a narrow window (@media).
+ * that rearranges itself in a narrow window (@media), with shadows,
+ * generated content and transitions.
  *
  *   dashboard                                   in a window, reloaded when
  *                                               you save the HTML or CSS
@@ -83,6 +84,7 @@ static int selftest(void) {
     ui_app *app = open_app(1, narrow ? 420 : 1000, 700);
     if (app == NULL)
       return 1;
+    ui_app_set_time(app, 0);
     ui_app_step(app, 0);
     layout_rect side = rect(app, "side"), cards = rect(app, "main");
     layout_rect a = rect(app, "first"), b = rect(app, "second");
@@ -110,6 +112,8 @@ static int selftest(void) {
         e.type = k[i];
         ui_app_inject(app, &e);
       }
+      ui_app_step(app, 0);
+      ui_app_set_time(app, 1000); /* once its transitions are over */
       ui_app_step(app, 0);
       style_color c = style_get(page_styles(ui_page(u)),
                                 dom_body(ui_document(u)))->background_color;

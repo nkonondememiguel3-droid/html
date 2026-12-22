@@ -19,6 +19,7 @@ typedef struct {
   css_arena **arena;
   css_sel_result err; /* first error; INVALID unless set otherwise */
   int depth;          /* :not/:is nesting */
+  uint8_t element; /* the selector at hand ends in ::before or ::after */
 } sel_parser;
 
 static const css_token *peek(sel_parser *p) {
@@ -239,8 +240,22 @@ static int parse_pseudo(sel_parser *p, css_simple *s) {
   const css_token *t = peek(p);
   if (t == NULL)
     return fail(p, CSS_SEL_INVALID);
-  if (t->type == CSS_TOK_COLON)
-    return fail(p, CSS_SEL_UNSUPPORTED); /* ::pseudo-element */
+  int two = t->type == CSS_TOK_COLON;
+  if (two && (++p->t, t = peek(p)) == NULL)
+    return fail(p, CSS_SEL_INVALID);
+  /* ::before, or :before as it was once written. It ends the selector and
+   * leaves no simple selector behind. */
+  if (t->type == CSS_TOK_IDENT && (css_str_ieq(t->str, t->len, "before") ||
+                                   css_str_ieq(t->str, t->len, "after"))) {
+    if (p->depth > 0)
+      return fail(p, CSS_SEL_INVALID); /* :not(::before) */
+    p->element = css_str_ieq(t->str, t->len, "after") ? STYLE_AFTER + 1
+                                                      : STYLE_BEFORE + 1;
+    ++p->t;
+    return 1;
+  }
+  if (two)
+    return fail(p, CSS_SEL_UNSUPPORTED); /* another ::pseudo-element */
   if (t->type != CSS_TOK_IDENT && t->type != CSS_TOK_FUNCTION)
     return fail(p, CSS_SEL_INVALID);
   const pseudo_info *info = NULL;
@@ -251,9 +266,7 @@ static int parse_pseudo(sel_parser *p, css_simple *s) {
     }
   /* Legacy single-colon pseudo-elements. */
   if (info == NULL && t->type == CSS_TOK_IDENT &&
-      (css_str_ieq(t->str, t->len, "before") ||
-       css_str_ieq(t->str, t->len, "after") ||
-       css_str_ieq(t->str, t->len, "first-line") ||
+      (css_str_ieq(t->str, t->len, "first-line") ||
        css_str_ieq(t->str, t->len, "first-letter")))
     return fail(p, CSS_SEL_UNSUPPORTED);
   if (info == NULL || (info->functional != 0) != (t->type == CSS_TOK_FUNCTION))
@@ -410,6 +423,14 @@ static int parse_compound(sel_parser *p, css_compound *out) {
       ++p->t;
       if (!parse_pseudo(p, s))
         return 0;
+      if (p->element) { /* "::before" alone is "*::before" */
+        if (n > 0)
+          break;
+        memset(s, 0, sizeof *s);
+        s->kind = CSS_SEL_UNIVERSAL;
+        n = 1;
+        break;
+      }
     } else if (t->type == CSS_TOK_DELIM && t->delim == '|') {
       return fail(p, CSS_SEL_UNSUPPORTED);
     } else {
@@ -525,6 +546,8 @@ static int parse_complex(sel_parser *p, css_selector *out) {
   size_t n = 0;
   skip_ws(p);
   uint8_t comb = CSS_COMB_NONE;
+  if (p->depth == 0)
+    p->element = 0;
   for (;;) {
     if (n == MAX_COMPOUNDS)
       return fail(p, CSS_SEL_INVALID);
@@ -534,6 +557,8 @@ static int parse_complex(sel_parser *p, css_selector *out) {
     ++n;
     int ws = skip_ws(p);
     const css_token *t = peek(p);
+    if (p->element && t != NULL && t->type != CSS_TOK_COMMA)
+      return fail(p, CSS_SEL_INVALID); /* nothing can follow it */
     if (t == NULL || t->type == CSS_TOK_COMMA)
       break;
     if (t->type == CSS_TOK_DELIM &&
@@ -556,6 +581,13 @@ static int parse_complex(sel_parser *p, css_selector *out) {
   out->compounds = compounds;
   out->count = n;
   finish_selector(out);
+  out->element = 0;
+  if (p->depth == 0 && p->element) {
+    out->element = p->element;
+    out->flags |= CSS_SEL_F_ELEMENT;
+    if ((out->specificity & 1023) < 1023)
+      ++out->specificity; /* counts like a type */
+  }
   return 1;
 }
 

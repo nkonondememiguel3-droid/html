@@ -5,6 +5,7 @@
 #include "ui_mem.h"
 #include "style.h"
 #include "css_calc.h"
+#include "css_effects.h"
 #include "css_grid.h"
 #include "css_sheet.h"
 #include "css_vars.h"
@@ -23,6 +24,12 @@ enum { LVL_UA, LVL_AUTHOR, LVL_INLINE, LVL_AUTHOR_IMP, LVL_INLINE_IMP,
 
 /* --- per-element records ------------------------------------------------ */
 
+/* ::before or ::after of an element that has it. */
+typedef struct pseudo_rec {
+  style_computed cs;
+  css_anim *anim;
+} pseudo_rec;
+
 typedef struct style_node {
   style_computed cs;
   unsigned state;
@@ -38,6 +45,9 @@ typedef struct style_node {
   css_decl_list inline_decls;
   css_arena *inline_arena;
   css_env *env;        /* custom properties; NULL: none, here or above */
+  css_anim *anim;      /* transitions running */
+  pseudo_rec *pseudo[STYLE_PSEUDO_COUNT];
+  uint8_t animated;    /* in the engine's list of those with any */
   struct style_node *next_free;
 } style_node;
 
@@ -95,7 +105,15 @@ struct style_engine {
   style_release_fn release_fn;
   void *release_ud;
   uint32_t pass;
-  uint32_t generation;
+  uint32_t generation, layout_generation;
+
+  /* transitions */
+  double now;
+  int has_time, time_moved;
+  style_node **animated; /* elements with transitions running */
+  size_t nanimated, animated_cap;
+  int layout_touched;    /* in this pass: more than paint has changed */
+  int inherits_oddly;    /* `inherit` was used where it is not the rule */
 
   node_block *blocks;
   style_node *free_nodes;
@@ -103,6 +121,7 @@ struct style_engine {
   /* What computed values point to (calc). Full restyles start a new pool,
    * and the old one goes when nothing points into it any more. */
   strmap pool, old_pool;
+  size_t pool_base; /* its size after the last full restyle */
   int nomem; /* during a restyle: an allocation failed */
 
   /* scratch, reused across elements */
@@ -148,6 +167,14 @@ static void node_clear(style_node *s) {
   node_clear_inline(s);
   css_env_unref(s->env);
   s->env = NULL;
+  css_anim_free(s->anim);
+  s->anim = NULL;
+  for (int i = 0; i < STYLE_PSEUDO_COUNT; ++i) {
+    if (s->pseudo[i] != NULL)
+      css_anim_free(s->pseudo[i]->anim);
+    ui_mem_free(s->pseudo[i]);
+    s->pseudo[i] = NULL;
+  }
 }
 
 static style_node *node_get(style_engine *e, dom_node *n) {
@@ -175,6 +202,11 @@ static style_node *node_get(style_engine *e, dom_node *n) {
 }
 
 static void node_release(style_engine *e, style_node *s) {
+  for (size_t i = 0; s->animated && i < e->nanimated; ++i)
+    if (e->animated[i] == s) {
+      e->animated[i] = e->animated[--e->nanimated];
+      break;
+    }
   node_clear(s);
   s->in_use = 0;
   s->node = NULL;
@@ -320,6 +352,7 @@ void style_engine_destroy(style_engine *e) {
   free_map(&e->old_pool);
   ui_mem_free(e->matched);
   ui_mem_free(e->customs);
+  ui_mem_free(e->animated);
   ui_mem_free(e->var_tokens.items);
   css_decl_list_free(&e->var_decls);
   css_arena_free(&e->var_arena);
@@ -746,14 +779,15 @@ static void put_decl(style_engine *e, const css_decl *slot[CSS_PROP_COUNT],
 }
 
 /* Fills slot[] with the winning declaration per property, and e->customs
- * with those of custom properties. */
+ * with those of custom properties: for the element, or (element =
+ * style_pseudo + 1) for its ::before or ::after. */
 static void cascade(style_engine *e, size_t nmatched, const style_node *s,
-                    const css_decl *slot[CSS_PROP_COUNT]) {
+                    int element, const css_decl *slot[CSS_PROP_COUNT]) {
   memset(slot, 0, CSS_PROP_COUNT * sizeof *slot);
   e->ncustoms = 0;
   for (int level = 0; level < LVL_COUNT; ++level) {
     if (level == LVL_INLINE || level == LVL_INLINE_IMP) {
-      for (size_t i = 0; i < s->inline_decls.count; ++i) {
+      for (size_t i = 0; !element && i < s->inline_decls.count; ++i) {
         const css_decl *d = &s->inline_decls.items[i];
         if (decl_level(d, 0, 1) == level)
           put_decl(e, slot, d);
@@ -762,6 +796,8 @@ static void cascade(style_engine *e, size_t nmatched, const style_node *s,
     }
     for (size_t r = 0; r < nmatched; ++r) {
       const rule_ref *ref = e->matched[r];
+      if (ref->sel->element != element)
+        continue;
       for (size_t i = 0; i < ref->ndecl; ++i) {
         const css_decl *d = &ref->decls[i];
         if (decl_level(d, ref->ua, 0) == level)
@@ -983,6 +1019,12 @@ static void copy_prop(style_computed *to, const style_computed *from,
   case CSS_PROP_ROW_GAP: to->row_gap = from->row_gap; break;
   case CSS_PROP_COLUMN_GAP: to->column_gap = from->column_gap; break;
   case CSS_PROP_ORDER: to->order = from->order; break;
+  case CSS_PROP_BOX_SHADOW: to->box_shadow = from->box_shadow; break;
+  case CSS_PROP_CONTENT: to->content = from->content; break;
+  case CSS_PROP_TRANSITION_PROPERTY: to->transition_property = from->transition_property; break;
+  case CSS_PROP_TRANSITION_DURATION: to->transition_duration = from->transition_duration; break;
+  case CSS_PROP_TRANSITION_TIMING_FUNCTION: to->transition_timing = from->transition_timing; break;
+  case CSS_PROP_TRANSITION_DELAY: to->transition_delay = from->transition_delay; break;
   case CSS_PROP_JUSTIFY_ITEMS: to->justify_items = from->justify_items; break;
   case CSS_PROP_JUSTIFY_SELF: to->justify_self = from->justify_self; break;
   case CSS_PROP_GRID_TEMPLATE_ROWS: to->grid_template_rows = from->grid_template_rows; break;
@@ -1124,8 +1166,77 @@ static style_grid_line grid_line(style_engine *e, const css_value *v) {
   return l;
 }
 
+/* --- effects ------------------------------------------------------------- */
+
+static const void *keep_cb(void *ud, const void *data, size_t size) {
+  return pooled(ud, data, size);
+}
+
+static const style_shadows *shadows(style_engine *e, const css_value *v,
+                                    const units *u, style_color current) {
+  if (v->kind != CSS_V_ITEMS)
+    return NULL;
+  style_shadow s[16];
+  const css_shadow *in = v->items->items;
+  memset(s, 0, sizeof s);
+  for (uint32_t i = 0; i < v->items->n; ++i) {
+    s[i].x = to_px(&in[i].len[0], u);
+    s[i].y = to_px(&in[i].len[1], u);
+    s[i].blur = to_px(&in[i].len[2], u);
+    s[i].spread = to_px(&in[i].len[3], u);
+    s[i].color = color_value(&in[i].color, current);
+    s[i].inset = in[i].inset;
+  }
+  style_shadows out;
+  memset(&out, 0, sizeof out);
+  out.n = v->items->n;
+  out.items = pooled(e, s, out.n * sizeof *s);
+  return out.items != NULL ? pooled(e, &out, sizeof out) : NULL;
+}
+
+/* The text of `content`, attr() looked up on the element. */
+static const char *content_text(style_engine *e, const css_value *v,
+                                const dom_node *el) {
+  if (v->kind != CSS_V_ITEMS)
+    return NULL;
+  const css_content_part *part = v->items->items;
+  size_t total = 0;
+  char *buf = NULL;
+  for (int pass = 0; pass < 2; ++pass) {
+    total = 0;
+    for (uint32_t i = 0; i < v->items->n; ++i) {
+      size_t len = 0;
+      const char *s = part[i].attr ? dom_attr(el, part[i].str, &len)
+                                   : part[i].str;
+      if (s == NULL)
+        continue;
+      if (!part[i].attr)
+        len = strlen(s);
+      if (buf != NULL)
+        memcpy(buf + total, s, len);
+      total += len;
+    }
+    if (pass == 0 && (buf = ui_mem_malloc(total + 1)) == NULL) {
+      e->nomem = 1;
+      return NULL;
+    }
+  }
+  buf[total] = '\0';
+  const char *kept = pooled(e, buf, total + 1);
+  ui_mem_free(buf);
+  return kept;
+}
+
+static const style_transition_list *transition_list(style_engine *e,
+                                                    const css_value *v) {
+  if (v->kind != CSS_V_TRANSITION)
+    return NULL;
+  const style_transition_list *l = v->transition;
+  return pooled(e, l, sizeof *l + l->n * sizeof l->item[0]);
+}
+
 /* Sets one property from a specified (non-global) value. */
-static void apply_value(style_engine *e, style_computed *c,
+static void apply_value(style_engine *e, const dom_node *el, style_computed *c,
                         const style_computed *parent, css_prop p,
                         const css_value *v, const units *u) {
   switch (p) {
@@ -1208,6 +1319,12 @@ static void apply_value(style_engine *e, style_computed *c,
     break;
   }
   case CSS_PROP_ORDER: c->order = (int)v->number; break;
+  case CSS_PROP_BOX_SHADOW: c->box_shadow = shadows(e, v, u, c->color); break;
+  case CSS_PROP_CONTENT: c->content = content_text(e, v, el); break;
+  case CSS_PROP_TRANSITION_PROPERTY: c->transition_property = transition_list(e, v); break;
+  case CSS_PROP_TRANSITION_DURATION: c->transition_duration = transition_list(e, v); break;
+  case CSS_PROP_TRANSITION_TIMING_FUNCTION: c->transition_timing = transition_list(e, v); break;
+  case CSS_PROP_TRANSITION_DELAY: c->transition_delay = transition_list(e, v); break;
   case CSS_PROP_JUSTIFY_ITEMS: c->justify_items = (uint8_t)v->ident; break;
   case CSS_PROP_JUSTIFY_SELF: c->justify_self = (uint8_t)v->ident; break;
   case CSS_PROP_GRID_TEMPLATE_ROWS: c->grid_template_rows = grid_tracks(e, v, u); break;
@@ -1319,8 +1436,8 @@ static const css_value *value_after_var(style_engine *e, const css_env *env,
   return NULL;
 }
 
-static void compute_prop(style_engine *e, const css_env *env,
-                         style_computed *c,
+static void compute_prop(style_engine *e, const dom_node *el,
+                         const css_env *env, style_computed *c,
                          const style_computed *parent,
                          const css_decl *const slot[CSS_PROP_COUNT],
                          css_prop p, const units *u) {
@@ -1330,8 +1447,10 @@ static void compute_prop(style_engine *e, const css_env *env,
   int inherit = 0;
   if (v == NULL || v->kind == CSS_V_UNSET)
     inherit = css_prop_inherited(p);
-  else if (v->kind == CSS_V_INHERIT)
+  else if (v->kind == CSS_V_INHERIT) {
     inherit = 1;
+    e->inherits_oddly |= !css_prop_inherited(p);
+  }
   if (inherit && parent != NULL) {
     copy_prop(c, parent, p);
     return;
@@ -1342,7 +1461,7 @@ static void compute_prop(style_engine *e, const css_env *env,
     init = css_prop_initial(p);
     v = &init;
   }
-  apply_value(e, c, parent, p, v, u);
+  apply_value(e, el, c, parent, p, v, u);
 }
 
 static uint8_t blockify(uint8_t d) {
@@ -1381,6 +1500,160 @@ static void update_inline(style_engine *e, style_node *s) {
     node_clear_inline(s); /* out of memory: no inline style */
 }
 
+/* Computes a style from slot[]. `item`: a child of a flex or grid
+ * container. */
+static void compute_all(style_engine *e, const dom_node *el,
+                        const css_env *env, const css_decl *const slot[],
+                        const style_computed *parent, int item, int is_root,
+                        style_computed *c) {
+  memset(c, 0, sizeof *c);
+  c->font_family = "sans-serif";
+  units u;
+  u.vw = e->vw;
+  u.vh = e->vh;
+  u.percent = 0;
+  u.font_size = parent ? parent->font_size : 16.0f;
+  const style_node *root = is_root ? NULL : rec(dom_html(e->doc));
+  u.root_font_size =
+      root != NULL && root->pass != 0 ? root->cs.font_size : 16.0f;
+  e->var_src = NULL;
+
+  for (size_t i = 0; i < sizeof k_order_first / sizeof k_order_first[0]; ++i)
+    compute_prop(e, el, env, c, parent, slot, k_order_first[i], &u);
+  u.font_size = c->font_size;
+  if (is_root)
+    u.root_font_size = c->font_size; /* rem on the root = its own size */
+  for (int p = 0; p < CSS_PROP_COUNT; ++p)
+    if (p != CSS_PROP_FONT_SIZE && p != CSS_PROP_COLOR)
+      compute_prop(e, el, env, c, parent, slot, (css_prop)p, &u);
+
+  /* Border widths are 0 when the style is none or hidden. */
+  for (int i = 0; i < 4; ++i)
+    if (c->border_style[i] == STYLE_BORDER_NONE ||
+        c->border_style[i] == STYLE_BORDER_HIDDEN)
+      c->border_width[i] = 0;
+
+  /* Blockification: the root, absolutely positioned boxes, and flex and
+   * grid items. */
+  if (is_root || c->position == STYLE_POSITION_ABSOLUTE ||
+      c->position == STYLE_POSITION_FIXED || item)
+    c->display = blockify(c->display);
+}
+
+static int holds_items(const style_computed *c) {
+  return c != NULL && (c->display == STYLE_DISPLAY_FLEX ||
+                       c->display == STYLE_DISPLAY_INLINE_FLEX ||
+                       c->display == STYLE_DISPLAY_GRID ||
+                       c->display == STYLE_DISPLAY_INLINE_GRID);
+}
+
+/* Do two styles put everything in the same place? What only the painter
+ * looks at may differ. (Padding can make equal styles look different, which
+ * costs a layout and nothing else.) */
+static int same_layout(const style_computed *a, const style_computed *b) {
+  style_computed x = *a, y = *b;
+  style_computed *both[2] = {&x, &y};
+  static const style_color clear = {0, 0, 0, 0};
+  for (int i = 0; i < 2; ++i) {
+    style_computed *c = both[i];
+    c->color = c->background_color = clear;
+    memset(c->border_color, 0, sizeof c->border_color);
+    memset(c->border_radius, 0, sizeof c->border_radius);
+    c->opacity = 0;
+    c->box_shadow = NULL;
+    c->cursor = 0;
+    c->transition_property = c->transition_duration = c->transition_timing =
+        c->transition_delay = NULL;
+  }
+  return memcmp(&x, &y, sizeof x) == 0;
+}
+
+/* Lets a new style take over from the one shown so far, gradually where it
+ * says so. */
+static void take_over(style_engine *e, css_anim **anim,
+                      const style_computed *shown, style_computed *c) {
+  if (!e->has_time || shown == NULL ||
+      shown->display == STYLE_DISPLAY_NONE ||
+      c->display == STYLE_DISPLAY_NONE) { /* nothing to go from or to */
+    css_anim_free(*anim);
+    *anim = NULL;
+    return;
+  }
+  if (!css_anim_update(anim, shown, c, e->now, keep_cb, e))
+    e->nomem = 1;
+}
+
+/* ::before or ::after of s, whose own style is done. */
+static void restyle_pseudo(style_engine *e, style_node *s, size_t nmatched,
+                           int which) {
+  const css_decl *slot[CSS_PROP_COUNT];
+  pseudo_rec *p = s->pseudo[which];
+  int any = 0;
+  for (size_t i = 0; i < nmatched && !any; ++i)
+    any = e->matched[i]->sel->element == which + 1;
+  style_computed c;
+  memset(&c, 0, sizeof c);
+  if (any && s->cs.display != STYLE_DISPLAY_NONE) {
+    cascade(e, nmatched, s, which + 1, slot);
+    css_env *env = e->ncustoms > 0 && !e->nomem
+                       ? css_env_create(s->env, e->customs, e->ncustoms)
+                       : css_env_ref(s->env);
+    if (env == NULL && e->ncustoms > 0)
+      e->nomem = 1;
+    if (!e->nomem)
+      compute_all(e, s->node, env, slot, &s->cs, holds_items(&s->cs), 0, &c);
+    css_env_unref(env);
+  }
+  if (e->nomem)
+    return;
+  if (c.content == NULL || c.display == STYLE_DISPLAY_NONE) {
+    if (p != NULL) {
+      css_anim_free(p->anim);
+      ui_mem_free(p);
+      s->pseudo[which] = NULL;
+      e->layout_touched = 1;
+    }
+    return;
+  }
+  if (p == NULL) {
+    p = ui_mem_calloc(1, sizeof *p);
+    if (p == NULL) {
+      e->nomem = 1;
+      return;
+    }
+    s->pseudo[which] = p;
+    e->layout_touched = 1;
+  } else {
+    take_over(e, &p->anim, &p->cs, &c);
+    if (e->nomem)
+      return;
+    if (!e->layout_touched)
+      e->layout_touched = !same_layout(&p->cs, &c);
+  }
+  p->cs = c;
+}
+
+/* Puts s on the list of elements to look at again as time goes by. */
+static void note_animated(style_engine *e, style_node *s) {
+  int any = s->anim != NULL;
+  for (int i = 0; i < STYLE_PSEUDO_COUNT; ++i)
+    any |= s->pseudo[i] != NULL && s->pseudo[i]->anim != NULL;
+  if (!any || s->animated)
+    return;
+  if (e->nanimated == e->animated_cap) {
+    size_t cap = e->animated_cap ? e->animated_cap * 2 : 16;
+    style_node **v = ui_mem_realloc(e->animated, cap * sizeof *v);
+    if (v == NULL) {
+      e->nomem = 1;
+      return;
+    }
+    e->animated = v;
+    e->animated_cap = cap;
+  }
+  e->animated[e->nanimated++] = s;
+  s->animated = 1;
+}
+
 /* Returns 0 when out of memory (the element keeps its old style). */
 static int restyle(style_engine *e, style_node *s, const style_node *ps) {
   const style_computed *parent = ps ? &ps->cs : NULL;
@@ -1388,7 +1661,7 @@ static int restyle(style_engine *e, style_node *s, const style_node *ps) {
   update_inline(e, s);
   size_t nmatched = match_rules(e, s->node);
   const css_decl *slot[CSS_PROP_COUNT];
-  cascade(e, nmatched, s, slot);
+  cascade(e, nmatched, s, 0, slot);
   if (e->nomem)
     return 0;
   css_env *env = e->ncustoms > 0
@@ -1399,53 +1672,25 @@ static int restyle(style_engine *e, style_node *s, const style_node *ps) {
     return 0;
   css_env_unref(s->env);
   s->env = env;
-  e->var_src = NULL;
 
   style_computed c;
-  memset(&c, 0, sizeof c);
-  c.font_family = "sans-serif";
-  units u;
-  u.vw = e->vw;
-  u.vh = e->vh;
-  u.percent = 0;
-  u.font_size = parent ? parent->font_size : 16.0f;
-  const style_node *root = rec(dom_html(e->doc));
-  u.root_font_size = (root != NULL && root != s && root->pass != 0)
-                         ? root->cs.font_size
-                         : 16.0f;
-
-  for (size_t i = 0; i < sizeof k_order_first / sizeof k_order_first[0]; ++i)
-    compute_prop(e, env, &c, parent, slot, k_order_first[i], &u);
-  u.font_size = c.font_size;
-  if (s->node == dom_html(e->doc))
-    u.root_font_size = c.font_size; /* rem on the root = its own size */
-  for (int p = 0; p < CSS_PROP_COUNT; ++p)
-    if (p != CSS_PROP_FONT_SIZE && p != CSS_PROP_COLOR)
-      compute_prop(e, env, &c, parent, slot, (css_prop)p, &u);
-
-  /* Border widths are 0 when the style is none or hidden. */
-  for (int i = 0; i < 4; ++i)
-    if (c.border_style[i] == STYLE_BORDER_NONE ||
-        c.border_style[i] == STYLE_BORDER_HIDDEN)
-      c.border_width[i] = 0;
-
-  /* Blockification: the root, absolutely positioned boxes, and flex and
-   * grid items. */
-  const dom_node *pn = dom_parent(s->node);
-  int item = parent != NULL && (parent->display == STYLE_DISPLAY_FLEX ||
-                                parent->display == STYLE_DISPLAY_INLINE_FLEX ||
-                                parent->display == STYLE_DISPLAY_GRID ||
-                                parent->display == STYLE_DISPLAY_INLINE_GRID);
-  if (dom_type(pn) == DOM_NODE_DOCUMENT ||
-      c.position == STYLE_POSITION_ABSOLUTE ||
-      c.position == STYLE_POSITION_FIXED || item)
-    c.display = blockify(c.display);
-
+  compute_all(e, s->node, env, slot, parent, holds_items(parent),
+              s->node == dom_html(e->doc), &c);
+  c.content = NULL; /* only for ::before and ::after */
+  if (!e->nomem)
+    take_over(e, &s->anim, s->pass != 0 ? &s->cs : NULL, &c);
   if (e->nomem)
     return 0;
+  if (!e->layout_touched)
+    e->layout_touched = s->pass == 0 || !same_layout(&s->cs, &c);
   s->cs = c;
   s->pass = e->pass;
-  return 1;
+  for (int i = 0; i < STYLE_PSEUDO_COUNT && !e->nomem; ++i)
+    if (s->pseudo[i] != NULL || (e->flags & CSS_SEL_F_ELEMENT))
+      restyle_pseudo(e, s, nmatched, i);
+  if (!e->nomem)
+    note_animated(e, s);
+  return !e->nomem;
 }
 
 /* --- the incremental walk ----------------------------------------------- */
@@ -1466,6 +1711,62 @@ static void scan_style_changes(style_engine *e) {
 }
 
 
+void style_set_time(style_engine *e, double ms) {
+  if (e == NULL)
+    return;
+  e->time_moved |= !e->has_time || ms != e->now;
+  e->has_time = 1;
+  e->now = ms;
+}
+
+int style_animating(const style_engine *e) {
+  return e != NULL && e->nanimated > 0;
+}
+
+/* Only time has passed: restyles the elements in transition, and what is
+ * inside those that pass something on. */
+static style_status advance(style_engine *e, size_t *count) {
+  for (size_t i = 0; i < e->nanimated; ++i) {
+    style_node *s = e->animated[i];
+    if (s->pass == e->pass)
+      continue; /* done with one it is in */
+    dom_node *top = s->node, *pn = dom_parent(top);
+    style_computed old = s->cs;
+    if (!restyle(e, s, dom_type(pn) == DOM_NODE_ELEMENT ? rec(pn) : NULL))
+      return STYLE_ERR_NOMEM;
+    ++*count;
+    style_length a = old.line_height, b = s->cs.line_height;
+    if (!e->inherits_oddly && old.font_size == s->cs.font_size &&
+        old.letter_spacing == s->cs.letter_spacing && a.unit == b.unit &&
+        a.value == b.value &&
+        memcmp(&old.color, &s->cs.color, sizeof old.color) == 0)
+      continue;
+    for (dom_node *n = dom_next_in_tree(top, top); n != NULL;
+         n = dom_next_in_tree(top, n)) {
+      if (dom_type(n) != DOM_NODE_ELEMENT || rec(n) == NULL)
+        continue;
+      if (!restyle(e, rec(n), rec(dom_parent(n))))
+        return STYLE_ERR_NOMEM;
+      ++*count;
+    }
+  }
+  return STYLE_OK;
+}
+
+/* Drops the elements whose transitions are over from the list. */
+static void prune_animated(style_engine *e) {
+  size_t keep = 0;
+  for (size_t i = 0; i < e->nanimated; ++i) {
+    style_node *s = e->animated[i];
+    s->animated = s->anim != NULL;
+    for (int k = 0; k < STYLE_PSEUDO_COUNT; ++k)
+      s->animated |= s->pseudo[k] != NULL && s->pseudo[k]->anim != NULL;
+    if (s->animated)
+      e->animated[keep++] = s;
+  }
+  e->nanimated = keep;
+}
+
 style_status style_compute(style_engine *e, size_t *restyled) {
   if (restyled != NULL)
     *restyled = 0;
@@ -1483,6 +1784,9 @@ style_status style_compute(style_engine *e, size_t *restyled) {
       return STYLE_ERR_NOMEM;
     e->restyle_all = 1;
   }
+  /* values that come and go (shadows in transition) fill the pool */
+  if (e->pool.size > e->pool_base * 2 + 4096)
+    e->restyle_all = 1;
 
   if (++e->pass == 0)
     e->pass = 1; /* 0 means "never styled" */
@@ -1498,6 +1802,24 @@ style_status style_compute(style_engine *e, size_t *restyled) {
   size_t count = 0;
 
   dom_node *root = dom_root(e->doc);
+  int tick = e->time_moved && e->nanimated > 0;
+  int only_time = tick && !all && dom_dirty(root) == 0;
+  e->layout_touched = !only_time; /* else find out */
+  if (only_time) {
+    style_status st = advance(e, &count);
+    if (st != STYLE_OK)
+      return st;
+    e->time_moved = 0;
+    prune_animated(e);
+    ++e->generation;
+    if (e->layout_touched)
+      ++e->layout_generation;
+    if (restyled != NULL)
+      *restyled = count;
+    return STYLE_OK;
+  }
+  for (size_t i = 0; tick && i < e->nanimated; ++i)
+    dom_mark_dirty(e->animated[i]->node, DOM_DIRTY_STYLE);
   for (dom_node *n = dom_first_child(root); n != NULL;) {
     if (dom_type(n) != DOM_NODE_ELEMENT) {
       n = dom_next_skip_children(root, n);
@@ -1530,11 +1852,17 @@ style_status style_compute(style_engine *e, size_t *restyled) {
       n = dom_next_skip_children(root, n);
     }
   }
-  if (all)
+  if (all) {
     free_map(&e->old_pool); /* and leaves it empty */
+    e->pool_base = e->pool.size;
+  }
+  e->time_moved = 0;
+  prune_animated(e);
   e->restyle_all = 0;
-  if (count > 0)
+  if (count > 0) {
     ++e->generation;
+    ++e->layout_generation;
+  }
   if (restyled != NULL)
     *restyled = count;
   return STYLE_OK;
@@ -1549,6 +1877,15 @@ const style_computed *style_get(const style_engine *e, const dom_node *el) {
   return s != NULL && s->pass != 0 ? &s->cs : NULL;
 }
 
+const style_computed *style_get_pseudo(const style_engine *e,
+                                       const dom_node *el,
+                                       style_pseudo which) {
+  if (style_get(e, el) == NULL || (unsigned)which >= STYLE_PSEUDO_COUNT)
+    return NULL;
+  const pseudo_rec *p = rec(el)->pseudo[which];
+  return p != NULL ? &p->cs : NULL;
+}
+
 void **style_layout_slot(const style_engine *e, const dom_node *el) {
   if (e == NULL || el == NULL || dom_type(el) != DOM_NODE_ELEMENT)
     return NULL;
@@ -1558,6 +1895,10 @@ void **style_layout_slot(const style_engine *e, const dom_node *el) {
 
 uint32_t style_generation(const style_engine *e) {
   return e != NULL ? e->generation : 0;
+}
+
+uint32_t style_layout_generation(const style_engine *e) {
+  return e != NULL ? e->layout_generation : 0;
 }
 
 const char *style_status_str(style_status status) {
@@ -1602,6 +1943,9 @@ style_status style_selector_parse(const char *selector, style_selector **out) {
   css_sel_result r = b < end ? css_parse_selectors(b, end, &s->arena, &s->list)
                              : CSS_SEL_INVALID;
   css_tokens_free(&toks);
+  for (size_t i = 0; r == CSS_SEL_OK && i < s->list.count; ++i)
+    if (s->list.items[i].element)
+      r = CSS_SEL_INVALID; /* ::before is no element to find */
   if (r != CSS_SEL_OK) {
     style_selector_free(s);
     return r == CSS_SEL_NOMEM ? STYLE_ERR_NOMEM : STYLE_ERR_INVALID_ARG;

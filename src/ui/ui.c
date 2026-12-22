@@ -807,6 +807,13 @@ void ui_set_scale(ui *u, float scale) {
     u->scale = scale;
 }
 
+void ui_set_time(ui *u, double ms) {
+  if (u != NULL)
+    page_set_time(u->page, ms);
+}
+
+int ui_animating(const ui *u) { return u != NULL && page_animating(u->page); }
+
 ui_status ui_update(ui *u, float width, float height, int *changed) {
   if (changed != NULL)
     *changed = 0;
