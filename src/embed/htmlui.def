@@ -122,3 +122,9 @@ EXPORTS
   ui_set_time
   ui_animating
   ui_app_set_time
+  ui_scale
+  ui_media_get
+  ui_media_play
+  ui_media_pause
+  ui_media_seek
+  ui_media_set_volume

@@ -2,6 +2,7 @@
  * ui_app_test.c - a ui rendered offscreen: input changes what is on the
  * screen; saved files reload; invalidation from another thread.
  */
+#include "media.h"
 #include "text.h"
 #include "ui_app.h"
 #include "ui_os.h"
@@ -361,6 +362,199 @@ UT_TEST(transitions_run_by_the_clock) {
   teardown();
 }
 
+static void object_fit_files(void) { write_bmp("w.bmp", 40, 20, 0xFF0000, 0x0000FF); }
+
+UT_TEST(object_fit_places_pictures) {
+  setup_page(0,
+             "<!doctype html><style>body{margin:0}img{display:block;width:80px;"
+             "height:80px;background:rgb(0,255,0)}</style>"
+             "<img src=w.bmp style='object-fit:contain'>"
+             "<img src=w.bmp style='object-fit:cover'>"
+             "<img src=w.bmp style='object-fit:none'>",
+             object_fit_files);
+  frame();
+  UT_ASSERT_EQ_UINT(0x00FF00, rgb(10, 10)); /* bars above and below */
+  UT_ASSERT_EQ_UINT(0xFF0000, rgb(10, 40));
+  UT_ASSERT_EQ_UINT(0x0000FF, rgb(70, 40));
+  UT_ASSERT_EQ_UINT(0xFF0000, rgb(2, 82)); /* all covered, cut at the sides */
+  UT_ASSERT_EQ_UINT(0x0000FF, rgb(78, 158));
+  UT_ASSERT_EQ_UINT(0xFFFFFF, rgb(85, 120));
+  UT_ASSERT_EQ_UINT(0x00FF00, rgb(10, 200)); /* at its own size */
+  UT_ASSERT_EQ_UINT(0xFF0000, rgb(25, 200));
+  teardown();
+}
+
+static char media_log[256];
+
+static void on_media_event(ui *u, ui_event *ev, void *ud) {
+  (void)u;
+  (void)ev;
+  strncat(media_log, ud, sizeof media_log - strlen(media_log) - 1);
+}
+
+static void log_media(void) {
+  static const struct {
+    ui_event_type type;
+    char name[2];
+  } types[] = {{UI_EV_MEDIA_LOADED, "L"}, {UI_EV_MEDIA_ERROR, "X"},
+               {UI_EV_MEDIA_PLAY, "P"},   {UI_EV_MEDIA_PAUSE, "p"},
+               {UI_EV_MEDIA_ENDED, "E"},  {UI_EV_MEDIA_TIME, "t"}};
+  media_log[0] = '\0';
+  for (size_t i = 0; i < sizeof types / sizeof types[0]; ++i)
+    UT_ASSERT_EQ_INT(UI_OK, ui_on(ui_app_ui(app), "video, audio",
+                                  types[i].type, on_media_event,
+                                  (void *)types[i].name));
+}
+
+static dom_node *by_id(const char *id) {
+  return dom_get_by_id(ui_document(ui_app_ui(app)), id);
+}
+
+static ui_media_state media_state_of(const char *id) {
+  ui_media_state s;
+  UT_ASSERT_EQ_INT(UI_OK, ui_media_get(ui_app_ui(app), by_id(id), &s));
+  return s;
+}
+
+static void at(double ms) {
+  ui_app_set_time(app, ms);
+  frame();
+}
+
+/* Close to 0xRRGGBB: decoded pictures are not exact. */
+static int like(uint32_t a, uint32_t b) {
+  for (int i = 0; i < 24; i += 8)
+    if (abs((int)(a >> i & 255) - (int)(b >> i & 255)) > 24)
+      return 0;
+  return 1;
+}
+
+UT_TEST(video_plays_in_the_page) {
+  if (media_ffmpeg_version() == 0)
+    UT_SKIP("FFmpeg's libraries are not installed");
+  setup_page(0,
+             "<!doctype html><style>body{margin:0}video{display:block}</style>"
+             "<video id=v><source src=missing.mp4>"
+             "<source src='" UI_TEST_MEDIA_DIR "/clip.mp4'></video>"
+             "<div id=box style='height:20px;background:lime'></div>",
+             NULL);
+  log_media();
+  at(0);
+  at(0); /* the missing one failed: the next */
+  at(0);
+  UT_ASSERT_EQ_STR("L", media_log);
+  ui_media_state s = media_state_of("v");
+  UT_ASSERT(s.ready && s.has_video && !s.playing && s.error == NULL);
+  UT_ASSERT_EQ_STR("Two colours", s.title);
+  UT_ASSERT(like(0xFF0000, rgb(5, 5))); /* its first picture, at its size */
+  UT_ASSERT(like(0xFF0000, rgb(63, 47)));
+  UT_ASSERT_EQ_UINT(0x00FF00, rgb(5, 50));
+  UT_ASSERT_EQ_INT(UI_OK, ui_media_play(ui_app_ui(app), by_id("v")));
+  at(500);
+  UT_ASSERT(like(0xFF0000, rgb(5, 5)));
+  at(1200);
+  UT_ASSERT(like(0x0000FF, rgb(5, 5)));
+  UT_ASSERT(strncmp(media_log, "LPtt", 4) == 0);
+  at(2500);
+  at(2500);
+  UT_ASSERT_EQ_STR("LPttptE", media_log);
+  UT_ASSERT(media_state_of("v").ended);
+  UT_ASSERT_EQ_INT(UI_OK, ui_media_seek(ui_app_ui(app), by_id("v"), 0.2));
+  at(2500);
+  UT_ASSERT(like(0xFF0000, rgb(5, 5)));
+  /* another file */
+  dom_set_attr(by_id("v"), "src", UI_TEST_MEDIA_DIR "/turned.mp4");
+  at(2600);
+  at(2600);
+  s = media_state_of("v");
+  UT_ASSERT_EQ_INT(48, s.width);
+  UT_ASSERT_EQ_INT(64, s.height);
+  UT_ASSERT(like(0x00FF00, rgb(5, 60)));
+  dom_remove(by_id("v"));
+  at(2700);
+  UT_ASSERT_EQ_UINT(0x00FF00, rgb(100, 10)); /* the box moved up */
+  teardown();
+}
+
+static void tone_file(void) { /* a second of silence, 8-bit mono */
+  char path[OS_PATH_MAX];
+  snprintf(path, sizeof path, "%s/a.wav", dir);
+  FILE *f = fopen(path, "wb");
+  UT_ASSERT_NOT_NULL(f);
+  static uint8_t b[44 + 8000] = "RIFF\x64\x1F\0\0WAVEfmt \x10\0\0\0\1\0\1\0"
+                                "\x40\x1F\0\0\x40\x1F\0\0\1\0\x8\0data\x40\x1F";
+  memset(b + 44, 128, 8000);
+  fwrite(b, 1, sizeof b, f);
+  fclose(f);
+}
+
+static void click_at(int x, int y) {
+  inject(PLAT_EV_MOUSE_MOVE, x, y, 0);
+  inject(PLAT_EV_MOUSE_DOWN, x, y, 0);
+  inject(PLAT_EV_MOUSE_UP, x, y, 0);
+}
+
+static void press(int key) {
+  plat_event e;
+  memset(&e, 0, sizeof e);
+  e.type = PLAT_EV_KEY_DOWN;
+  e.key = key;
+  ui_app_inject(app, &e);
+}
+
+UT_TEST(audio_controls_work) {
+  setup_page(0,
+             "<!doctype html><style>body{margin:0}audio{display:block;"
+             "width:200px}</style><audio id=a controls src=a.wav></audio>"
+             "<audio id=h src=a.wav loop></audio>"
+             "<audio id=bad src=nothing.wav></audio>",
+             tone_file);
+  log_media();
+  at(0);
+  at(0);
+  UT_ASSERT_EQ_UINT(0xF0F0F0, rgb(100, 5)); /* the bar */
+  UT_ASSERT(strchr(media_log, 'X') != NULL);
+  UT_ASSERT_NOT_NULL(media_state_of("bad").error);
+  UT_ASSERT(media_state_of("a").duration == 1);
+  UT_ASSERT(!media_state_of("a").playing);
+  click_at(20, 20); /* the button */
+  UT_ASSERT(media_state_of("a").playing);
+  at(300);
+  UT_ASSERT(media_state_of("a").time > 0.29);
+  click_at(20, 20);
+  UT_ASSERT(!media_state_of("a").playing);
+  /* the slider, left of the time and mute: to its end */
+  inject(PLAT_EV_MOUSE_DOWN, 130, 20, 0);
+  double t = media_state_of("a").time;
+  UT_ASSERT_MSG(t > 0.3, "%g", t);
+  inject(PLAT_EV_MOUSE_MOVE, 0, 20, 0);
+  UT_ASSERT(media_state_of("a").time == 0);
+  inject(PLAT_EV_MOUSE_MOVE, 199, 100, 0); /* it holds on */
+  UT_ASSERT(media_state_of("a").time == 1);
+  inject(PLAT_EV_MOUSE_UP, 199, 100, 0);
+  UT_ASSERT(!media_state_of("a").playing);
+  /* it has the focus */
+  UT_ASSERT(ui_focused(ui_app_ui(app)) == by_id("a"));
+  press('M');
+  UT_ASSERT(media_state_of("a").muted);
+  press(PLAT_KEY_DOWN);
+  UT_ASSERT(media_state_of("a").volume < 0.95f);
+  UT_ASSERT(!media_state_of("a").muted);
+  press(PLAT_KEY_LEFT);
+  UT_ASSERT(media_state_of("a").time == 0);
+  press(PLAT_KEY_SPACE);
+  UT_ASSERT(media_state_of("a").playing);
+  /* without controls nothing shows, and it plays all the same */
+  UT_ASSERT_EQ_UINT(0xFFFFFF, rgb(100, 60));
+  UT_ASSERT_EQ_INT(UI_OK, ui_media_play(ui_app_ui(app), by_id("h")));
+  at(1900);
+  UT_ASSERT(media_state_of("h").playing); /* looping */
+  UT_ASSERT_EQ_INT(UI_ERR_INVALID_ARG,
+                   ui_media_play(ui_app_ui(app), dom_body(ui_document(
+                                                     ui_app_ui(app)))));
+  teardown();
+}
+
 int main(void) {
   static const ut_case cases[] = {
       UT_CASE(input_changes_what_is_drawn),
@@ -372,6 +566,9 @@ int main(void) {
       UT_CASE(a_full_image_atlas_is_cleared_for_the_frame),
       UT_CASE(typed_text_appears_in_a_field),
       UT_CASE(transitions_run_by_the_clock),
+      UT_CASE(object_fit_places_pictures),
+      UT_CASE(video_plays_in_the_page),
+      UT_CASE(audio_controls_work),
   };
   text_global_init(); /* HarfBuzz's process-wide tables, freed at exit */
   ut_set_teardown(teardown);

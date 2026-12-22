@@ -115,6 +115,12 @@
   X((long long)UI_EV_INPUT) \
   X((long long)UI_EV_CHANGE) \
   X((long long)UI_EV_SUBMIT) \
+  X((long long)UI_EV_MEDIA_LOADED) \
+  X((long long)UI_EV_MEDIA_ERROR) \
+  X((long long)UI_EV_MEDIA_PLAY) \
+  X((long long)UI_EV_MEDIA_PAUSE) \
+  X((long long)UI_EV_MEDIA_ENDED) \
+  X((long long)UI_EV_MEDIA_TIME) \
   X((long long)UI_EV_COUNT) \
   X((long long)DOM_OK) \
   X((long long)DOM_ERR_INVALID_ARG) \

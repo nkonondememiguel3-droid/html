@@ -30,6 +30,7 @@ struct ui_images {
   size_t n, cap;
   uint32_t next_id;
   int overflowed;
+  const ui *ui;
 };
 
 static int is_absolute(const char *s) {
@@ -40,17 +41,20 @@ static int is_url(const char *s) {
   return strstr(s, "://") != NULL || strncmp(s, "data:", 5) == 0;
 }
 
+int ui_local_path(const char *folder, const char *src, char *out,
+                  size_t cap) {
+  if (is_url(src))
+    return 0;
+  int n = is_absolute(src) ? snprintf(out, cap, "%s", src)
+                           : snprintf(out, cap, "%s/%s", folder, src);
+  return n > 0 && (size_t)n < cap;
+}
+
 static void load(ui_images *m, entry *en) {
   image_free(&en->img);
-  en->ok = 0;
-  if (is_url(en->src))
-    return; /* only local files */
   char path[MAX_SRC * 2];
-  if (is_absolute(en->src))
-    snprintf(path, sizeof path, "%s", en->src);
-  else
-    snprintf(path, sizeof path, "%s/%s", m->folder, en->src);
-  en->ok = image_load_file(path, &en->img) == IMAGE_OK;
+  en->ok = ui_local_path(m->folder, en->src, path, sizeof path) &&
+           image_load_file(path, &en->img) == IMAGE_OK;
 }
 
 static char *dup_str(const char *s) {
@@ -125,15 +129,37 @@ static int size_cb(void *ud, const dom_node *el, float *w, float *h) {
   return LAYOUT_REPLACED;
 }
 
-static void paint_cb(void *ud, const dom_node *el, dl_list *list,
-                     dl_rect rect, dl_radii radii, float opacity) {
-  ui_images *m = ud;
-  char src[MAX_SRC];
-  if (!src_of(el, src, sizeof src))
-    return;
-  entry *en = find(m, src, 0);
+const char *ui_images_folder(const ui_images *m) { return m->folder; }
+void ui_images_set_ui(ui_images *m, const ui *u) { m->ui = u; }
+
+int ui_images_size(ui_images *m, const char *src, float *w, float *h) {
+  entry *en = find(m, src, 1);
   if (en == NULL || !en->ok)
-    return;
+    return 0;
+  *w = (float)en->img.width;
+  *h = (float)en->img.height;
+  return 1;
+}
+
+dl_rect ui_object_rect(const ui *u, const dom_node *el, dl_rect r, float w,
+                       float h) {
+  const style_computed *cs = u ? style_get(page_styles(ui_page(u)), el) : NULL;
+  int fit = cs != NULL ? cs->object_fit : STYLE_FIT_FILL;
+  if (fit == STYLE_FIT_FILL || !(w > 0) || !(h > 0))
+    return r;
+  float kx = r.w / w, ky = r.h / h;
+  float whole = kx < ky ? kx : ky; /* the scale at which all of it fits */
+  float own = ui_scale(u);
+  float k = fit == STYLE_FIT_CONTAIN ? whole
+            : fit == STYLE_FIT_COVER ? (kx > ky ? kx : ky)
+            : fit == STYLE_FIT_NONE  ? own
+                                     : (whole < own ? whole : own);
+  dl_rect o = {r.x + (r.w - w * k) / 2, r.y + (r.h - h * k) / 2, w * k, h * k};
+  return o;
+}
+
+static void draw(ui_images *m, entry *en, dl_list *list, dl_rect rect,
+                 dl_radii radii, float opacity) {
   /* the atlas copy: the smallest power-of-two side covering the drawn
    * size, or the image itself when that is no smaller */
   uint32_t natural = en->img.width > en->img.height ? en->img.width
@@ -177,6 +203,30 @@ static void paint_cb(void *ud, const dom_node *el, dl_list *list,
   dl_image(list, rect, radii,
            dl_make_rect((float)r.x, (float)r.y, (float)r.w, (float)r.h),
            tint);
+}
+
+int ui_images_draw(ui_images *m, const char *src, const dom_node *el,
+                   dl_list *list, dl_rect r, dl_radii radii, float opacity) {
+  entry *en = find(m, src, 0);
+  if (en == NULL || !en->ok)
+    return 0;
+  dl_rect o = ui_object_rect(m->ui, el, r, (float)en->img.width,
+                             (float)en->img.height);
+  if (memcmp(&o, &r, sizeof o) == 0) {
+    draw(m, en, list, r, radii, opacity);
+  } else {
+    dl_push_clip(list, r, radii);
+    draw(m, en, list, o, dl_uniform_radii(0), opacity);
+    dl_pop_clip(list);
+  }
+  return 1;
+}
+
+static void paint_cb(void *ud, const dom_node *el, dl_list *list,
+                     dl_rect rect, dl_radii radii, float opacity) {
+  char src[MAX_SRC];
+  if (is_img(el) && src_of(el, src, sizeof src))
+    ui_images_draw(ud, src, el, list, rect, radii, opacity);
 }
 
 ui_images *ui_images_create(const char *folder, uint32_t atlas_size) {

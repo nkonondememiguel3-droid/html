@@ -109,7 +109,10 @@ static void on_release(dom_node *el, void *ud) {
   forget(&u->pressed, el);
   forget(&u->last_down, el);
   forget(&u->focused, el);
+  forget(&u->media_drag, el);
   forms_forget(u, el);
+  if (u->media != NULL)
+    u->media->forget(u->media_ud, el);
   for (frame *f = u->frames; f != NULL; f = f->outer) {
     for (size_t i = 0; i < f->len; ++i)
       forget(&f->nodes[i], el);
@@ -124,7 +127,8 @@ static void on_release(dom_node *el, void *ud) {
 
 static int bubbles(ui_event_type t) {
   return t != UI_EV_MOUSE_ENTER && t != UI_EV_MOUSE_LEAVE &&
-         t != UI_EV_FOCUS && t != UI_EV_BLUR && t != UI_EV_SCROLL;
+         t != UI_EV_FOCUS && t != UI_EV_BLUR && t != UI_EV_SCROLL &&
+         !(t >= UI_EV_MEDIA_LOADED && t <= UI_EV_MEDIA_TIME);
 }
 
 /* Runs the handlers for ev on its target and (if it bubbles) up the
@@ -189,11 +193,58 @@ static void click_with(ui *u, dom_node *target, const plat_event *e) {
     ev.mods = e->mods;
   }
   dispatch(u, &ev); /* clears ev.target if a handler frees it */
-  if (!ev.default_prevented && ev.target != NULL)
-    forms_activate(u, ev.target);
+  if (ev.default_prevented || ev.target == NULL)
+    return;
+  if (!forms_activate(u, ev.target) && e != NULL &&
+      ui__has_controls(ev.target) && u->media != NULL)
+    u->media->click(u->media_ud, ev.target);
 }
 
 void ui__click(ui *u, dom_node *target) { click_with(u, target, NULL); }
+
+/* --- media: passed on to whoever plays it ----------------------------------- */
+
+int ui__has_controls(const dom_node *n) {
+  return (tag_is(n, "video") || tag_is(n, "audio")) && has_attr(n, "controls");
+}
+
+void ui__set_media(ui *u, const media_ops *ops, void *ud) {
+  u->media = ops;
+  u->media_ud = ud;
+}
+
+static int media_ready(const ui *u, const dom_node *el) {
+  return u != NULL && u->media != NULL && el != NULL;
+}
+
+ui_status ui_media_get(ui *u, dom_node *el, ui_media_state *out) {
+  if (out != NULL)
+    memset(out, 0, sizeof *out);
+  return media_ready(u, el) && out != NULL
+             ? u->media->get(u->media_ud, el, out)
+             : UI_ERR_INVALID_ARG;
+}
+
+ui_status ui_media_play(ui *u, dom_node *el) {
+  return media_ready(u, el) ? u->media->play(u->media_ud, el, 1)
+                            : UI_ERR_INVALID_ARG;
+}
+
+ui_status ui_media_pause(ui *u, dom_node *el) {
+  return media_ready(u, el) ? u->media->play(u->media_ud, el, 0)
+                            : UI_ERR_INVALID_ARG;
+}
+
+ui_status ui_media_seek(ui *u, dom_node *el, double seconds) {
+  return media_ready(u, el) ? u->media->seek(u->media_ud, el, seconds)
+                            : UI_ERR_INVALID_ARG;
+}
+
+ui_status ui_media_set_volume(ui *u, dom_node *el, float volume, int muted) {
+  return media_ready(u, el)
+             ? u->media->volume(u->media_ud, el, volume, muted)
+             : UI_ERR_INVALID_ARG;
+}
 
 /* --- layout and hit testing ---------------------------------------------- */
 
@@ -291,7 +342,7 @@ static int focus_index(const ui *u, const dom_node *n) {
        tag_is(n, "textarea")) &&
       !has_attr(n, "disabled"))
     return 0;
-  if (tag_is(n, "a") && has_attr(n, "href"))
+  if ((tag_is(n, "a") && has_attr(n, "href")) || ui__has_controls(n))
     return 0;
   return -2;
 }
@@ -511,8 +562,16 @@ static void mouse_down(ui *u, const plat_event *e) {
   while (is_element(n) && !focusable(u, n))
     n = dom_parent(n);
   ui_focus(u, is_element(n) ? n : NULL);
-  if (target != NULL && e->button == PLAT_BUTTON_LEFT)
-    forms_mouse_down(u, target, e->mods);
+  if (target == NULL || e->button != PLAT_BUTTON_LEFT)
+    return;
+  float x = u->mx, y = u->my + u->scroll_y;
+  if (ui__has_controls(target) && u->media != NULL &&
+      layout_to_local(lay(u), target, &x, &y)) {
+    if (u->media->mouse_down(u->media_ud, target, x, y))
+      u->media_drag = target;
+    return;
+  }
+  forms_mouse_down(u, target, e->mods);
 }
 
 static void mouse_up(ui *u, const plat_event *e) {
@@ -538,6 +597,12 @@ static void mouse_up(ui *u, const plat_event *e) {
   dom_node *pressed = u->pressed;
   u->pressed = NULL;
   dom_node *c = pressed && target ? common_ancestor(pressed, target) : NULL;
+  if (u->media_drag != NULL) { /* the press was for the controls */
+    if (u->media != NULL)
+      u->media->mouse_up(u->media_ud, u->media_drag);
+    u->media_drag = NULL;
+    return;
+  }
   if (c != NULL)
     click_with(u, c, e);
 }
@@ -565,6 +630,9 @@ static void key_down(ui *u, const plat_event *e) {
   ev.repeat = e->repeat;
   dispatch(u, &ev);
   if (ev.default_prevented || forms_key(u, e))
+    return;
+  if (u->focused != NULL && ui__has_controls(u->focused) && u->media != NULL &&
+      u->media->key(u->media_ud, u->focused, e))
     return;
   dom_node *from = u->focused != NULL ? u->focused : u->last_down;
   int shift = (e->mods & PLAT_MOD_SHIFT) != 0;
@@ -631,6 +699,12 @@ int ui_handle(ui *u, const plat_event *e) {
       ev.mods = e->mods;
       dispatch(u, &ev);
     }
+    float x = u->mx, y = u->my + u->scroll_y;
+    if (u->media_drag != NULL && u->media != NULL &&
+        layout_to_local(lay(u), u->media_drag, &x, &y)) {
+      u->media->mouse_drag(u->media_ud, u->media_drag, x, y);
+      changed = 1;
+    }
     if (u->selecting != NULL && u->pressed != NULL) {
       forms_mouse_drag(u);
       changed = 1;
@@ -696,6 +770,9 @@ static void on_reload(page *p, void *ud) {
   u->hover.len = u->active.len = 0;
   u->pressed = u->last_down = NULL;
   forms_clear(u);
+  u->media_drag = NULL;
+  if (u->media != NULL)
+    u->media->clear(u->media_ud);
   style_engine *s = page_styles(p);
   style_set_release_listener(s, on_release, u);
   dom_node *root = dom_root(page_document(p));
@@ -806,6 +883,8 @@ void ui_set_scale(ui *u, float scale) {
   if (u != NULL && scale > 0)
     u->scale = scale;
 }
+
+float ui_scale(const ui *u) { return u != NULL ? u->scale : 1; }
 
 void ui_set_time(ui *u, double ms) {
   if (u != NULL)

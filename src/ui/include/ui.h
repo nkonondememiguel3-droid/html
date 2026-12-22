@@ -37,6 +37,12 @@
  * `checked` attribute (so :checked styles follow). <select> is not
  * interactive yet; values do not survive an HTML reload.
  *
+ * Media. ui_app plays <audio> and <video> (src, or <source> elements to
+ * choose from; autoplay, loop, muted, poster, controls). With `controls` a
+ * bar with a play button, a slider, the time and the volume is drawn and
+ * works with the mouse and, once focused, the keyboard: Space, the arrows,
+ * M. Without it, use the ui_media functions from your own buttons.
+ *
  * Headless use (tests, tools): create a ui, call ui_update with a size,
  * feed it events with ui_handle. ui_app.h runs one in a window.
  *
@@ -88,6 +94,13 @@ typedef enum ui_event_type {
                            or a text field left (blur, Enter) changed */
   UI_EV_SUBMIT,         /* bubbles; to a <form>: Enter in one of its text
                            fields, or a click on its submit button */
+ /* audio and video elements; none of these bubble */
+  UI_EV_MEDIA_LOADED, /* its size and length are known */
+  UI_EV_MEDIA_ERROR,  /* it cannot be played: ui_media_get says why */
+  UI_EV_MEDIA_PLAY,
+  UI_EV_MEDIA_PAUSE,  /* also when it ends, before ENDED */
+  UI_EV_MEDIA_ENDED,
+  UI_EV_MEDIA_TIME,   /* its position changed: some four times a second */
   UI_EV_COUNT
 } ui_event_type;
 
@@ -128,6 +141,7 @@ void ui_prevent_default(ui_event *event);
 
 /* Physical pixels per CSS px (default 1). */
 void ui_set_scale(ui *ui, float scale);
+float ui_scale(const ui *ui);
 
 /* The time, for CSS transitions: see page_set_time. */
 void ui_set_time(ui *ui, double ms);
@@ -172,6 +186,31 @@ int ui_checked(const ui *ui, const dom_node *element);
 /* Checks or unchecks a checkbox or radio (a radio's group follows);
  * fires no event. */
 ui_status ui_set_checked(ui *ui, dom_node *element, int checked);
+
+/* --- audio and video (in a ui_app) ------------------------------------------ */
+
+typedef struct ui_media_state {
+  int ready;         /* the file is open, or failed to */
+  const char *error; /* what is wrong with it; NULL: nothing */
+  int has_audio, has_video;
+  int width, height; /* of the video, its natural size */
+  double duration, time; /* seconds; a duration of 0 is unknown */
+  int playing, ended, seeking;
+  float volume; /* 0..1 */
+  int muted;
+  const char *title, *artist; /* as the file says; "" if it does not */
+} ui_media_state;
+
+/* `element` is an <audio> or <video>, in the page or not. The strings are
+ * good until the file is changed. UI_ERR_INVALID_ARG for other elements,
+ * without a src, and when no ui_app runs the page. */
+ui_status ui_media_get(ui *ui, dom_node *element, ui_media_state *out);
+ui_status ui_media_play(ui *ui, dom_node *element); /* from the start if it
+                                                       had ended */
+ui_status ui_media_pause(ui *ui, dom_node *element);
+ui_status ui_media_seek(ui *ui, dom_node *element, double seconds);
+ui_status ui_media_set_volume(ui *ui, dom_node *element, float volume,
+                              int muted);
 
 /* Where Ctrl+C / X / V go. `get` returns a malloc'd UTF-8 string (or
  * NULL); ui frees it. NULL: a clipboard inside ui (the default). */

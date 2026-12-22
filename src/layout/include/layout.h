@@ -98,8 +98,8 @@ void layout_set_measurer(layout_engine *engine,
 void layout_get_measurer(const layout_engine *engine,
                          layout_text_measurer *out);
 
-/* Replaced elements: img, input, textarea, select, button, canvas and
- * video are offered to `size`. Returning 1 makes the element replaced: it
+/* Replaced elements: img, input, textarea, select, button, canvas, video
+ * and audio are offered to `size`. Returning 1 makes the element replaced: it
  * gets no child boxes, is sized from its natural size (*w, *h in CSS px;
  * a negative value: none), the width/height attributes and CSS, and its
  * content box is drawn by `paint`. Returning 0 lays it out as usual.

@@ -700,6 +700,12 @@ static const kwmap k_cursor[] = {
     {"ns-resize", STYLE_CURSOR_NS_RESIZE},
     {"row-resize", STYLE_CURSOR_NS_RESIZE},
     {NULL, 0}};
+static const kwmap k_object_fit[] = {{"fill", STYLE_FIT_FILL},
+                                     {"contain", STYLE_FIT_CONTAIN},
+                                     {"cover", STYLE_FIT_COVER},
+                                     {"none", STYLE_FIT_NONE},
+                                     {"scale-down", STYLE_FIT_SCALE_DOWN},
+                                     {NULL, 0}};
 static const kwmap k_font_style[] = {{"normal", STYLE_FONT_NORMAL},
                                      {"italic", STYLE_FONT_ITALIC},
                                      {"oblique", STYLE_FONT_OBLIQUE},
@@ -875,6 +881,7 @@ static const prop_info k_props[CSS_PROP_COUNT] = {
     [CSS_PROP_BACKGROUND_COLOR] = {"background-color", K_COLOR, 0, NULL},
     [CSS_PROP_OPACITY] = {"opacity", K_OPACITY, 0, NULL},
     [CSS_PROP_CURSOR] = {"cursor", K_KEYWORD, 1, k_cursor},
+    [CSS_PROP_OBJECT_FIT] = {"object-fit", K_KEYWORD, 0, k_object_fit},
     [CSS_PROP_FONT_FAMILY] = {"font-family", K_FONT_FAMILY, 1, NULL},
     [CSS_PROP_FONT_SIZE] = {"font-size", K_FONT_SIZE, 1, NULL},
     [CSS_PROP_FONT_WEIGHT] = {"font-weight", K_FONT_WEIGHT, 1, NULL},
@@ -1760,7 +1767,7 @@ static int is_known_unsupported(const char *name, size_t len) {
       "overflow-wrap",   "list-style-image",
       "vertical-align",   "text-transform",
       "font-variant",    "will-change",      "appearance",
-      "outline-offset",  "resize",           "object-fit",
+      "outline-offset",  "resize",           "object-position",
       NULL};
   if (len >= 1 && name[0] == '-')
     return 1; /* vendor prefix */

@@ -969,7 +969,8 @@ static int tag_is(const char *tag, size_t len, const char *name) {
 static int is_replaced(layout_engine *e, const dom_node *el, float *w,
                        float *h) {
   static const char *const k_candidates[] = {
-      "img", "input", "textarea", "select", "button", "canvas", "video"};
+      "img", "input", "textarea", "select", "button", "canvas", "video",
+      "audio"};
   size_t len = 0;
   const char *tag = dom_tag(el, &len);
   if (tag == NULL)

@@ -11,6 +11,7 @@
 
 #include "conc.h"
 #include "ui_images.h"
+#include "ui_media.h"
 #include "render.h"
 #include "text_layout.h"
 #include "ui_os.h"
@@ -33,6 +34,7 @@ struct ui_app {
   text_system *text;
   text_layout tl;
   ui_images *images;
+  ui_media *media;
   watch *watch;
   plat_window *window; /* NULL when headless */
   render *renderer;
@@ -47,6 +49,7 @@ struct ui_app {
   int32_t cursor;
   double now; /* the clock of ui_app_set_time */
   int own_clock;
+  double played_to; /* headless: the clock when media last went on */
   int atlas_retry; /* this frame is the second try */
 };
 
@@ -58,6 +61,15 @@ static void on_watch(void *ud) {
   ui_app *a = ud;
   if (a->window != NULL)
     plat_wake(a->window);
+}
+
+/* The media have news. From any thread. */
+static void on_media(void *ud) {
+  ui_app *a = ud;
+  if (a->window != NULL)
+    plat_wake(a->window);
+  else if (a->headless)
+    mark_dirty(a);
 }
 
 static int surface_cb(void *ud, void *instance, void *surface) {
@@ -105,7 +117,13 @@ static void draw(ui_app *a) {
   if (!a->headless)
     a->scale = (float)plat_window_dpi(a->window) / 96.0f;
   ui_set_scale(a->ui, a->scale);
-  ui_set_time(a->ui, a->own_clock ? a->now : (double)os_ticks_ms());
+  double now = a->own_clock ? a->now : (double)os_ticks_ms();
+  ui_set_time(a->ui, now);
+  if (a->headless) {
+    ui_media_advance(a->media, now - a->played_to);
+    a->played_to = now;
+  }
+  ui_media_tick(a->media);
   if (ui_update(a->ui, (float)pw / a->scale, (float)ph / a->scale, NULL) !=
       UI_OK) {
     a->failed = 1;
@@ -145,6 +163,13 @@ static void draw(ui_app *a) {
     }
     image_atlas_mark_clean(ia);
   }
+  int texture;
+  while (ui_media_upload(a->media, &texture, &px, &aw, &ah))
+    if (render_update_texture(a->renderer, texture, px, aw, ah) !=
+        RENDER_OK) {
+      a->failed = 1;
+      return;
+    }
   render_status st = render_begin_frame(a->renderer, k_clear);
   if (st == RENDER_SKIP)
     return;
@@ -193,6 +218,8 @@ static void apply_changes(ui_app *a) {
       page_invalidate_layout(ui_page(a->ui));
       done |= 1;
     }
+    if (ui_media_file_changed(a->media, paths[i]))
+      done |= 1;
   }
   if (done != 0) {
     ++a->reloads;
@@ -213,6 +240,8 @@ static void handle(ui_app *a, const plat_event *e) {
     break;
   case PLAT_EV_WAKE:
     apply_changes(a);
+    if (ui_media_tick(a->media))
+      mark_dirty(a);
     break;
   default:
     /* states and DOM settle in the layout of the next frame */
@@ -390,14 +419,22 @@ ui_status ui_app_create(const ui_app_options *o, ui_app **out) {
       goto fail;
     }
   }
+  a->media = ui_media_create(ui_images_folder(a->images), a->images,
+                             a->headless, on_media, a);
+  if (a->media == NULL) {
+    st = UI_ERR_NOMEM;
+    goto fail;
+  }
   layout_replaced_handler rh;
-  ui_images_handler(a->images, &rh);
+  ui_media_handler(a->media, &rh);
   po.replaced = &rh;
   po.on_reload = o->on_reload;
   po.reload_userdata = o->reload_userdata;
   st = ui_create(o->html_path, &po, &a->ui);
   if (st != UI_OK)
     goto fail;
+  ui_images_set_ui(a->images, a->ui);
+  ui_media_set_ui(a->media, a->ui);
   if (dl_create(&a->list) != DL_OK) {
     st = UI_ERR_NOMEM;
     goto fail;
@@ -448,7 +485,8 @@ fail:
 void ui_app_destroy(ui_app *a) {
   if (a == NULL)
     return;
-  watch_destroy(a->watch); /* first: its thread may wake the window */
+  watch_destroy(a->watch); /* first: their threads may wake the window */
+  ui_media_destroy(a->media);
   render_destroy(a->renderer);
   plat_window_destroy(a->window);
   dl_destroy(a->list);

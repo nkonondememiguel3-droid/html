@@ -120,6 +120,8 @@ typedef enum { STYLE_CURSOR_AUTO = 0, STYLE_CURSOR_DEFAULT,
                STYLE_CURSOR_CROSSHAIR, STYLE_CURSOR_GRAB,
                STYLE_CURSOR_EW_RESIZE, STYLE_CURSOR_NS_RESIZE }
     style_cursor;
+typedef enum { STYLE_FIT_FILL = 0, STYLE_FIT_CONTAIN, STYLE_FIT_COVER,
+               STYLE_FIT_NONE, STYLE_FIT_SCALE_DOWN } style_object_fit;
 enum { STYLE_DECORATION_UNDERLINE = 1, STYLE_DECORATION_OVERLINE = 2,
        STYLE_DECORATION_LINE_THROUGH = 4 };
 
@@ -249,6 +251,7 @@ typedef struct style_computed {
   style_color color, background_color;
   float opacity;
   uint8_t cursor;
+  uint8_t object_fit; /* pictures and videos in their box */
   const style_shadows *box_shadow; /* NULL: none */
   const style_transform *transform; /* NULL: none */
   style_length transform_origin[2]; /* in the border box: x, y */

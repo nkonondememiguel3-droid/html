@@ -1115,6 +1115,7 @@ static void copy_prop(style_computed *to, const style_computed *from,
   case CSS_PROP_BACKGROUND_COLOR: to->background_color = from->background_color; break;
   case CSS_PROP_OPACITY: to->opacity = from->opacity; break;
   case CSS_PROP_CURSOR: to->cursor = from->cursor; break;
+  case CSS_PROP_OBJECT_FIT: to->object_fit = from->object_fit; break;
   case CSS_PROP_FONT_FAMILY: to->font_family = from->font_family; break;
   case CSS_PROP_FONT_SIZE: to->font_size = from->font_size; break;
   case CSS_PROP_FONT_WEIGHT: to->font_weight = from->font_weight; break;
@@ -1493,6 +1494,7 @@ static void apply_value(style_engine *e, const dom_node *el, style_computed *c,
     break;
   case CSS_PROP_OPACITY: c->opacity = v->number; break;
   case CSS_PROP_CURSOR: c->cursor = (uint8_t)v->ident; break;
+  case CSS_PROP_OBJECT_FIT: c->object_fit = (uint8_t)v->ident; break;
   case CSS_PROP_FONT_FAMILY: {
     const char *f = intern(e, v->str ? v->str : "sans-serif");
     c->font_family = f ? f : "sans-serif";
@@ -1724,7 +1726,7 @@ static int same_layout(const style_computed *a, const style_computed *b) {
       c->transform = &some;
     c->opacity = 0;
     c->box_shadow = NULL;
-    c->cursor = 0;
+    c->cursor = c->object_fit = 0;
     c->transition_property = c->transition_duration = c->transition_timing =
         c->transition_delay = NULL;
   }

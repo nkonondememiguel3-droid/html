@@ -162,8 +162,10 @@ target_include_directories(textedit_test PRIVATE ${PROJECT_SOURCE_DIR}/src/ui)
 
 ui_add_test(ui_app_test
   SOURCES ui/ui_app_test.c
-  LIBS ui_app
+  LIBS ui_app ui_media
   LABELS integration gpu)
+target_compile_definitions(ui_app_test PRIVATE
+  UI_TEST_MEDIA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/media")
 
 ui_add_test(conc_test
   SOURCES conc/conc_test.c
@@ -227,3 +229,10 @@ if(WIN32) # elsewhere the test finds the library through its rpath
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
             $<TARGET_FILE:htmlui> $<TARGET_FILE_DIR:abi_test>)
 endif()
+
+ui_add_test(media_test
+  SOURCES media/media_test.c
+  LIBS ui_media
+  LABELS unit)
+target_compile_definitions(media_test PRIVATE
+  UI_TEST_MEDIA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/media")

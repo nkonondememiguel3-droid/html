@@ -20,11 +20,13 @@
 
 #include "image.h"
 #include "layout.h"
+#include "ui.h"
 
 typedef struct ui_images ui_images;
 
 /* `folder`: UTF-8, where relative src paths are read from. */
 ui_images *ui_images_create(const char *folder, uint32_t atlas_size);
+const char *ui_images_folder(const ui_images *images);
 void ui_images_destroy(ui_images *images); /* accepts NULL */
 
 void ui_images_handler(ui_images *images, layout_replaced_handler *out);
@@ -32,6 +34,24 @@ void ui_images_handler(ui_images *images, layout_replaced_handler *out);
 /* Reloads the image saved at `path` (relative to the folder) if it is
  * cached; returns 1 if so (its natural size may have changed). */
 int ui_images_file_changed(ui_images *images, const char *path);
+
+/* `ui`: whose styles say how pictures fill their boxes (object-fit). */
+void ui_images_set_ui(ui_images *images, const ui *ui);
+
+/* Draws the picture at `src`, its box being r, for the element's
+ * object-fit. 0 if there is none. */
+int ui_images_draw(ui_images *images, const char *src, const dom_node *el,
+                   dl_list *list, dl_rect r, dl_radii radii, float opacity);
+/* The natural size of the picture at `src`; 0 if there is none. */
+int ui_images_size(ui_images *images, const char *src, float *w, float *h);
+
+/* Where something w x h goes in the box r by an element's object-fit. */
+dl_rect ui_object_rect(const ui *ui, const dom_node *el, dl_rect r, float w,
+                       float h);
+
+/* The absolute form of a src or href relative to a folder; 0 for URLs,
+ * which are not read, and for what is too long. */
+int ui_local_path(const char *folder, const char *src, char *out, size_t cap);
 
 void ui_images_begin_paint(ui_images *images);
 /* An image did not fit in the atlas during this paint. */

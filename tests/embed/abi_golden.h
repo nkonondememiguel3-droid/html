@@ -92,7 +92,13 @@ static const long long abi_golden[] = {
     13, /* (long long)UI_EV_INPUT */
     14, /* (long long)UI_EV_CHANGE */
     15, /* (long long)UI_EV_SUBMIT */
-    16, /* (long long)UI_EV_COUNT */
+    16, /* (long long)UI_EV_MEDIA_LOADED */
+    17, /* (long long)UI_EV_MEDIA_ERROR */
+    18, /* (long long)UI_EV_MEDIA_PLAY */
+    19, /* (long long)UI_EV_MEDIA_PAUSE */
+    20, /* (long long)UI_EV_MEDIA_ENDED */
+    21, /* (long long)UI_EV_MEDIA_TIME */
+    22, /* (long long)UI_EV_COUNT */
     0, /* (long long)DOM_OK */
     1, /* (long long)DOM_ERR_INVALID_ARG */
     2, /* (long long)DOM_ERR_NOMEM */

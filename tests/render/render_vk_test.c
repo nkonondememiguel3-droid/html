@@ -130,6 +130,17 @@ static int frame(fixture *f) {
   return 1;
 }
 
+/* A frame that must come: a window manager may call a window that has just
+ * opened minimized for a moment (GNOME's does, rarely). */
+static int shown_frame(fixture *f) {
+  for (int i = 0; i < 200; ++i) {
+    if (frame(f))
+      return 1;
+    os_sleep_ms(10);
+  }
+  return 0;
+}
+
 UT_TEST(create_rejects_bad_arguments) {
   render_desc d = {0};
   render *r = (render *)(uintptr_t)1;
@@ -158,7 +169,7 @@ UT_TEST(frames_present) {
   fixture f;
   setup(&f, 320, 240, 1);
   for (int i = 0; i < 30; ++i)
-    UT_ASSERT(frame(&f));
+    UT_ASSERT(shown_frame(&f));
   render_stats s;
   render_get_stats(f.r, &s);
   UT_ASSERT_EQ_UINT(30, s.frames_presented);
@@ -183,14 +194,14 @@ UT_TEST(resize_recreates_swapchain) {
   setup(&f, 300, 200, 1);
   /* Not below ~150 px wide: Windows enforces a minimum frame width. */
   static const int32_t sizes[][2] = {{500, 400}, {240, 180}, {640, 360}};
-  UT_ASSERT(frame(&f));
+  UT_ASSERT(shown_frame(&f));
   for (size_t i = 0; i < sizeof sizes / sizeof sizes[0]; ++i) {
     UT_ASSERT_EQ_INT(PLAT_OK,
                      plat_window_set_size(f.window, sizes[i][0], sizes[i][1]));
     pump_until_width(f.window, sizes[i][0]);
     render_notify_resize(f.r);
     for (int k = 0; k < 3; ++k)
-      UT_ASSERT(frame(&f));
+      UT_ASSERT(shown_frame(&f));
     render_stats s;
     render_get_stats(f.r, &s);
     UT_ASSERT_EQ_UINT((uint32_t)sizes[i][0], s.width);
@@ -206,7 +217,7 @@ UT_TEST(resize_recreates_swapchain) {
 UT_TEST(resize_without_notification_is_detected) {
   fixture f;
   setup(&f, 300, 200, 1);
-  UT_ASSERT(frame(&f));
+  UT_ASSERT(shown_frame(&f));
   UT_ASSERT_EQ_INT(PLAT_OK, plat_window_set_size(f.window, 410, 310));
   pump_until_width(f.window, 410);
   for (int k = 0; k < 3; ++k)
@@ -222,7 +233,7 @@ UT_TEST(resize_without_notification_is_detected) {
 UT_TEST(minimized_window_skips_frames) {
   fixture f;
   setup(&f, 300, 200, 1);
-  UT_ASSERT(frame(&f));
+  UT_ASSERT(shown_frame(&f));
   UT_ASSERT_EQ_INT(PLAT_OK,
                    plat_window_set_state(f.window, PLAT_WINDOW_MINIMIZED));
   pump_until_width(f.window, 0);
@@ -230,15 +241,17 @@ UT_TEST(minimized_window_skips_frames) {
     teardown(&f);
     UT_SKIP("nothing here minimizes windows");
   }
-  UT_ASSERT_EQ_INT(0, frame(&f));
-  UT_ASSERT_EQ_INT(0, frame(&f));
   render_stats s;
   render_get_stats(f.r, &s);
-  UT_ASSERT_EQ_UINT(2, s.frames_skipped);
+  uint64_t skipped = s.frames_skipped;
+  UT_ASSERT_EQ_INT(0, frame(&f));
+  UT_ASSERT_EQ_INT(0, frame(&f));
+  render_get_stats(f.r, &s);
+  UT_ASSERT_EQ_UINT(skipped + 2, s.frames_skipped);
   UT_ASSERT_EQ_INT(PLAT_OK,
                    plat_window_set_state(f.window, PLAT_WINDOW_NORMAL));
   pump_until_width(f.window, 300);
-  UT_ASSERT(frame(&f));
+  UT_ASSERT(shown_frame(&f));
   render_get_stats(f.r, &s);
   UT_ASSERT_EQ_UINT(300, s.width);
   assert_validation_clean(&f);
@@ -250,8 +263,8 @@ UT_TEST(two_renderers_coexist) {
   setup(&a, 200, 150, 1);
   setup(&b, 220, 160, 1);
   for (int i = 0; i < 5; ++i) {
-    UT_ASSERT(frame(&a));
-    UT_ASSERT(frame(&b));
+    UT_ASSERT(shown_frame(&a));
+    UT_ASSERT(shown_frame(&b));
   }
   assert_validation_clean(&a);
   assert_validation_clean(&b);
