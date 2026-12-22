@@ -33,4 +33,15 @@ int plat_queue_pop(plat_event_queue *q, plat_event *ev);
 size_t plat_utf8_to_utf16(const char *src, uint16_t *dst, size_t cap);
 size_t plat_utf16_to_utf8(const uint16_t *src, char *dst, size_t cap);
 
+/* A growing list of paths, and the block plat_pick_files returns. */
+typedef struct plat_path_list {
+  char *bytes; /* the strings, one after the other */
+  size_t used, cap, count;
+  int nomem;
+} plat_path_list;
+void plat_paths_add(plat_path_list *l, const char *path, size_t len);
+/* Turns it into the result and frees it. */
+plat_status plat_paths_finish(plat_path_list *l, char ***paths,
+                              size_t *count);
+
 #endif /* PLAT_INTERNAL_H */

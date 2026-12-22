@@ -128,3 +128,4 @@ EXPORTS
   ui_media_pause
   ui_media_seek
   ui_media_set_volume
+  ui_app_pick_files

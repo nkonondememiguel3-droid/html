@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Media player</title>
+  <link rel="stylesheet" href="app.css">
+</head>
+<body>
+  <aside id="side">
+    <header>
+      <h1>Playlist</h1>
+      <button id="open">Open files…</button>
+    </header>
+    <ul id="list"></ul>
+    <p id="hint">Files in the <b>media</b> folder are listed by themselves.</p>
+  </aside>
+
+  <main id="stage">
+    <video id="player"></video>
+    <div id="disc"><div id="label"></div></div>
+    <div id="bars"><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div>
+    <p id="message"></p>
+  </main>
+
+  <footer id="bar">
+    <div id="now">
+      <b id="title">Nothing playing</b>
+      <span id="artist"></span>
+    </div>
+    <div id="buttons">
+      <button id="shuffle" class="pill">Shuffle</button>
+      <button id="prev" class="round"><i class="icon next flip"></i></button>
+      <button id="play" class="round big"><i class="icon play"></i></button>
+      <button id="next" class="round"><i class="icon next"></i></button>
+      <button id="repeat" class="pill">Repeat</button>
+    </div>
+    <div id="sound">
+      <button id="mute" class="pill">Sound</button>
+      <div id="volume" class="slider"><div class="fill"></div></div>
+    </div>
+    <div id="progress">
+      <span id="at">0:00</span>
+      <div id="seek" class="slider"><div class="fill"></div></div>
+      <span id="of">0:00</span>
+    </div>
+  </footer>
+</body>
+</html>

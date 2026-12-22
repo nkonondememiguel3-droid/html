@@ -51,11 +51,25 @@ typedef struct ui_app_options {
 
 typedef struct ui_app ui_app;
 
+/* What ui_app_pick_files found: `count` absolute UTF-8 paths, good during
+ * the call; none if the user cancelled. */
+typedef void (*ui_files_fn)(ui_app *app, const char *const *paths,
+                            size_t count, void *userdata);
+
 ui_status ui_app_create(const ui_app_options *options, ui_app **out);
 void ui_app_destroy(ui_app *app); /* accepts NULL */
 
 ui *ui_app_ui(const ui_app *app);
 plat_window *ui_app_window(const ui_app *app); /* NULL when headless */
+
+/* Opens the system's file dialog for the window; the page goes on
+ * meanwhile. fn is called later, from ui_app_run or _step, once. `filters`
+ * as in plat_pick_files; they are copied. UI_ERR_INVALID_ARG while one is
+ * open. If the system has no dialog that is as if it was cancelled, and
+ * said on stderr. */
+ui_status ui_app_pick_files(ui_app *app, const char *title,
+                            const plat_file_filter *filters, int filter_count,
+                            int multiple, ui_files_fn fn, void *userdata);
 
 /* Window: handles events and draws until the window is closed.
  * UI_ERR_PLATFORM if rendering failed or validation complained. */

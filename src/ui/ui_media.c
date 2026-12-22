@@ -166,6 +166,9 @@ static entry *get(ui_media *m, dom_node *el) {
     en = ui_mem_calloc(1, sizeof *en);
     if (en == NULL)
       return NULL;
+    /* one that was never in the page has no style record yet, and only those
+     * with one are missed when they are freed */
+    style_set_state(ui__styles(m->ui), el, style_state(ui__styles(m->ui), el));
     en->el = el;
     en->volume = 1;
     en->muted = ui__has_attr(el, "muted");

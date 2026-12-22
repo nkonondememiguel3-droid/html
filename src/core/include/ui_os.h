@@ -239,6 +239,12 @@ os_file_status os_read_file(const char *path, size_t max, char **data,
 /* Is there a file (not a folder) at this UTF-8 path? */
 int os_file_exists(const char *path);
 
+/* Calls fn for each file and folder in a folder (UTF-8), in no order,
+ * without "." and "..". 0 if it cannot be read. */
+int os_list_folder(const char *path,
+                   void (*fn)(const char *name, int is_folder, void *userdata),
+                   void *userdata);
+
 /* A relative path in the form two spellings of one file share: '/'
  * separators, no leading "./", and on Windows, where file names ignore
  * case, lower-case ASCII. */

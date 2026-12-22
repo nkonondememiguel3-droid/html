@@ -57,6 +57,29 @@ int os_file_exists(const char *path) {
   return a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY);
 }
 
+int os_list_folder(const char *path,
+                   void (*fn)(const char *name, int is_folder, void *userdata),
+                   void *userdata) {
+  char pattern[OS_PATH_MAX], name[OS_PATH_MAX];
+  wchar_t w[OS_PATH_MAX];
+  snprintf(pattern, sizeof pattern, "%s\\*", path);
+  if (MultiByteToWideChar(CP_UTF8, 0, pattern, -1, w, OS_PATH_MAX) == 0)
+    return 0;
+  WIN32_FIND_DATAW fd;
+  HANDLE h = FindFirstFileW(w, &fd);
+  if (h == INVALID_HANDLE_VALUE)
+    return 0;
+  do {
+    if (wcscmp(fd.cFileName, L".") != 0 && wcscmp(fd.cFileName, L"..") != 0 &&
+        WideCharToMultiByte(CP_UTF8, 0, fd.cFileName, -1, name, sizeof name,
+                            NULL, NULL) != 0)
+      fn(name, (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0,
+         userdata);
+  } while (FindNextFileW(h, &fd));
+  FindClose(h);
+  return 1;
+}
+
 #else
 
 #include <fcntl.h>
@@ -103,6 +126,25 @@ os_file_status os_read_file(const char *path, size_t max, char **data,
 int os_file_exists(const char *path) {
   struct stat info;
   return stat(path, &info) == 0 && !S_ISDIR(info.st_mode);
+}
+
+int os_list_folder(const char *path,
+                   void (*fn)(const char *name, int is_folder, void *userdata),
+                   void *userdata) {
+  DIR *d = opendir(path);
+  if (d == NULL)
+    return 0;
+  struct dirent *e;
+  while ((e = readdir(d)) != NULL) {
+    char child[OS_PATH_MAX];
+    struct stat info;
+    if (strcmp(e->d_name, ".") == 0 || strcmp(e->d_name, "..") == 0)
+      continue;
+    snprintf(child, sizeof child, "%s/%s", path, e->d_name);
+    fn(e->d_name, stat(child, &info) == 0 && S_ISDIR(info.st_mode), userdata);
+  }
+  closedir(d);
+  return 1;
 }
 
 #endif

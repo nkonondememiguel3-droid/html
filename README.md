@@ -19,9 +19,12 @@ and a Vulkan 1.3 renderer draws it in a native window, on Windows and Linux.
   vmbla (miguel's virtual-memory-backed linear arena, at commit 7d89319);
   for text FreeType 2.13.3, HarfBuzz 10.1.0, SheenBidi 2.8, libunibreak
   6.1; for images zlib 1.3.1, libpng 1.6.47, libjpeg-turbo 3.1.0, libwebp
-  1.5.0 and stb_image 2.34 (archives checked by SHA-256 and cached in
+  1.5.0 and stb_image 2.34; for sound miniaudio 0.11.26 (archives checked by SHA-256 and cached in
   `.deps/`; all built static from source; the tests also fetch the DejaVu
   2.37 fonts)
+- To play videos, and audio other than WAV, FLAC and MP3: FFmpeg's shared
+  libraries, version 6, 7 or 8, when the program runs (see "Audio and
+  video"). Building needs only their headers, which are fetched too
 
 ## Build, test, run
 
@@ -50,6 +53,8 @@ and a Vulkan 1.3 renderer draws it in a native window, on Windows and Linux.
 ./scripts/run-example.ps1 profile --selftest             # typing, clicks, submit, headless
 ./scripts/run-example.ps1 profile --screenshot p.ppm     # the self-test's last frame
 ./scripts/run-example.ps1 dashboard                      # grid, var(), @media, transitions
+./scripts/run-example.ps1 media_player                   # audio and video with a playlist
+./scripts/run-example.ps1 media_player --selftest        # the same, headless and silent
 ./scripts/run-example.ps1 java_notes                     # htmlui.dll driven from Java
 ./scripts/run-example.ps1 java_notes --selftest          # the same, headless
 ./scripts/run-example.ps1 conc_pages -Config Release     # parallel layout of 400 pages
@@ -87,10 +92,11 @@ Or directly: `cmake --preset linux`, `cmake --build --preset linux-debug`,
 | `src/text_layout/` | plugs the text system into layout (measurer, bidi, UAX #14) and painting (`text_layout.h`) |
 | `src/watch/` | folder watcher for hot reload: ReadDirectoryChangesW or inotify on its own thread, debounced (`watch.h`) |
 | `src/image/` | decoding (PNG: libpng; JPEG: libjpeg-turbo; WebP: libwebp; GIF, BMP, TGA: stb_image), downscaling, the RGBA image atlas (`image.h`) |
+| `src/media/` | audio and video players: decoding (miniaudio, FFmpeg) and mixing (`media.h`) |
 | `src/page/` | an HTML file with its stylesheets, styled and laid out, reloaded as its files change; selector bindings (`page.h`) |
 | `src/ui/` | interactive pages: DOM events from input, selector-bound handlers, hover / active / focus, Tab, scrolling, form controls (`ui.h`); in a window or offscreen with rendering, text, images and hot reload (`ui_app.h`) |
 | `src/conc/` | Go-style concurrency: thread pool (`conc_go`), `conc_parallel_for`, wait groups, mutexes, channels, `conc_select` (`conc.h`) |
-| `src/platform/` | Win32 and X11 windows, events (mouse, wheel, keys, text), cursors, clipboard, Vulkan surface hook (`plat.h`) |
+| `src/platform/` | Win32 and X11 windows, events (mouse, wheel, keys, text), cursors, clipboard, the file dialog, Vulkan surface hook (`plat.h`) |
 | `src/display_list/` | drawing commands (`display_list.h`) and their GPU encoding |
 | `src/render/` | Vulkan renderer (`render.h`, no Vulkan types exposed); headless mode for tests and screenshots |
 | `tests/` | CTest suites; `tests/support/ut.h` is the test framework |
@@ -527,6 +533,53 @@ ui_set_value(u, field, "Ada");                         /* no events */
 - Layout knows replaced elements through `layout_set_replaced`: a size
   callback (natural size, with or without an aspect ratio) and a paint
   callback for the content box; the ui and `ui_app` install theirs.
+
+## Audio and video
+
+```html
+<video src="film.mp4" controls poster="film.jpg"></video>
+<audio id="tune" loop><source src="tune.ogg"><source src="tune.mp3"></audio>
+```
+
+```c
+ui_on(u, "#tune", UI_EV_MEDIA_ENDED, on_ended, &app);
+ui_media_play(u, dom_get_by_id(ui_document(u), "tune"));
+ui_media_state s;
+ui_media_get(u, element, &s);   /* time, duration, playing, title... */
+```
+
+`ui_app` plays `<audio>` and `<video>` with `src` or `<source>`, `controls`,
+`autoplay`, `loop`, `muted`, `poster` and `object-fit`. From C there are
+`ui_media_play`, `_pause`, `_seek`, `_set_volume` and `_get`, and the events
+`UI_EV_MEDIA_LOADED`, `ERROR`, `PLAY`, `PAUSE`, `ENDED` and `TIME`. Files are
+local ones, from the page's folder or by absolute path. Up to eight videos
+show at once. Not yet: streaming from the network, `playbackRate`, subtitles,
+hardware decoding, full screen.
+
+Two libraries do the work:
+
+- **miniaudio** (public domain or MIT-0) is built in. It plays sound on
+  Windows and Linux without further libraries, and decodes WAV, FLAC and MP3.
+- **FFmpeg** (LGPL 2.1 or later) decodes all video and the other audio
+  formats: MP4, WebM, MKV, OGG, AAC, Opus and more. It is not linked: its
+  shared libraries are looked for when the first file is opened. Most Linux
+  desktops have them (Debian and Ubuntu: `sudo apt install ffmpeg`). On
+  Windows put the DLLs of an "LGPL shared" build (`avformat-62.dll`,
+  `avcodec-62.dll`, `avutil-60.dll`, `swresample-6.dll`, `swscale-9.dll` for
+  version 8) next to your program. If you ship them, ship FFmpeg's licence
+  and say where its source is; see <https://ffmpeg.org/legal.html>. Without
+  FFmpeg those files report an error and the rest works.
+
+The library is compiled for FFmpeg 6, 7 and 8; the tests have run with 8.
+
+`ui_app_pick_files` opens the system's file dialog without stopping the page:
+Explorer's on Windows, the desktop's own on Linux (through its portal, or else
+zenity or kdialog).
+
+`examples/media_player` puts this together: a playlist of the files in its
+`media` folder, more through the file dialog, and an interface made of the
+grid, transforms and keyframe animations above. Its two tunes and the clip
+were made for it and may be used freely.
 
 ## Linux notes
 

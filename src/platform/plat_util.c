@@ -1,4 +1,5 @@
 #include "plat_internal.h"
+#include "ui_mem.h"
 
 #include <string.h>
 
@@ -147,4 +148,48 @@ size_t plat_utf16_to_utf8(const uint16_t *src, char *dst, size_t cap) {
   if (dst != NULL && cap > 0)
     dst[written] = '\0';
   return needed;
+}
+
+/* --- lists of paths --------------------------------------------------------- */
+
+void plat_paths_add(plat_path_list *l, const char *path, size_t len) {
+  if (len == 0 || l->nomem)
+    return;
+  if (l->used + len + 1 > l->cap) {
+    size_t cap = l->cap ? l->cap * 2 : 1024;
+    while (cap < l->used + len + 1)
+      cap *= 2;
+    char *b = ui_mem_realloc(l->bytes, cap);
+    if (b == NULL) {
+      l->nomem = 1;
+      return;
+    }
+    l->bytes = b;
+    l->cap = cap;
+  }
+  memcpy(l->bytes + l->used, path, len);
+  l->bytes[l->used + len] = '\0';
+  l->used += len + 1;
+  ++l->count;
+}
+
+plat_status plat_paths_finish(plat_path_list *l, char ***paths,
+                              size_t *count) {
+  *paths = NULL;
+  *count = 0;
+  char **p = l->nomem || l->count == 0
+                 ? NULL
+                 : ui_mem_malloc(l->count * sizeof *p + l->used);
+  if (p != NULL) {
+    char *s = (char *)(p + l->count);
+    memcpy(s, l->bytes, l->used);
+    for (size_t i = 0; i < l->count; ++i, s += strlen(s) + 1)
+      p[i] = s;
+    *paths = p;
+    *count = l->count;
+  }
+  int failed = l->nomem || (l->count > 0 && p == NULL);
+  ui_mem_free(l->bytes);
+  memset(l, 0, sizeof *l);
+  return failed ? PLAT_ERR_NOMEM : PLAT_OK;
 }

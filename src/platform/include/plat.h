@@ -172,6 +172,33 @@ plat_status plat_clipboard_set_text(plat_window *window, const char *utf8,
                                     size_t len);
 char *plat_clipboard_get_text(plat_window *window);
 
+/* --- the system's file dialog ------------------------------------------------ */
+
+typedef struct plat_file_filter {
+  const char *name;     /* "Music" */
+  const char *patterns; /* "*.mp3;*.flac"; "*" for every file */
+} plat_file_filter;
+
+typedef struct plat_pick_files_desc {
+  void *parent;      /* plat_window_native of the window it is for, or NULL */
+  const char *title; /* UTF-8; NULL: the system's own */
+  const char *folder; /* where to start (absolute); NULL: where it was last */
+  const plat_file_filter *filters; /* the first is chosen to begin with */
+  int filter_count;
+  int multiple;      /* more than one file can be chosen */
+  volatile long *cancel; /* may be NULL; made nonzero by another thread, it
+                            closes the dialog (not on Windows) */
+} plat_pick_files_desc;
+
+/* Shows the dialog and blocks until it is closed, so call it from a thread
+ * that has nothing else to do (ui_app_pick_files does). *paths gets *count
+ * absolute UTF-8 paths, none if the user cancelled; free it, one block with
+ * the strings, with ui_mem_free. PLAT_ERR_OS if there is no dialog to show.
+ * On Linux it is the desktop's, through its portal, or else zenity's or
+ * kdialog's. */
+plat_status plat_pick_files(const plat_pick_files_desc *desc, char ***paths,
+                            size_t *count);
+
 /* Thread-safe: makes plat_wait_events return and queues PLAT_EV_WAKE, so
  * a worker (a file watcher, a network task) can tell the UI thread that
  * there is work. Wakes that pile up before the UI thread looks may arrive

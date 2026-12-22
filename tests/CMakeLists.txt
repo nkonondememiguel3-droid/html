@@ -236,3 +236,8 @@ ui_add_test(media_test
   LABELS unit)
 target_compile_definitions(media_test PRIVATE
   UI_TEST_MEDIA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/media")
+
+ui_add_test(plat_files_test
+  SOURCES platform/plat_files_test.c
+  LIBS ui_platform
+  LABELS unit)

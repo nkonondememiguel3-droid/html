@@ -3,6 +3,7 @@
  * mixer, and which picture is there when.
  */
 #include "media.h"
+#include "ui_mem.h"
 #include "ui_os.h"
 #include "ut.h"
 
@@ -14,6 +15,28 @@
 #ifndef UI_TEST_MEDIA_DIR
 #error "UI_TEST_MEDIA_DIR must be set"
 #endif
+
+/* Fails the allocation that g_until counts down to; 0: none. */
+static volatile long g_until, g_failed;
+
+static int fails_now(void) {
+  if (os_atomic_load(&g_until) == 0 || os_atomic_add(&g_until, -1) != 0)
+    return 0;
+  os_atomic_swap(&g_failed, 1);
+  return 1;
+}
+static void *t_alloc(void *ud, size_t n) {
+  (void)ud;
+  return fails_now() ? NULL : malloc(n);
+}
+static void *t_realloc(void *ud, void *p, size_t n) {
+  (void)ud;
+  return fails_now() ? NULL : realloc(p, n);
+}
+static void t_free(void *ud, void *p) {
+  (void)ud;
+  free(p);
+}
 
 static media_system *sys;
 static media *file;
@@ -313,15 +336,56 @@ UT_TEST(two_at_once_are_mixed) {
   NEAR(0.25, play(0.1), 0.01);
 }
 
+/* Opens, plays and closes a file with one allocation failing. */
+static void run_short_of_memory(const char *path, int no_ffmpeg, long until) {
+  media_options o = {0};
+  media_picture p;
+  o.no_device = 1;
+  o.no_ffmpeg = no_ffmpeg;
+  g_failed = 0;
+  os_atomic_swap(&g_until, until);
+  if (media_system_create(&o, &sys) == MEDIA_OK &&
+      media_open(sys, path, &file) == MEDIA_OK) {
+    media_wait(file, 10000);
+    media_play(file);
+    media_system_mix(sys, NULL, 4800);
+    media_picture_now(file, &p);
+  }
+  os_atomic_swap(&g_until, 0);
+  media_close(file);
+  file = NULL;
+  media_system_destroy(sys);
+  sys = NULL;
+}
+
+UT_TEST(out_of_memory_fails_cleanly) {
+  long n = 1;
+  const char *path = wav(24000, 12000, 1000);
+  for (g_failed = 1; g_failed; ++n) {
+    UT_ASSERT(n < 200);
+    run_short_of_memory(path, 1, n);
+  }
+  UT_ASSERT(n > 5);
+  if (media_ffmpeg_version() == 0)
+    return;
+  for (n = 1, g_failed = 1; g_failed; ++n) {
+    UT_ASSERT(n < 400);
+    run_short_of_memory(UI_TEST_MEDIA_DIR "/clip.mp4", 0, n);
+  }
+}
+
 int main(int argc, char **argv) {
   (void)argc;
   (void)argv;
+  static const ui_allocator failing = {t_alloc, t_realloc, t_free, NULL};
+  if (ui_set_allocator(&failing) != UI_MEM_OK)
+    return 1;
   static const ut_case cases[] = {
       UT_CASE(rejects_bad_arguments),   UT_CASE(wav_plays_without_ffmpeg),
       UT_CASE(seeking_and_looping),     UT_CASE(problems_are_told_apart),
       UT_CASE(mp4_sound_and_pictures),  UT_CASE(webm_sound_and_pictures),
       UT_CASE(turned_and_small_pictures), UT_CASE(closing_while_busy),
-      UT_CASE(two_at_once_are_mixed),
+      UT_CASE(two_at_once_are_mixed),     UT_CASE(out_of_memory_fails_cleanly),
   };
   ut_set_teardown(teardown);
   return ut_run("media", cases, UT_COUNT(cases));

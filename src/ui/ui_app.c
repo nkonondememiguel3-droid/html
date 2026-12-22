@@ -28,7 +28,24 @@
 
 static const render_color k_clear = {1, 1, 1, 1};
 
+/* A file dialog that is open, on a thread of its own. */
+typedef struct file_job {
+  ui_app *app;
+  os_thread thread;
+  char *title;
+  plat_file_filter *filters; /* their strings are in the same block */
+  int filter_count, multiple;
+  void *parent;
+  volatile long cancel, done;
+  plat_status status;
+  char **paths;
+  size_t count;
+  ui_files_fn fn;
+  void *ud;
+} file_job;
+
 struct ui_app {
+  file_job *files;
   ui *ui;
   conc_pool *pool;
   text_system *text;
@@ -204,6 +221,90 @@ static void on_refresh(plat_window *w, void *ud) {
   draw(ud); /* during a resize drag the loop is not running */
 }
 
+/* --- the file dialog --------------------------------------------------------- */
+
+static OS_THREAD_FN(pick_files, arg) {
+  file_job *j = arg;
+  plat_pick_files_desc d = {0};
+  d.parent = j->parent;
+  d.title = j->title;
+  d.filters = j->filters;
+  d.filter_count = j->filter_count;
+  d.multiple = j->multiple;
+  d.cancel = &j->cancel;
+  j->status = plat_pick_files(&d, &j->paths, &j->count);
+  os_atomic_swap(&j->done, 1);
+  plat_wake(j->app->window);
+  return 0;
+}
+
+static void free_job(file_job *j) {
+  if (j == NULL)
+    return;
+  ui_mem_free(j->paths);
+  ui_mem_free(j->filters);
+  ui_mem_free(j->title);
+  ui_mem_free(j);
+}
+
+/* Hands over what was picked, when the dialog has closed. */
+static void finish_files(ui_app *a) {
+  file_job *j = a->files;
+  if (j == NULL || !os_atomic_load(&j->done))
+    return;
+  a->files = NULL; /* so that fn can open the next one */
+  os_thread_join(j->thread);
+  if (j->status != PLAT_OK)
+    fprintf(stderr, "ui_app: no file dialog could be shown\n");
+  j->fn(a, (const char *const *)j->paths, j->count, j->ud);
+  free_job(j);
+  mark_dirty(a);
+}
+
+/* Copies the filters and their strings into one block. */
+static plat_file_filter *copy_filters(const plat_file_filter *f, int n) {
+  size_t size = (size_t)n * sizeof *f;
+  for (int i = 0; i < n; ++i)
+    size += strlen(f[i].name) + strlen(f[i].patterns) + 2;
+  plat_file_filter *c = ui_mem_malloc(size ? size : 1);
+  char *s = (char *)(c + n);
+  for (int i = 0; c != NULL && i < n; ++i) {
+    c[i].name = strcpy(s, f[i].name);
+    s += strlen(s) + 1;
+    c[i].patterns = strcpy(s, f[i].patterns);
+    s += strlen(s) + 1;
+  }
+  return c;
+}
+
+ui_status ui_app_pick_files(ui_app *a, const char *title,
+                            const plat_file_filter *filters, int filter_count,
+                            int multiple, ui_files_fn fn, void *ud) {
+  if (a == NULL || fn == NULL || a->window == NULL || a->files != NULL ||
+      filter_count < 0 || (filter_count > 0 && filters == NULL))
+    return UI_ERR_INVALID_ARG;
+  file_job *j = ui_mem_calloc(1, sizeof *j);
+  if (j == NULL)
+    return UI_ERR_NOMEM;
+  j->app = a;
+  j->title = ui_mem_strdup(title);
+  j->filters = copy_filters(filters, filter_count);
+  j->filter_count = filter_count;
+  j->multiple = multiple;
+  j->parent = plat_window_native(a->window);
+  j->fn = fn;
+  j->ud = ud;
+  if ((title != NULL && j->title == NULL) || j->filters == NULL ||
+      !os_thread_start(&j->thread, pick_files, j)) {
+    free_job(j);
+    return UI_ERR_NOMEM;
+  }
+  a->files = j;
+  return UI_OK;
+}
+
+/* --- events -------------------------------------------------------------------- */
+
 /* Saved files: reload what changed. */
 static void apply_changes(ui_app *a) {
   if (a->watch == NULL)
@@ -240,6 +341,7 @@ static void handle(ui_app *a, const plat_event *e) {
     break;
   case PLAT_EV_WAKE:
     apply_changes(a);
+    finish_files(a);
     if (ui_media_tick(a->media))
       mark_dirty(a);
     break;
@@ -486,6 +588,11 @@ void ui_app_destroy(ui_app *a) {
   if (a == NULL)
     return;
   watch_destroy(a->watch); /* first: their threads may wake the window */
+  if (a->files != NULL) {
+    os_atomic_swap(&a->files->cancel, 1);
+    os_thread_join(a->files->thread);
+    free_job(a->files);
+  }
   ui_media_destroy(a->media);
   render_destroy(a->renderer);
   plat_window_destroy(a->window);
