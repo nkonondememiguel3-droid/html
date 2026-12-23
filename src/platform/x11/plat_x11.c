@@ -83,6 +83,7 @@ struct plat_window {
   int mapped;    /* it is */
   int managed;   /* the window manager has put it in its normal state */
   int minimized; /* by the window manager's word */
+  int iconic;    /* its very word, also while it takes the window in */
   int maximized;
   int resizable;
   int exposed; /* lost pixels since the last pump */
@@ -203,6 +204,7 @@ static void read_state(plat_window *w) {
   int format;
   unsigned long n;
   int minimized = 0, maximized = 0;
+  w->iconic = 0;
   unsigned char *p = get_property(w, w->win, w->atom[WM_STATE],
                                   w->atom[WM_STATE], False, &actual, &format,
                                   &n);
@@ -211,6 +213,7 @@ static void read_state(plat_window *w) {
     w->managed = state == NormalState ? w->mapped || w->managed
                                       : w->managed && state == IconicState;
     minimized = w->managed && state == IconicState;
+    w->iconic = state == IconicState;
   } else {
     w->managed = 0;
   }
@@ -709,10 +712,32 @@ static void wait_input(plat_window *w, uint64_t until) {
     poll(&fd, 1, (int)(until - now));
 }
 
+static Bool is_our_mark(Display *d, XEvent *e, XPointer arg) {
+  const plat_window *w = (const void *)arg;
+  (void)d;
+  return e->type == PropertyNotify && e->xproperty.window == w->win &&
+         e->xproperty.atom == w->atom[NET_WM_PID];
+}
+
+/* The server's clock now, as it stamps a change of a property (here by
+ * nothing). */
+static Time server_time(plat_window *w) {
+  XEvent e;
+  XChangeProperty(w->dpy, w->win, w->atom[NET_WM_PID], XA_CARDINAL, 32,
+                  PropModeAppend, NULL, 0);
+  XSync(w->dpy, False); /* it is here now, if the window still is */
+  return XCheckIfEvent(w->dpy, &e, is_our_mark, (XPointer)w)
+             ? e.xproperty.time
+             : CurrentTime;
+}
+
 /* Puts the window on screen and handles events until it is there, or gives
  * up: a window manager ignores what is asked of a window it does not show
  * yet. (And, now and then, the request itself while it is busy minimizing
- * the window: ask again.) */
+ * the window: ask again.) A minimized window comes back by a request to
+ * activate it, which GNOME refuses, marking the window as wanting attention,
+ * if the user has pressed a key anywhere since the time it gives: that must
+ * be now, not the last input this window had. */
 static void map_window(plat_window *w) {
   int managed = has_window_manager(w);
   uint64_t deadline = os_ticks_ms() + MAP_TIMEOUT_MS;
@@ -721,8 +746,9 @@ static void map_window(plat_window *w) {
     uint64_t now = os_ticks_ms();
     if (now >= retry) {
       XMapRaised(w->dpy, w->win); /* also ends a minimized state */
-      if (w->minimized)
-        send_to_root(w, w->atom[NET_ACTIVE_WINDOW], 1, (long)w->time, 0, 0);
+      if (w->iconic)
+        send_to_root(w, w->atom[NET_ACTIVE_WINDOW], 1, (long)server_time(w), 0,
+                     0);
       retry = now + MAP_RETRY_MS;
     }
     pump_window(w);
@@ -777,6 +803,14 @@ plat_status plat_window_create(const plat_window_desc *desc,
     return PLAT_ERR_OS;
   }
   w->root = DefaultRootWindow(w->dpy);
+  /* A new connection gets the ids of one that has just closed. While the
+   * window manager is still busy with that one's window, a new window by the
+   * same id gets what was meant for it, up to being taken for minimized: so
+   * start somewhere else. (Xlib has the next id ready after a request.) */
+  for (unsigned skip = (unsigned)os_ticks_ms() % 1024; skip > 0; --skip) {
+    XAllocID(w->dpy);
+    XNoOp(w->dpy);
+  }
   XInternAtoms(w->dpy, (char **)(uintptr_t)k_atoms, ATOM_COUNT, False,
                w->atom);
   XSelectInput(w->dpy, w->root, PropertyChangeMask); /* Xft.dpi */
