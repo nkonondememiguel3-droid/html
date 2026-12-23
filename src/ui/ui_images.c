@@ -13,12 +13,16 @@
 #include <string.h>
 
 #define MAX_SRC 1024
+/* Decoded pictures kept, in bytes; those drawn longest ago go first, and are
+ * read again if they are needed. */
+#define MAX_PIXELS ((size_t)256 << 20)
 
 typedef struct entry {
   char *key; /* normalized src, for matching saved files */
   char *src; /* as written */
-  image img;
+  image img; /* (rgba is NULL while its pixels are not kept) */
   int ok;
+  uint64_t used; /* when it was last needed */
   uint32_t id, version;
 } entry;
 
@@ -29,6 +33,8 @@ struct ui_images {
   entry *e;
   size_t n, cap;
   uint32_t next_id;
+  size_t bytes; /* of all pixels kept */
+  uint64_t uses;
   int overflowed;
   const ui *ui;
 };
@@ -50,11 +56,30 @@ int ui_local_path(const char *folder, const char *src, char *out,
   return n > 0 && (size_t)n < cap;
 }
 
+static size_t bytes_of(const entry *en) {
+  return en->img.rgba != NULL ? (size_t)en->img.width * en->img.height * 4 : 0;
+}
+
 static void load(ui_images *m, entry *en) {
+  m->bytes -= bytes_of(en);
   image_free(&en->img);
   char path[MAX_SRC * 2];
   en->ok = ui_local_path(m->folder, en->src, path, sizeof path) &&
            image_load_file(path, &en->img) == IMAGE_OK;
+  m->bytes += bytes_of(en);
+  en->used = ++m->uses;
+  while (m->bytes > MAX_PIXELS) {
+    entry *old = NULL;
+    for (size_t i = 0; i < m->n; ++i)
+      if (&m->e[i] != en && m->e[i].img.rgba != NULL &&
+          (old == NULL || m->e[i].used < old->used))
+        old = &m->e[i];
+    if (old == NULL)
+      break;
+    m->bytes -= bytes_of(old);
+    ui_mem_free(old->img.rgba);
+    old->img.rgba = NULL; /* its size is still known */
+  }
 }
 
 static char *dup_str(const char *s) {
@@ -177,8 +202,15 @@ static void draw(ui_images *m, entry *en, dl_list *list, dl_rect rect,
   uint64_t key = (uint64_t)en->id << 40 |
                  (uint64_t)(en->version & 0xFF) << 32 | (whole ? 0 : side);
   image_rect r;
+  en->used = ++m->uses;
   if (!image_atlas_find(m->atlas, key, &r)) {
     image_status st;
+    if (en->img.rgba == NULL) {
+      uint32_t w = en->img.width, h = en->img.height;
+      load(m, en);
+      if (!en->ok || en->img.width != w || en->img.height != h)
+        return; /* it is another file now */
+    }
     if (whole) {
       st = image_atlas_place(m->atlas, key, &en->img, &r);
     } else {

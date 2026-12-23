@@ -222,6 +222,22 @@ UT_TEST(many_tokens_and_free_is_idempotent) {
   done();
 }
 
+UT_TEST(cut_short_characters_and_huge_numbers) {
+  /* an escape before the first byte of a longer character, at the end */
+  UT_ASSERT(css_tokenize("\\\xF0", 2, &toks));
+  expect_str(0, CSS_TOK_IDENT, "\xF0");
+  done();
+  lex("\\\xE2}");
+  expect_str(0, CSS_TOK_IDENT, "\xE2");
+  expect(1, CSS_TOK_RBRACE);
+  lex("0e999 1e999 -1e999px 2147483647");
+  UT_ASSERT(tok(0)->number == 0);
+  UT_ASSERT(isfinite(tok(2)->number) && tok(2)->number > 1e9);
+  UT_ASSERT(isfinite(tok(4)->number) && tok(4)->number < -1e9);
+  expect_num(6, CSS_TOK_NUMBER, 2147483647);
+  done();
+}
+
 int main(void) {
   static const ut_case cases[] = {
       UT_CASE(empty_input_is_just_eof),
@@ -239,6 +255,7 @@ int main(void) {
       UT_CASE(positions_are_line_and_column),
       UT_CASE(case_insensitive_compare),
       UT_CASE(many_tokens_and_free_is_idempotent),
+      UT_CASE(cut_short_characters_and_huge_numbers),
   };
   return ut_run("css_tokenizer", cases, UT_COUNT(cases));
 }

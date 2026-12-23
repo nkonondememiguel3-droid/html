@@ -6,7 +6,8 @@
  * language's heap) with ui_set_allocator, once, before anything else is
  * called. Everything goes through them: the library's own code and the
  * libraries inside it (lexbor, FreeType, HarfBuzz, SheenBidi,
- * libunibreak, stb_image). The Vulkan driver keeps its own heap.
+ * libunibreak, zlib, libpng, libjpeg-turbo, libwebp, stb_image). The
+ * Vulkan driver keeps its own heap, and so does FFmpeg.
  *
  * Memory the library hands out for the caller to keep (dom_text_content,
  * plat_clipboard_get_text, ...) is freed with ui_mem_free.

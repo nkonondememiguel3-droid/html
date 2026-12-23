@@ -113,6 +113,8 @@ text_status fonts_add_file(font_db *db, FT_Library lib, const char *path,
 /* Resolves a family list to a chain (cached). NULL when no font exists. */
 const chain *fonts_chain(font_db *db, FT_Library lib, const char *families,
                          uint16_t weight, int italic);
+/* Forgets them all, and which fonts served as fallbacks. */
+void fonts_forget_chains(font_db *db);
 /* Face for a code point: the chain, then registered fonts, then the system
  * fallback list; the chain's first face when nothing has it. */
 uint32_t fonts_face_for(font_db *db, FT_Library lib, const chain *c,

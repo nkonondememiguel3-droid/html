@@ -312,24 +312,24 @@ static void describe(player *p, track *t, const ui_media_state *s) {
 /* Looks up the next file that nothing is known of, with an <audio> that is
  * not in the page. on_probed goes on. */
 static void probe_next(player *p) {
-  int i = 0;
-  while (i < p->count && p->tracks[i].known)
-    ++i;
-  if (i == p->count) {
-    if (p->probe != NULL)
-      dom_remove(p->probe);
-    p->probe = NULL;
-    return;
-  }
-  if (p->probe == NULL) {
-    if (dom_create_element(ui_document(p->u), "audio", &p->probe) != DOM_OK)
+  for (int i = 0; i < p->count; ++i) {
+    if (p->tracks[i].known)
+      continue;
+    if (p->probe == NULL) {
+      if (dom_create_element(ui_document(p->u), "audio", &p->probe) != DOM_OK)
+        return;
+      dom_set_attr(p->probe, "class", "probe");
+    }
+    ui_media_state s;
+    p->probing = p->tracks[i].id;
+    dom_set_attr(p->probe, "src", p->tracks[i].path);
+    if (ui_media_get(p->u, p->probe, &s) == UI_OK) /* opens it */
       return;
-    dom_set_attr(p->probe, "class", "probe");
+    p->tracks[i].known = 1; /* it cannot be tried: no event would come */
   }
-  ui_media_state s;
-  p->probing = p->tracks[i].id;
-  dom_set_attr(p->probe, "src", p->tracks[i].path);
-  ui_media_get(p->u, p->probe, &s); /* opens it */
+  if (p->probe != NULL)
+    dom_remove(p->probe);
+  p->probe = NULL;
 }
 
 static void on_probed(ui *u, ui_event *ev, void *ud) {
@@ -370,19 +370,28 @@ static void unload(player *p) {
   set_text(by_id(p, "message"), "");
 }
 
+/* Says so if what is loaded cannot be played. */
+static void show_error(player *p) {
+  ui_media_state s;
+  char text[200] = "";
+  if (state_of(p, &s) && s.error != NULL)
+    snprintf(text, sizeof text, "This file cannot be played: %s.", s.error);
+  set_text(by_id(p, "message"), text);
+}
+
 static void play_track(player *p, int i) {
   dom_node *video = video_of(p);
   if (p->current >= 0)
     set_class(row_of(p, p->tracks[p->current].id), "current", 0);
   p->current = i;
   p->stopped = 0;
-  set_text(by_id(p, "message"), "");
   set_class(row_of(p, p->tracks[i].id), "current", 1);
   dom_set_attr(video, "src", p->tracks[i].path);
   ui_media_set_volume(p->u, video, p->volume, p->muted);
   ui_media_set_speed(p->u, video, p->speed);
   ui_media_seek(p->u, video, 0); /* the same file again starts again */
   ui_media_play(p->u, video);
+  show_error(p); /* known at once if it was loaded already */
   show_state(p);
 }
 
@@ -518,7 +527,7 @@ static void jump(player *p, double seconds) {
   if (!state_of(p, &s) || !s.ready)
     return;
   double t = s.time + seconds;
-  t = t < 0 ? 0 : t > s.duration ? s.duration : t;
+  t = t < 0 ? 0 : s.duration > 0 && t > s.duration ? s.duration : t;
   ui_media_seek(p->u, video_of(p), t);
   clock_text(t, at, sizeof at);
   clock_text(s.duration, of, sizeof of);
@@ -771,11 +780,14 @@ static void on_key(ui *u, ui_event *ev, void *ud) {
   int ctrl = (ev->mods & PLAT_MOD_CTRL) != 0;
   int shift = (ev->mods & PLAT_MOD_SHIFT) != 0;
   double jumps = shift ? 3 : ctrl ? 60 : 10;
-  if (typing(p) && !ctrl) {
+  int with_ctrl = ev->key == 'O' || ev->key == 'Q' || ev->key == 'L';
+  if (typing(p) && !(ctrl && with_ctrl)) {
     if (ev->key == PLAT_KEY_ESCAPE)
       ui_focus(u, NULL);
-    return; /* the letters are for the search */
+    return; /* the keys are for the search, Ctrl+C and the like too */
   }
+  if (ctrl && ev->key >= 'A' && ev->key <= 'Z' && !with_ctrl)
+    return;
   switch (ev->key) {
   case PLAT_KEY_SPACE:
     if (!ev->repeat)
@@ -874,13 +886,11 @@ static void on_media(ui *u, ui_event *ev, void *ud) {
 static void on_error(ui *u, ui_event *ev, void *ud) {
   player *p = ud;
   ui_media_state s;
-  char text[200];
   if (p->current < 0 || p->stopped ||
       ui_media_get(u, ev->target, &s) != UI_OK || s.error == NULL)
     return;
   describe(p, &p->tracks[p->current], &s);
-  snprintf(text, sizeof text, "This file cannot be played: %s.", s.error);
-  set_text(by_id(p, "message"), text);
+  show_error(p);
   show_state(p);
 }
 

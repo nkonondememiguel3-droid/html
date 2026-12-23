@@ -223,8 +223,11 @@ static int read_repeat(gp *p) {
     if (!any)
       return 0;
   }
-  if (automatic)
+  if (automatic) {
+    if (p->l.n == p->l.rep_begin)
+      return 0; /* no room for even one: MAX_TRACKS came before */
     p->l.rep_end = p->l.n;
+  }
   ++p->t;
   return 1;
 }
@@ -462,6 +465,8 @@ static int read_line(gp *p, css_value *v) {
       l->number = n > MAX_LINE    ? MAX_LINE
                   : n < -MAX_LINE ? -MAX_LINE
                                   : (int)(n < 0 ? n - 0.5 : n + 0.5);
+      if (l->number == 0)
+        return 0; /* there is no line 0 */
       have_n = 1;
     } else if (is_ident(t, "span") && !l->span) {
       l->span = 1;

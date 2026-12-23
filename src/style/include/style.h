@@ -296,7 +296,8 @@ typedef void (*style_log_fn)(const char *where, unsigned line, unsigned col,
 /* Binds to `doc` (which must outlive the engine) and takes over its
  * release hook to free per-element data. */
 style_status style_engine_create(dom_document *doc, style_engine **out);
-void style_engine_destroy(style_engine *engine); /* accepts NULL */
+/* Before dom_destroy. Accepts NULL. */
+void style_engine_destroy(style_engine *engine);
 
 void style_set_log(style_engine *engine, style_log_fn fn, void *userdata);
 

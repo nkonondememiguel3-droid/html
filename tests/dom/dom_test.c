@@ -643,6 +643,18 @@ UT_TEST(mark_dirty_sets_flags_and_ancestors) {
   dom_destroy(doc);
 }
 
+UT_TEST(head_and_body_are_forgotten_when_freed) {
+  static const char html[] = "<p>a";
+  dom_document *doc = NULL;
+  UT_ASSERT_EQ_INT(DOM_OK, dom_parse(html, strlen(html), &doc));
+  UT_ASSERT_NOT_NULL(dom_body(doc));
+  /* replaces everything in <html> */
+  UT_ASSERT_EQ_INT(DOM_OK, dom_set_text(dom_html(doc), "x", 1));
+  UT_ASSERT_NULL(dom_body(doc));
+  UT_ASSERT_NULL(dom_head(doc));
+  dom_destroy(doc);
+}
+
 int main(void) {
   static const ut_case cases[] = {
       UT_CASE(parse_rejects_bad_arguments),
@@ -675,6 +687,7 @@ int main(void) {
       UT_CASE(large_document_stays_fast_and_correct),
       UT_CASE(release_hook_sees_every_node_with_userdata),
       UT_CASE(mark_dirty_sets_flags_and_ancestors),
+      UT_CASE(head_and_body_are_forgotten_when_freed),
   };
   return ut_run("dom", cases, UT_COUNT(cases));
 }

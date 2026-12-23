@@ -221,13 +221,9 @@ static int consume_escape(lexer *L, valbuf *v) {
   /* Any other code point stands for itself (copy its UTF-8 bytes). */
   if (!vb_to_copy(v))
     return 0;
-  size_t n = 1;
-  if (c >= 0xF0)
-    n = 4;
-  else if (c >= 0xE0)
-    n = 3;
-  else if (c >= 0xC0)
-    n = 2;
+  size_t n = 1, most = c >= 0xF0 ? 4 : c >= 0xE0 ? 3 : c >= 0xC0 ? 2 : 1;
+  while (n < most && at(L, n) != -1 && (at(L, n) & 0xC0) == 0x80)
+    ++n; /* it may be cut short */
   advance(L, n);
   return vb_raw(v, L, n);
 }
@@ -249,6 +245,10 @@ static int consume_name(lexer *L, valbuf *v) {
     }
   }
 }
+
+/* Numbers beyond this are brought back to it, so that what is computed from
+ * them stays finite. (A z-index can be as large as an int.) */
+#define MAX_NUMBER 1e10
 
 static double pow10i(int e) {
   /* exact for small exponents; pow() for the rest */
@@ -302,9 +302,12 @@ static double consume_number(lexer *L, int *is_integer) {
           e = e * 10 + (at(L, 0) - '0');
         advance(L, 1);
       }
-      value *= pow10i(esign * e);
+      if (value != 0) /* 0e999 is 0, not 0 times infinity */
+        value *= pow10i(esign * e);
     }
   }
+  if (value > MAX_NUMBER) /* like browsers: huge is as good as endless */
+    value = MAX_NUMBER;
   return sign * value;
 }
 

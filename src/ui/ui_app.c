@@ -189,8 +189,11 @@ static void draw(ui_app *a) {
       return;
     }
   render_status st = render_begin_frame(a->renderer, k_clear);
-  if (st == RENDER_SKIP)
+  if (st == RENDER_SKIP) { /* the window's size is just changing: again */
+    os_sleep_ms(5);
+    mark_dirty(a);
     return;
+  }
   if (st == RENDER_OK) {
     st = render_submit(a->renderer, a->list);
     render_status end = render_end_frame(a->renderer);
@@ -502,6 +505,11 @@ static ui_status open_window(ui_app *a, const ui_app_options *o) {
   wd.userdata = a;
   if (plat_window_create(&wd, &a->window) != PLAT_OK)
     return UI_ERR_PLATFORM;
+  /* the size is in CSS px, and how many pixels those are is known now */
+  uint32_t dpi = plat_window_dpi(a->window);
+  if (dpi != 96 && dpi != 0)
+    plat_window_set_size(a->window, (int32_t)((int64_t)wd.width * dpi / 96),
+                         (int32_t)((int64_t)wd.height * dpi / 96));
   return UI_OK;
 }
 

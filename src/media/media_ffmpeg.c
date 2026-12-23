@@ -146,10 +146,12 @@ static AVPacket *next_packet(source *s, stream *want) {
 
 /* Decodes the next frame of a stream into s->frame; 0 at the end. */
 static int next_frame(source *s, stream *st) {
-  for (;;) {
+  for (int damaged = 0;;) {
     int r = g.avcodec_receive_frame(st->codec, s->frame);
     if (r == 0)
       return 1;
+    if (r != AVERROR(EAGAIN) && r != AVERROR_EOF && ++damaged < 1000)
+      continue; /* one bad frame is not the end: what follows it may do */
     if (r != AVERROR(EAGAIN) || st->drained)
       return 0;
     AVPacket *p = next_packet(s, st);

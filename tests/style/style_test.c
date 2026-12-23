@@ -624,6 +624,82 @@ UT_TEST(direction_from_dir_attribute_and_css) {
   UT_ASSERT_EQ_INT(STYLE_DIR_LTR, cs("n")->direction); /* initial */
 }
 
+/* --- extremes ------------------------------------------------------------- */
+
+UT_TEST(integers_are_kept_exactly) {
+  setup("<p id=a style='z-index:2147483647'><p id=b style='z-index:16777217'>"
+        "<p id=c style='z-index:-99999999999;order:-3'>");
+  compute();
+  UT_ASSERT_EQ_INT(2147483647, cs("a")->z_index);
+  UT_ASSERT_EQ_INT(16777217, cs("b")->z_index);
+  UT_ASSERT_EQ_INT(-2147483647 - 1, cs("c")->z_index);
+  UT_ASSERT_EQ_INT(-3, cs("c")->order);
+}
+
+UT_TEST(lengths_stay_finite) {
+  setup("<p id=a style='width:1e39px;height:0e999px;margin-left:-1e30em'>"
+        "<p id=b style='width:calc(1e30px * 1e30 + 1%)'>");
+  compute();
+  UT_ASSERT(isfinite(cs("a")->width.value) && cs("a")->width.value > 1e6f);
+  UT_ASSERT(cs("a")->height.value == 0);
+  UT_ASSERT(isfinite(cs("a")->margin[STYLE_LEFT].value));
+  UT_ASSERT(isfinite(style_length_px(cs("b")->width, 100)));
+}
+
+UT_TEST(long_sums_do_not_exhaust_the_stack) {
+  enum { TERMS = 200000 };
+  char *css = malloc(TERMS * 12 + 64);
+  UT_ASSERT_NOT_NULL(css);
+  size_t n = (size_t)sprintf(css, "p{color:red;width:calc(1px");
+  for (int i = 0; i < TERMS; ++i)
+    n += (size_t)sprintf(css + n, " + 1%% + 1px");
+  strcpy(css + n, ")}");
+  setup("<p id=a>");
+  sheet(css);
+  free(css);
+  compute();
+  UT_ASSERT_EQ_INT(STYLE_UNIT_AUTO, cs("a")->width.unit); /* refused */
+  UT_ASSERT(is_color(cs("a")->color, 255, 0, 0, 255));
+}
+
+UT_TEST(long_selectors_match_quickly) {
+  /* without giving up early, 60 elements in each other and 9 compounds are
+   * billions of ways to choose ancestors */
+  char html[60 * 5 + 32] = "";
+  for (int i = 0; i < 60; ++i)
+    strcat(html, "<div>");
+  strcat(html, "<p id=a>");
+  setup(html);
+  sheet(".no div div div div div div div div p{color:red}"
+        "div div > div p{opacity:0.5}");
+  compute();
+  UT_ASSERT(is_color(cs("a")->color, 0, 0, 0, 255));
+  UT_ASSERT(near(cs("a")->opacity, 0.5f));
+}
+
+UT_TEST(long_selector_lists) {
+  char css[1024] = "x0";
+  for (int i = 1; i < 100; ++i)
+    sprintf(css + strlen(css), ",x%d", i);
+  strcat(css, ",p{color:red}");
+  setup("<p id=a>");
+  sheet(css);
+  compute();
+  UT_ASSERT(is_color(cs("a")->color, 255, 0, 0, 255));
+  UT_ASSERT_EQ_INT(0, logs.count);
+}
+
+UT_TEST(emptied_elements_restyle_their_siblings) {
+  setup("<style>div:empty + p{color:red}</style>"
+        "<section><div id=d>x</div><p id=a></section>");
+  compute();
+  UT_ASSERT(is_color(cs("a")->color, 0, 0, 0, 255));
+  dom_clear_dirty_subtree(dom_root(doc));
+  dom_set_text(dom_get_by_id(doc, "d"), "", 0);
+  compute();
+  UT_ASSERT(is_color(cs("a")->color, 255, 0, 0, 255));
+}
+
 int main(void) {
   static const ut_case cases[] = {
       UT_CASE(engine_rejects_bad_arguments),
@@ -656,6 +732,12 @@ int main(void) {
       UT_CASE(layout_slot_and_cleanup_on_removal),
       UT_CASE(engine_can_be_destroyed_before_document),
       UT_CASE(large_document_performance),
+      UT_CASE(integers_are_kept_exactly),
+      UT_CASE(lengths_stay_finite),
+      UT_CASE(long_sums_do_not_exhaust_the_stack),
+      UT_CASE(long_selectors_match_quickly),
+      UT_CASE(long_selector_lists),
+      UT_CASE(emptied_elements_restyle_their_siblings),
   };
   ut_set_teardown(teardown);
   return ut_run("style", cases, UT_COUNT(cases));

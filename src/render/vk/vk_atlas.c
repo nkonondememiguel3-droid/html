@@ -199,6 +199,7 @@ static render_status update(render *r, int which, const uint8_t *pixels,
     /* A new size: every frame using the old image must be done. */
     RVK_TRY(r, vkDeviceWaitIdle(r->device));
     destroy_image(r, which);
+    t->w = t->h = 0; /* if this fails, the next update tries again */
     render_status st = create_image(r, which, width, height);
     if (st != RENDER_OK)
       return st;
@@ -293,8 +294,10 @@ render_status rvk_atlas_upload(render *r, frame_slot *f) {
     return RENDER_OK;
   /* This slot's previous upload must be done before its staging buffers
    * and command buffer are reused. */
-  RVK_TRY(r, vkWaitForFences(r->device, 1, &f->upload_done, VK_TRUE,
-                             UINT64_MAX));
+  if (f->upload_submitted)
+    RVK_TRY(r, vkWaitForFences(r->device, 1, &f->upload_done, VK_TRUE,
+                               UINT64_MAX));
+  f->upload_submitted = 0;
   RVK_TRY(r, vkResetCommandPool(r->device, f->upload_pool, 0));
   VkCommandBufferBeginInfo begin = {
       .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
@@ -321,6 +324,7 @@ render_status rvk_atlas_upload(render *r, frame_slot *f) {
       .pCommandBufferInfos = &cmd,
   };
   RVK_TRY(r, vkQueueSubmit2(r->graphics_queue, 1, &submit, f->upload_done));
+  f->upload_submitted = 1;
   for (int i = 0; i < RVK_TEX_COUNT; ++i)
     if (dirty[i]) {
       r->tex[i].initialized = 1;

@@ -540,6 +540,10 @@ static render_status acquire(render *r, frame_slot *f) {
                                 f->image_acquired, VK_NULL_HANDLE,
                                 &r->image_index);
   }
+  if (res == VK_ERROR_OUT_OF_DATE_KHR) { /* it is still being resized */
+    r->needs_recreate = 1;
+    return RENDER_SKIP;
+  }
   if (res == VK_SUBOPTIMAL_KHR)
     r->needs_recreate = 1; /* still presentable; rebuild next frame */
   else if (res != VK_SUCCESS)
@@ -556,8 +560,10 @@ render_status render_begin_frame(render *r, render_color clear) {
   frame_slot *f = &r->frames[r->frame_index];
   /* Wait first: a swapchain rebuild and the instance buffer reuse below
    * both need this slot's previous frame to be finished. */
-  RVK_TRY(r, vkWaitForFences(r->device, 1, &f->in_flight, VK_TRUE,
-                             UINT64_MAX));
+  if (f->submitted)
+    RVK_TRY(r, vkWaitForFences(r->device, 1, &f->in_flight, VK_TRUE,
+                               UINT64_MAX));
+  f->submitted = 0;
   render_status ast = rvk_atlas_upload(r, f);
   if (ast != RENDER_OK)
     return ast;
@@ -574,8 +580,6 @@ render_status render_begin_frame(render *r, render_color clear) {
   if (st != RENDER_OK)
     return st;
 
-  /* Only reset the fence once we know work will be submitted with it. */
-  RVK_TRY(r, vkResetFences(r->device, 1, &f->in_flight));
   RVK_TRY(r, vkResetCommandPool(r->device, f->pool, 0));
   VkCommandBufferBeginInfo begin = {
       .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
@@ -683,8 +687,8 @@ render_status render_end_frame(render *r) {
                   VK_PIPELINE_STAGE_2_NONE, VK_ACCESS_2_NONE,
                   VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
                   VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
-  /* Submit even if the draw failed: the fence must be signalled again or
-   * the next wait on this slot would never return. */
+  /* Submit even if the draw failed: the image was acquired, and its
+   * semaphore must be waited on. */
   RVK_TRY(r, vkEndCommandBuffer(f->cmd));
 
   VkSemaphoreSubmitInfo wait = {
@@ -711,7 +715,9 @@ render_status render_end_frame(render *r) {
       .signalSemaphoreInfoCount = r->headless ? 0u : 1u,
       .pSignalSemaphoreInfos = &signal,
   };
+  RVK_TRY(r, vkResetFences(r->device, 1, &f->in_flight));
   RVK_TRY(r, vkQueueSubmit2(r->graphics_queue, 1, &submit, f->in_flight));
+  f->submitted = 1;
   uint32_t slot = r->frame_index;
   r->frame_index = (r->frame_index + 1) % FRAMES_IN_FLIGHT;
 

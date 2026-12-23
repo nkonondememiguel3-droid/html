@@ -40,6 +40,11 @@ css_fold css_fold_math(const css_token *b, const css_token *e, css_token *out,
 
 int css_calc_has_percent(const style_calc *c);
 
+/* No length is longer than this, as in browsers: layout adds and multiplies
+ * them, and must not end up with infinities. */
+#define CSS_MAX_PX 33554432.0f
+float css_px_limit(float px);
+
 /* A length unit by name: its css_unit and the factor to px for absolute
  * ones. */
 int css_length_unit(const char *name, size_t len, uint8_t *unit,

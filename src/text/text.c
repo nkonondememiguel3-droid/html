@@ -80,7 +80,7 @@ struct text_system {
   size_t ntmp, captmp;
 
   /* fast path for repeated font lookups */
-  const char *last_families;
+  char last_families[256];
   uint16_t last_weight;
   uint8_t last_italic;
   uint32_t last_chain;
@@ -228,11 +228,16 @@ void text_destroy(text_system *ts) {
   ui_mem_free(ts);
 }
 
+static void shape_cache_clear(text_system *ts);
+
 text_status text_add_font_file(text_system *ts, const char *path) {
   if (ts == NULL || path == NULL)
     return TEXT_ERR_INVALID_ARG;
   text_status st = fonts_add_file(&ts->db, ts->lib, path, 1);
-  ts->has_last = 0; /* chains made before may now resolve differently */
+  /* names looked up before may now lead elsewhere */
+  ts->has_last = 0;
+  shape_cache_clear(ts);
+  fonts_forget_chains(&ts->db);
   return st;
 }
 
@@ -259,16 +264,20 @@ static int valid_font(const text_font *f) {
 static uint32_t chain_for(text_system *ts, const text_font *f) {
   uint16_t w = f->weight ? f->weight : 400;
   uint8_t it = f->italic != 0;
-  if (ts->has_last && ts->last_families == f->families &&
-      ts->last_weight == w && ts->last_italic == it)
+  /* (by content: another list may come to be at the same address) */
+  const char *families = f->families ? f->families : "";
+  if (ts->has_last && ts->last_weight == w && ts->last_italic == it &&
+      strcmp(ts->last_families, families) == 0)
     return ts->last_chain;
-  const chain *c = fonts_chain(&ts->db, ts->lib, f->families, w, it);
+  const chain *c = fonts_chain(&ts->db, ts->lib, families, w, it);
   uint32_t idx = c ? (uint32_t)(c - ts->db.chains) : UINT32_MAX;
-  ts->last_families = f->families;
+  size_t len = strlen(families);
+  ts->has_last = len < sizeof ts->last_families;
+  if (ts->has_last)
+    memcpy(ts->last_families, families, len + 1);
   ts->last_weight = w;
   ts->last_italic = it;
   ts->last_chain = idx;
-  ts->has_last = 1;
   return idx;
 }
 
@@ -311,21 +320,17 @@ static text_status shape_uncached(text_system *ts, const char *utf8,
                                   uint32_t chain_idx, float *width) {
   ts->ntmp = 0;
   *width = 0;
-  if (!grow_bytes((void **)&ts->cp, &ts->capcp, len, sizeof *ts->cp))
-    return TEXT_ERR_NOMEM;
-  size_t cap = ts->capcp;
-  /* the other scratch arrays follow cp's capacity */
-  uint32_t *o = ui_mem_realloc(ts->cpoff, cap * sizeof *o);
-  if (o)
-    ts->cpoff = o;
-  uint32_t *fa = ui_mem_realloc(ts->cpface, cap * sizeof *fa);
-  if (fa)
-    ts->cpface = fa;
-  hb_script_t *sc = ui_mem_realloc(ts->cpscript, cap * sizeof *sc);
-  if (sc)
-    ts->cpscript = sc;
-  if (!o || !fa || !sc)
-    return TEXT_ERR_NOMEM;
+  if (len > ts->capcp) {
+    /* four arrays of one capacity, which counts once all of them have it */
+    size_t caps[4] = {ts->capcp, ts->capcp, ts->capcp, ts->capcp};
+    if (!grow_bytes((void **)&ts->cp, &caps[0], len, sizeof *ts->cp) ||
+        !grow_bytes((void **)&ts->cpoff, &caps[1], len, sizeof *ts->cpoff) ||
+        !grow_bytes((void **)&ts->cpface, &caps[2], len, sizeof *ts->cpface) ||
+        !grow_bytes((void **)&ts->cpscript, &caps[3], len,
+                    sizeof *ts->cpscript))
+      return TEXT_ERR_NOMEM;
+    ts->capcp = caps[0];
+  }
 
   hb_unicode_funcs_t *uf = hb_unicode_funcs_get_default();
   uint16_t weight = font->weight ? font->weight : 400;
@@ -673,6 +678,10 @@ static void raster(raster_ctx *c, const font_db *db, bitmap *b) {
       ft->glyph->format != FT_GLYPH_FORMAT_OUTLINE)
     return; /* nothing to draw; cached as empty */
   FT_Outline_Translate(&ft->glyph->outline, phase * 16, 0);
+  FT_BBox box; /* too large to be kept: do not make it at all */
+  FT_Outline_Get_CBox(&ft->glyph->outline, &box);
+  if (box.xMax - box.xMin > 4000 * 64 || box.yMax - box.yMin > 4000 * 64)
+    return;
   if (FT_Render_Glyph(ft->glyph, FT_RENDER_MODE_NORMAL) != 0)
     return;
   const FT_Bitmap *bm = &ft->glyph->bitmap;

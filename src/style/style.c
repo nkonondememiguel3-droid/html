@@ -896,7 +896,8 @@ static const style_calc *calc_node(style_engine *e, const style_calc *c,
   style_calc n;
   memset(&n, 0, sizeof n); /* padding too: the pool compares bytes */
   n.op = c->op;
-  n.value = c->op == CALC_LENGTH ? unit_px(c->value, c->unit, u) : c->value;
+  n.value = c->op == CALC_LENGTH ? css_px_limit(unit_px(c->value, c->unit, u))
+                                 : c->value;
   if (c->a != NULL && (n.a = calc_node(e, c->a, u)) == NULL)
     return NULL;
   if (c->b != NULL && (n.b = calc_node(e, c->b, u)) == NULL)
@@ -924,8 +925,8 @@ static float calc_px(const style_calc *c, const units *u) {
 
 static float to_px(const css_value *v, const units *u) {
   if (v->kind != CSS_V_CALC)
-    return unit_px(v->number, v->unit, u);
-  float px = calc_px(v->calc, u);
+    return css_px_limit(unit_px(v->number, v->unit, u));
+  float px = css_px_limit(calc_px(v->calc, u));
   return v->unit && px < 0 ? 0 : px;
 }
 
@@ -1361,6 +1362,8 @@ static const style_transform *transform_of(style_engine *e,
   return t.items != NULL ? pooled(e, &t, sizeof t) : NULL;
 }
 
+#define MAX_FONT_SIZE 10000.0f /* as in browsers */
+
 /* Sets one property from a specified (non-global) value. */
 static void apply_value(style_engine *e, const dom_node *el, style_computed *c,
                         const style_computed *parent, css_prop p,
@@ -1425,7 +1428,7 @@ static void apply_value(style_engine *e, const dom_node *el, style_computed *c,
     break;
   case CSS_PROP_Z_INDEX:
     c->z_index_auto = v->kind == CSS_V_KEYWORD;
-    c->z_index = c->z_index_auto ? 0 : (int)v->number;
+    c->z_index = c->z_index_auto ? 0 : (int32_t)v->rgba;
     break;
   case CSS_PROP_FLEX_DIRECTION: c->flex_direction = (uint8_t)v->ident; break;
   case CSS_PROP_FLEX_WRAP: c->flex_wrap = (uint8_t)v->ident; break;
@@ -1447,7 +1450,7 @@ static void apply_value(style_engine *e, const dom_node *el, style_computed *c,
       c->column_gap = l;
     break;
   }
-  case CSS_PROP_ORDER: c->order = (int)v->number; break;
+  case CSS_PROP_ORDER: c->order = (int32_t)v->rgba; break;
   case CSS_PROP_BOX_SHADOW: c->box_shadow = shadows(e, v, u, c->color); break;
   case CSS_PROP_CONTENT: c->content = content_text(e, v, el); break;
   case CSS_PROP_TRANSITION_PROPERTY: c->transition_property = transition_list(e, v); break;
@@ -1515,6 +1518,8 @@ static void apply_value(style_engine *e, const dom_node *el, style_computed *c,
       pu.percent = pfs;
       c->font_size = to_px(v, &pu);
     }
+    if (c->font_size > MAX_FONT_SIZE) /* 200% in 200% in 200% ... */
+      c->font_size = MAX_FONT_SIZE;
     break;
   }
   case CSS_PROP_FONT_WEIGHT: {
@@ -2166,7 +2171,9 @@ style_status style_compute(style_engine *e, size_t *restyled) {
     if (need) {
       if (s == NULL && (s = node_get(e, n)) == NULL)
         return STYLE_ERR_NOMEM;
-      s->self_change = (uint8_t)(self || s->pass == 0);
+      /* (its children count for :empty + x) */
+      s->self_change =
+          (uint8_t)(self || s->pass == 0 || (d & DOM_DIRTY_CHILDREN) != 0);
       if (!restyle(e, s, ps))
         return STYLE_ERR_NOMEM;
       if (s->self_change && ps != NULL)

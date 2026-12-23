@@ -36,6 +36,9 @@
 #define INF 1e30f
 #define EPS 0.01f
 
+/* What is nested deeper has no boxes, as in browsers: layout is recursive. */
+#define MAX_DEPTH 512
+
 enum { T = STYLE_TOP, R = STYLE_RIGHT, B = STYLE_BOTTOM, L = STYLE_LEFT };
 
 /* Address space reserved per arena: only the pages a run touches are
@@ -89,6 +92,13 @@ typedef struct run_rec {
   float x, baseline, w, ascent, descent;
   uint8_t level;
 } run_rec;
+
+/* What a box is laid out with (see lay_box); what makes no difference to it
+ * is -1. */
+typedef struct lay_key {
+  float cbw, cbh, fw, fh;
+  int ignore; /* its own height does not count */
+} lay_key;
 
 enum { SEQ_FRAG, SEQ_RUN, SEQ_ATOMIC };
 typedef struct seq {
@@ -148,7 +158,17 @@ typedef struct box {
   /* inline layout cache (Taffy): the result for one available width */
   uint8_t ic_ok, ic_has_fb, ic_has_lb;
   float ic_cw, ic_content, ic_lines_w, ic_fb, ic_lb;
+  float ic_x, ic_y; /* where its content box began */
   const struct box *ic_ignore;
+  /* the same for the whole box (Taffy): how it is laid out now, and the
+   * heights that came out before */
+  uint8_t laid_ok, nsized, sized_at;
+  lay_key laid;
+  float laid_ml, laid_mr; /* its margins then: `auto` takes what is left */
+  struct {
+    lay_key key;
+    float h;
+  } sized[3];
   /* flex scratch */
   float f_base, f_hypo, f_target, f_min, f_max, f_main, f_cross;
   uint8_t f_frozen;
@@ -206,6 +226,10 @@ struct layout_engine {
   box *root;
   box *icb_abs;
   box *fixed_cb; /* building: what position: fixed is in; NULL: viewport */
+  int depth;     /* building: of elements in elements */
+  long ordinal;  /* building: the last list item's number in its list */
+  box **late;    /* painting: what the clips at hand do not apply to */
+  size_t nlate, cap_late;
   xspace *spaces;
   size_t nspaces, cap_spaces;
 
@@ -426,6 +450,29 @@ static void resolve_edges(box *b, float cbw) {
   }
 }
 
+/* Its edges as they are, to put back after resolving them for a measurement:
+ * those of a box that is laid out already must stay. */
+typedef struct edge_set {
+  float m[4], bd[4], pd[4];
+  uint8_t mauto[4];
+} edge_set;
+
+static edge_set keep_edges(const box *b) {
+  edge_set e;
+  memcpy(e.m, b->m, sizeof e.m);
+  memcpy(e.bd, b->bd, sizeof e.bd);
+  memcpy(e.pd, b->pd, sizeof e.pd);
+  memcpy(e.mauto, b->mauto, sizeof e.mauto);
+  return e;
+}
+
+static void restore_edges(box *b, const edge_set *e) {
+  memcpy(b->m, e->m, sizeof e->m);
+  memcpy(b->bd, e->bd, sizeof e->bd);
+  memcpy(b->pd, e->pd, sizeof e->pd);
+  memcpy(b->mauto, e->mauto, sizeof e->mauto);
+}
+
 static layout_algo algo_of(const box *b) {
   if (b->kind == K_FLEX)
     return ALGO_FLEX;
@@ -515,6 +562,7 @@ typedef struct mcache {
 #define MC_RESERVE ((size_t)1 << 30)
 #define MC_MAX_BYTES ((size_t)64 << 20)
 #define MC_MAX_ENTRIES ((size_t)1 << 20)
+#define MC_MAX_FONTS ((size_t)512) /* they are searched one by one */
 
 static uint64_t fnv(uint64_t h, const void *p, size_t n) {
   const unsigned char *b = p;
@@ -574,7 +622,9 @@ static uint32_t mcache_font(mcache *c, const style_computed *cs) {
       break;
     }
   }
-  if (id == UINT32_MAX && c->nfonts < MC_BREAKS - 1 &&
+  if (id == UINT32_MAX && c->nfonts >= MC_MAX_FONTS)
+    mcache_clear(c); /* a font size in transition makes one per frame */
+  if (id == UINT32_MAX &&
       grow((void **)&c->fonts, &c->cap_fonts, c->nfonts + 1,
            sizeof *c->fonts)) {
     char *fam = ui_arena_push(&c->mem, flen + 1, 1);
@@ -830,6 +880,7 @@ static int block_level(const box *b) {
          (b->kind == K_BLOCK || b->kind == K_FLEX || b->kind == K_GRID);
 }
 
+/* 1..3999 */
 static void to_roman(unsigned n, int upper, char *out) {
   static const struct {
     unsigned v;
@@ -847,26 +898,34 @@ static void to_roman(unsigned n, int upper, char *out) {
   out[o] = '\0';
 }
 
-static const char *marker_text(layout_engine *e, const box *li, dom_node *el,
+/* 1 is a, 26 is z, 27 is aa... */
+static void to_letters(unsigned long n, char first, char *out) {
+  char rev[16];
+  size_t k = 0;
+  for (; n > 0 && k < sizeof rev; n = (n - 1) / 26)
+    rev[k++] = (char)(first + (char)((n - 1) % 26));
+  while (k > 0)
+    *out++ = rev[--k];
+  *out = '\0';
+}
+
+/* The number before a list's first item: <ol start>, less one. */
+static long before_first(const dom_node *list) {
+  size_t len;
+  const char *start = dom_attr(list, "start", &len);
+  return start != NULL && len > 0 && len < 10 ? atoi(start) - 1 : 0;
+}
+
+static const char *marker_text(layout_engine *e, const box *li, long ord,
                                int inside) {
   char buf[48];
-  unsigned ord = 1;
-  /* ordinal: preceding list items, plus <ol start> */
-  dom_node *parent = dom_parent(el);
-  if (parent != NULL) {
-    size_t len;
-    const char *start = dom_attr(parent, "start", &len);
-    if (start != NULL && len > 0 && len < 10)
-      ord = (unsigned)atoi(start);
-  }
-  for (dom_node *s = dom_first_child(parent); s && s != el;
-       s = dom_next_sibling(s)) {
-    const style_computed *c =
-        dom_type(s) == DOM_NODE_ELEMENT ? style_get(e->styles, s) : NULL;
-    if (c != NULL && c->display == STYLE_DISPLAY_LIST_ITEM)
-      ++ord;
-  }
-  switch (li->cs->list_style_type) {
+  uint8_t type = li->cs->list_style_type;
+  int roman = type == STYLE_LIST_LOWER_ROMAN || type == STYLE_LIST_UPPER_ROMAN;
+  int letters =
+      type == STYLE_LIST_LOWER_ALPHA || type == STYLE_LIST_UPPER_ALPHA;
+  if ((roman && (ord < 1 || ord > 3999)) || (letters && ord < 1))
+    type = STYLE_LIST_DECIMAL; /* they have no word for it */
+  switch (type) {
   case STYLE_LIST_CIRCLE:
     strcpy(buf, "\xE2\x97\xA6");
     break;
@@ -874,19 +933,17 @@ static const char *marker_text(layout_engine *e, const box *li, dom_node *el,
     strcpy(buf, "\xE2\x96\xAA");
     break;
   case STYLE_LIST_DECIMAL:
-    snprintf(buf, sizeof buf, "%u.", ord);
+    snprintf(buf, sizeof buf, "%ld.", ord);
     break;
   case STYLE_LIST_LOWER_ALPHA:
-  case STYLE_LIST_UPPER_ALPHA: {
-    char a = li->cs->list_style_type == STYLE_LIST_LOWER_ALPHA ? 'a' : 'A';
-    snprintf(buf, sizeof buf, "%c.", ord >= 1 && ord <= 26
-                                         ? (char)(a + (char)(ord - 1))
-                                         : a);
+  case STYLE_LIST_UPPER_ALPHA:
+    to_letters((unsigned long)ord, type == STYLE_LIST_LOWER_ALPHA ? 'a' : 'A',
+               buf);
+    strcat(buf, ".");
     break;
-  }
   case STYLE_LIST_LOWER_ROMAN:
   case STYLE_LIST_UPPER_ROMAN:
-    to_roman(ord, li->cs->list_style_type == STYLE_LIST_UPPER_ROMAN, buf);
+    to_roman((unsigned)ord, type == STYLE_LIST_UPPER_ROMAN, buf);
     strcat(buf, ".");
     break;
   default:
@@ -933,6 +990,8 @@ static void build_pseudo(layout_engine *e, box *p, const dom_node *el,
 static void build_children(layout_engine *e, box *p, dom_node *el,
                            box *pos_anc) {
   box *anc = holds_abs(p) ? p : pos_anc, *fixed_cb = e->fixed_cb;
+  long ordinal = e->ordinal;
+  e->ordinal = before_first(el);
   if (transformed(p))
     e->fixed_cb = p;
   build_pseudo(e, p, el, anc, STYLE_BEFORE);
@@ -958,6 +1017,7 @@ static void build_children(layout_engine *e, box *p, dom_node *el,
   }
   build_pseudo(e, p, el, anc, STYLE_AFTER);
   e->fixed_cb = fixed_cb;
+  e->ordinal = ordinal;
   fixup(e, p);
 }
 
@@ -1057,10 +1117,12 @@ static box *build_element(layout_engine *e, dom_node *el, box *pos_anc) {
       b->kind = K_BLOCK;
     }
   }
+  if (cs->display == STYLE_DISPLAY_LIST_ITEM)
+    ++e->ordinal;
   if (cs->display == STYLE_DISPLAY_LIST_ITEM &&
       cs->list_style_type != STYLE_LIST_NONE) {
     int inside = cs->list_style_position == STYLE_LIST_INSIDE;
-    const char *m = marker_text(e, b, el, inside);
+    const char *m = marker_text(e, b, e->ordinal, inside);
     if (inside && m != NULL) {
       box *t = new_box(e, NULL, cs, K_TEXT);
       if (t != NULL) {
@@ -1072,8 +1134,11 @@ static box *build_element(layout_engine *e, dom_node *el, box *pos_anc) {
       b->marker = m;
     }
   }
-  if (!replaced)
+  if (!replaced && e->depth < MAX_DEPTH) {
+    ++e->depth;
     build_children(e, b, el, pos_anc);
+    --e->depth;
+  }
   return b;
 }
 
@@ -1390,21 +1455,21 @@ static void ifc_bidi(layout_engine *e, const box *b, ivec *iv) {
     }
   }
   /* inline box edges: the level of the content they touch */
+  uint8_t near = base;
   for (size_t k = 0; k < ov.n; ++k) {
     item *it = &ov.v[k];
-    if (it->type == IT_OPEN) {
-      for (size_t q = k + 1; q < ov.n; ++q)
-        if (ov.v[q].type == IT_TEXT || ov.v[q].type == IT_ATOMIC) {
-          it->level = ov.v[q].level;
-          break;
-        }
-    } else if (it->type == IT_CLOSE) {
-      for (size_t q = k; q-- > 0;)
-        if (ov.v[q].type == IT_TEXT || ov.v[q].type == IT_ATOMIC) {
-          it->level = ov.v[q].level;
-          break;
-        }
-    }
+    if (it->type == IT_TEXT || it->type == IT_ATOMIC)
+      near = it->level;
+    else if (it->type == IT_CLOSE)
+      it->level = near;
+  }
+  near = base;
+  for (size_t k = ov.n; k-- > 0;) {
+    item *it = &ov.v[k];
+    if (it->type == IT_TEXT || it->type == IT_ATOMIC)
+      near = it->level;
+    else if (it->type == IT_OPEN)
+      it->level = near;
   }
   *iv = ov; /* the old vector stays in the arena until the next run */
 }
@@ -1564,10 +1629,11 @@ static void intrinsic_impl(layout_engine *e, box *b, int use_width,
 #define TO_BORDER(v) (border_sizing ? maxf((v), pbh) : (v) + pbh)
   float lo = 0, hi = 0;
   if (b->replaced) {
-    /* edges are resolved again when the box is laid out */
+    edge_set was = keep_edges(b);
     resolve_edges(b, 0);
     float bw = 0, bh = 0;
     replaced_size(b, -1, -1, -1, &bw, &bh);
+    restore_edges(b, &was);
     lo = hi = bw;
   } else if (use_width && cs->width.unit == STYLE_UNIT_PX) {
     lo = hi = TO_BORDER(cs->width.value);
@@ -1625,6 +1691,10 @@ static float shrink_to_fit(layout_engine *e, box *b, float avail) {
 
 static void lay_box(layout_engine *e, box *b, float cbw, float cbh,
                        float fw, float fh);
+
+/* The height that comes out, for boxes that are laid out again later. */
+static float measure_box(layout_engine *e, box *b, float cbw, float cbh,
+                         float fw);
 
 static void layout_abs(layout_engine *e, box *a);
 
@@ -1866,7 +1936,9 @@ static float ifc_lines(layout_engine *e, box *b, float cw);
  * same inputs reproduces every fragment, run and child position the last
  * call left, so only what it wrote on `b` is restored. */
 static float ifc_layout(layout_engine *e, box *b, float cw) {
-  if (b->ic_ok && b->ic_cw == cw && b->ic_ignore == e->ignore_height) {
+  float cx = b->bd[L] + b->pd[L], cy = b->bd[T] + b->pd[T];
+  if (b->ic_ok && b->ic_cw == cw && b->ic_x == cx && b->ic_y == cy &&
+      b->ic_ignore == e->ignore_height) {
     b->lines_w = b->ic_lines_w;
     b->fb = b->ic_fb;
     b->lb = b->ic_lb;
@@ -1877,6 +1949,8 @@ static float ifc_layout(layout_engine *e, box *b, float cw) {
   float content = ifc_lines(e, b, cw);
   b->ic_ok = !e->nomem;
   b->ic_cw = cw;
+  b->ic_x = cx;
+  b->ic_y = cy;
   b->ic_ignore = e->ignore_height;
   b->ic_content = content;
   b->ic_lines_w = b->lines_w;
@@ -2225,8 +2299,13 @@ static int cross_auto_margin(const box *c, int row) {
 
 /* Measures the item's content height at a given border-box width. */
 static float measure_height(layout_engine *e, box *c, float cw, float width) {
-  lay_box(e, c, cw, -1, width, -1);
-  return c->h;
+  return measure_box(e, c, cw, -1, width);
+}
+
+/* An item of a row that becomes as high as its line. */
+static int stretched(const box *container, const box *c) {
+  return self_align(container, c) == STYLE_ALIGN_STRETCH &&
+         c->cs->height.unit == STYLE_UNIT_AUTO && !cross_auto_margin(c, 1);
 }
 
 static float column_cross_width(layout_engine *e, box *b, box *c, float cw) {
@@ -2323,9 +2402,10 @@ static float flex_layout(layout_engine *e, box *b, float cw, float ch) {
         intrinsic_impl(e, c, 0, &mn, &mx);
         cm = mn;
       } else {
+        const box *outer = e->ignore_height;
         e->ignore_height = c;
         cm = measure_height(e, c, cw, cross_w);
-        e->ignore_height = NULL;
+        e->ignore_height = outer;
       }
       if (spec(main_prop, main_def ? main : -1, &v))
         cm = minf(cm, row ? to_border_w(c, v) : to_border_h(c, v));
@@ -2442,11 +2522,16 @@ static float flex_layout(layout_engine *e, box *b, float cw, float ch) {
       box *c = items[k];
       float v = 0;
       if (row) {
-        float fh = -1;
+        float fh = -1, h;
         if (spec(c->cs->height, cross, &v))
           fh = clamp_h(c, to_border_h(c, v), cross);
-        lay_box(e, c, cw, cross, c->f_target, fh);
-        ln->cross = maxf(ln->cross, c->h + m_cross(c, row));
+        if (stretched(b, c)) { /* laid out below, when that is known */
+          h = measure_box(e, c, cw, cross, c->f_target);
+        } else {
+          lay_box(e, c, cw, cross, c->f_target, fh);
+          h = c->h;
+        }
+        ln->cross = maxf(ln->cross, h + m_cross(c, row));
       } else {
         lay_box(e, c, cw, main_def ? main : -1, c->f_cross, c->f_target);
         ln->cross = maxf(ln->cross, c->w + m_cross(c, row));
@@ -2498,8 +2583,7 @@ static float flex_layout(layout_engine *e, box *b, float cw, float ch) {
     box **it = items + ln->begin;
     for (k = 0; k < cnt; ++k) {
       box *c = it[k];
-      if (row && self_align(b, c) == STYLE_ALIGN_STRETCH &&
-          c->cs->height.unit == STYLE_UNIT_AUTO && !cross_auto_margin(c, 1)) {
+      if (row && stretched(b, c)) {
         float h = clamp_h(c, ln->cross - m_cross(c, 1), cross);
         lay_box(e, c, cw, cross, c->f_target, h);
       }
@@ -3370,12 +3454,14 @@ static void grid_columns(layout_engine *e, const box *b, grid *g, float cw,
     least[i] = edges[i] = lo[i];
     if (cs->width.unit != STYLE_UNIT_PX && !c->replaced) {
       float v;
+      edge_set was = keep_edges(c);
       resolve_edges(c, -1);
       edges[i] = m + pb_h(c);
       if (spec(cs->min_width, -1, &v)) /* that instead of the content */
         least[i] = edges[i] = m + to_border_w(c, v);
       else if (scrolls_over(c)) /* it can scroll: no automatic minimum */
         least[i] = edges[i];
+      restore_edges(c, &was);
     }
   }
   uint8_t jc = b->cs->justify_content;
@@ -3547,8 +3633,7 @@ static float grid_layout(layout_engine *e, box *b, float cw, float ch) {
     float aw;
     area_of(cols, g.items[i].from[G_COLS], g.items[i].to[G_COLS], &aw);
     w[i] = item_width(e, b, c, aw);
-    lay_box(e, c, aw, -1, w[i], -1);
-    h[i] = c->h + c->m[T] + c->m[B];
+    h[i] = measure_box(e, c, aw, -1, w[i]) + c->m[T] + c->m[B];
   }
   grid_rows(e, b, &g, ch, h);
   float total = place_tracks(rows, g.count[G_ROWS], g.gap[G_ROWS], ch,
@@ -3602,10 +3687,8 @@ static float grid_layout(layout_engine *e, box *b, float cw, float ch) {
 
 /* --- the box algorithm -------------------------------------------------- */
 
-static void lay_box(layout_engine *e, box *b, float cbw, float cbh,
-                       float fw, float fh) {
-  if (e->nomem)
-    return;
+static void lay_out(layout_engine *e, box *b, float cbw, float cbh, float fw,
+                    float fh) {
   resolve_edges(b, cbw);
   b->has_fb = b->has_lb = 0;
   b->through = 0;
@@ -3709,6 +3792,66 @@ static void lay_box(layout_engine *e, box *b, float cbw, float cbh,
   if (holds_abs(b))
     for (box *a = b->abs_list; a; a = a->abs_next)
       layout_abs(e, a);
+}
+
+/* Flex and grid containers lay their items out several times: to measure
+ * them, and then in their places. With containers in containers that
+ * multiplies at each level, unless what is known already is used again. The
+ * result depends on nothing but the arguments, and what is inside changes
+ * only through lay_box: with the arguments of the last time, all is still
+ * in its place. */
+
+static int of_percentage(style_length l) {
+  return l.unit == STYLE_UNIT_PERCENT || l.unit == STYLE_UNIT_CALC;
+}
+
+static lay_key key_of(const layout_engine *e, const box *b, float cbw,
+                      float cbh, float fw, float fh) {
+  const style_computed *cs = b->cs;
+  int uses_cbh = of_percentage(cs->height) || of_percentage(cs->min_height) ||
+                 of_percentage(cs->max_height);
+  lay_key k = {cbw, uses_cbh && cbh >= 0 ? cbh : -1, fw >= 0 ? fw : -1,
+               fh >= 0 ? fh : -1,
+               b == e->ignore_height && cs->height.unit != STYLE_UNIT_AUTO};
+  return k;
+}
+
+static int same_key(const lay_key *a, const lay_key *b) {
+  return a->cbw == b->cbw && a->cbh == b->cbh && a->fw == b->fw &&
+         a->fh == b->fh && a->ignore == b->ignore;
+}
+
+static void lay_box(layout_engine *e, box *b, float cbw, float cbh, float fw,
+                    float fh) {
+  if (e->nomem)
+    return;
+  lay_key k = key_of(e, b, cbw, cbh, fw, fh);
+  if (b->laid_ok && same_key(&k, &b->laid)) {
+    resolve_edges(b, cbw);
+    b->m[L] = b->laid_ml;
+    b->m[R] = b->laid_mr;
+    return;
+  }
+  lay_out(e, b, cbw, cbh, fw, fh);
+  b->laid = k;
+  b->laid_ml = b->m[L];
+  b->laid_mr = b->m[R];
+  b->laid_ok = !e->nomem;
+  size_t at = b->sized_at++ % (sizeof b->sized / sizeof b->sized[0]);
+  b->sized[at].key = k;
+  b->sized[at].h = b->h;
+  if (b->nsized <= at)
+    b->nsized = (uint8_t)(at + 1);
+}
+
+static float measure_box(layout_engine *e, box *b, float cbw, float cbh,
+                         float fw) {
+  lay_key k = key_of(e, b, cbw, cbh, fw, -1);
+  for (size_t i = 0; i < b->nsized; ++i)
+    if (same_key(&k, &b->sized[i].key))
+      return b->sized[i].h;
+  lay_box(e, b, cbw, cbh, fw, -1);
+  return b->h;
 }
 
 static void layout_abs(layout_engine *e, box *a) {
@@ -3833,6 +3976,8 @@ static void enter_space(layout_engine *e, box *b) {
   own.f += oy - (own.b * ox + own.d * oy);
   s->own = own;
   s->m = dl_matrix_mul(outer->m, own);
+  if (!isfinite(s->m.a + s->m.b + s->m.c + s->m.d + s->m.e + s->m.f))
+    memset(&s->m, 0, sizeof s->m); /* enlarged beyond all numbers */
   s->flat = (uint8_t)(outer->flat || !invert(s->m, &s->inv));
   s->outer = b->space;
   s->has_clip = b->has_clip;
@@ -3871,12 +4016,22 @@ static void finish_scroller(layout_engine *e, box *b) {
   e->cur_scroller = outer;
 }
 
+/* The scroll container that b is in, itself included; NULL: the page. */
+static box *scroller_of(box *b) {
+  while (b != NULL && !b->scrolls)
+    b = b->is_abs ? b->cb : b->parent;
+  return b;
+}
+
 static void finalize(layout_engine *e, box *b, box *parent) {
+  /* What it scrolls with and is clipped by: absolutely positioned boxes only
+   * what their containing block does, not what is between the two. */
+  const box *around = b->is_abs ? b->cb : parent;
   /* Every scroll container above moves this box by its offset. Positions
    * are computed from a reference box that already includes its own
    * shift, so add only the difference. */
-  float shx = parent ? parent->shx + parent->scx : 0;
-  float shy = parent ? parent->shy + parent->scy : 0;
+  float shx = around ? around->shx + around->scx : 0;
+  float shy = around ? around->shy + around->scy : 0;
   const box *rx = NULL, *ry = NULL;
   if (b->is_abs) {
     box *cb = b->cb;
@@ -3910,7 +4065,7 @@ static void finalize(layout_engine *e, box *b, box *parent) {
   b->shy = shy;
   if (b->cs->position == STYLE_POSITION_RELATIVE ||
       b->cs->position == STYLE_POSITION_STICKY) {
-    float pw = parent ? parent->w : e->vw;
+    float pw = parent ? maxf(0, parent->w - pb_h(parent)) : e->vw;
     float v = 0;
     if (spec(b->cs->inset[L], pw, &v))
       b->ax += v;
@@ -3926,9 +4081,9 @@ static void finalize(layout_engine *e, box *b, box *parent) {
       (uint8_t)((parent && parent->in_fixed) ||
                 (b->cs->position == STYLE_POSITION_FIXED && b->cb == NULL));
   b->space = parent ? parent->space : 0;
-  b->has_clip = parent ? parent->has_cclip : 0;
+  b->has_clip = around ? around->has_cclip : 0;
   if (b->has_clip)
-    b->clip = parent->cclip;
+    b->clip = around->cclip;
   if (transformed(b))
     enter_space(e, b);
   b->clips = b->kind != K_TEXT && b->kind != K_INLINE &&
@@ -3951,8 +4106,10 @@ static void finalize(layout_engine *e, box *b, box *parent) {
     e->doc_h = maxf(e->doc_h, r.y + r.h);
   }
   /* this box's unscrolled extent counts for its scroll container */
-  box *outer = e->cur_scroller;
-  if (outer != NULL && b->kind != K_TEXT && !b->in_fixed) {
+  box *before = e->cur_scroller;
+  box *outer = b->is_abs ? scroller_of(b->cb) : before;
+  e->cur_scroller = outer;
+  if (outer != NULL && b->kind != K_TEXT) {
     layout_rect r = rect_between(e, all, b->space, outer->space);
     float rx0 = r.x + outer->scx - (outer->ax + outer->bd[L]);
     float ry0 = r.y + outer->scy - (outer->ay + outer->bd[T]);
@@ -3972,7 +4129,7 @@ static void finalize(layout_engine *e, box *b, box *parent) {
   }
   for (box *c = b->first; c; c = c->next)
     finalize(e, c, b);
-  e->cur_scroller = outer;
+  e->cur_scroller = before;
   if (b->scrolls)
     finish_scroller(e, b);
 }
@@ -4230,6 +4387,35 @@ static void collect_positioned(layout_engine *e, box *b, box ***out,
   }
 }
 
+/* An absolutely positioned box in b that b does not clip: its containing
+ * block is further out (boxes are numbered in document order). */
+static int escapes(const box *b, const box *c) {
+  return b->clips && c->is_abs &&
+         (c->cb == NULL || c->cb->index < b->index);
+}
+
+static void paint_later(layout_engine *e, box *c) {
+  if (grow((void **)&e->late, &e->cap_late, e->nlate + 1, sizeof *e->late))
+    e->late[e->nlate++] = c;
+  else
+    e->nomem = 1;
+}
+
+/* Paints, in b, those put off since there were `from` of them, but for the
+ * ones that escape b as well. */
+static void paint_late(layout_engine *e, const box *b, size_t from) {
+  for (size_t i = from; i < e->nlate && !e->nomem;) {
+    box *c = e->late[i];
+    if (b != NULL && escapes(b, c)) {
+      ++i;
+      continue;
+    }
+    memmove(&e->late[i], &e->late[i + 1],
+            (--e->nlate - i) * sizeof *e->late);
+    paint_context(e, c);
+  }
+}
+
 static int zof(const box *b) { return b->cs->z_index_auto ? 0 : b->cs->z_index; }
 
 static void paint_context(layout_engine *e, box *b) {
@@ -4263,11 +4449,19 @@ static void paint_context(layout_engine *e, box *b) {
     pos[j] = x;
   }
   size_t i = 0;
-  for (; i < np && zof(pos[i]) < 0; ++i)
-    paint_context(e, pos[i]);
-  paint_flow(e, b);
-  for (; i < np; ++i)
-    paint_context(e, pos[i]);
+  int flow = 0;
+  while (i < np || !flow) {
+    size_t late = e->nlate;
+    if (!flow && (i == np || zof(pos[i]) >= 0)) {
+      flow = 1;
+      paint_flow(e, b);
+    } else if (escapes(b, pos[i])) {
+      paint_later(e, pos[i++]);
+    } else {
+      paint_context(e, pos[i++]);
+    }
+    paint_late(e, b, late);
+  }
   ui_mem_free(pos);
   if (b->clips) {
     emit_scrollbars(e, b);
@@ -4287,8 +4481,10 @@ static void place_all(layout_engine *e) {
     return;
   finalize(e, r, NULL);
   e->doc_h = maxf(e->doc_h, r->ay + r->h + r->m[B]);
+  e->nlate = 0;
   if (!e->nomem)
     paint_context(e, r);
+  paint_late(e, NULL, 0);
 }
 
 /* --- public API --------------------------------------------------------- */
@@ -4337,6 +4533,7 @@ void layout_destroy(layout_engine *e) {
   ui_mem_free(e->vx);
   ui_mem_free(e->order);
   ui_mem_free(e->scrolls);
+  ui_mem_free(e->late);
   ui_mem_free(e);
 }
 
@@ -4447,6 +4644,7 @@ layout_status layout_run(layout_engine *e, float vw, float vh, int force,
   e->nomem = 0;
   e->root = NULL;
   e->icb_abs = e->fixed_cb = NULL;
+  e->depth = 0;
   e->nruns = e->nitems = 0;
   e->vw = vw;
   e->vh = vh;
@@ -4653,6 +4851,9 @@ static void paint_shadows(const box *b, int inset, dl_list *list, dl_rect r,
   }
 }
 
+/* Clips and transforms in each other; pictures and text add their own. */
+#define MAX_NESTED (DL_MAX_CLIP_DEPTH - 4)
+
 layout_status layout_paint(const layout_engine *e, dl_list *list,
                            float scroll_y, float scale,
                            layout_text_paint_fn paint_text, void *ud) {
@@ -4667,6 +4868,8 @@ layout_status layout_paint(const layout_engine *e, dl_list *list,
     if (bg.a > 0)
       dl_fill_rect(list, all, bg);
   }
+  /* what is nested deeper than the list allows is not clipped (or moved) */
+  int clips = 0, moves = 0;
   for (size_t i = 0; i < e->nitems; ++i) {
     const pitem *p = &e->items[i];
     float sy = p->fixed ? 0 : scroll_y;
@@ -4674,22 +4877,26 @@ layout_status layout_paint(const layout_engine *e, dl_list *list,
                  p->r.h * scale};
     switch (p->type) {
     case P_PUSH: {
-      dl_push_clip(list, r, scaled_radii(p->radii, scale));
+      if (clips++ < MAX_NESTED)
+        dl_push_clip(list, r, scaled_radii(p->radii, scale));
       break;
     }
     case P_POP:
-      dl_pop_clip(list);
+      if (--clips < MAX_NESTED)
+        dl_pop_clip(list);
       break;
     case P_ENTER: {
       /* the same in the list's coordinates, scrolled and scaled */
       dl_matrix m = e->spaces[p->space].own;
       m.e = (m.e + m.c * sy) * scale;
       m.f = (m.f + m.d * sy - sy) * scale;
-      dl_push_transform(list, m);
+      if (moves++ < MAX_NESTED)
+        dl_push_transform(list, m);
       break;
     }
     case P_LEAVE:
-      dl_pop_transform(list);
+      if (--moves < MAX_NESTED)
+        dl_pop_transform(list);
       break;
     case P_TEXT:
       if (paint_text != NULL) {

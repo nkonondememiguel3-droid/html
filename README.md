@@ -23,7 +23,7 @@ and a Vulkan 1.3 renderer draws it in a native window, on Windows and Linux.
   `.deps/`; all built static from source; the tests also fetch the DejaVu
   2.37 fonts)
 - To play videos, and audio other than WAV, FLAC and MP3: FFmpeg's shared
-  libraries, version 6, 7 or 8, when the program runs (see "Audio and
+  libraries, version 6.1, 7 or 8, when the program runs (see "Audio and
   video"). Building needs only their headers, which are fetched too
 
 ## Build, test, run
@@ -189,7 +189,7 @@ style_set_state(styles, button, STYLE_STATE_HOVER);   /* from input events */
 size_t restyled;
 style_compute(styles, &restyled);             /* only what changed */
 style_replace_sheet(styles, app_css, new_css, new_len); /* hot reload */
-style_engine_destroy(styles);                 /* before or after dom_destroy */
+style_engine_destroy(styles);                 /* before dom_destroy */
 ```
 
 Supported: type, class, id, attribute and universal selectors, all four
@@ -268,12 +268,12 @@ collapsing), inline formatting (line breaking, `white-space`,
 inline-block), flexbox (direction, wrap, grow/shrink/basis with min/max
 clamping, content-based minimum sizes, `justify-content`, `align-*`,
 `gap`, `order`, auto margins), grid (below), `position` relative/absolute/fixed, overflow
-clipping, `z-index`, opacity, list markers, `direction` with bidi
+clipping and scrolling, `z-index`, opacity, list markers, `direction` with bidi
 reordering per line. As in browsers, the root's background (or body's, if
 the root has none) fills the whole window. Text is measured through a callback
 (`layout_set_measurer`); `text_layout.h` provides one with real fonts. Not yet:
 floats, tables, baseline alignment in flex and grid, `vertical-align`,
-scrolling containers, incremental relayout (each change relays out the
+incremental relayout (each change relays out the
 whole page).
 
 **Grid.** `grid-template-columns` / `-rows` with lengths, percentages, `fr`,
@@ -337,9 +337,9 @@ if (text_atlas_dirty(ts, &px, &w, &h, &y0, &y1)) {
 ```
 
 - **Fonts.** `font-family` lists are matched against fonts added with
-  `text_add_font_file`, then the Windows font folder (read from the
-  registry, opened on first use). Weight and style follow the CSS Fonts 4
-  matching rules. Generic families map to Times New Roman, Arial, Consolas
+  `text_add_font_file`, then the installed ones (on Windows the font
+  folder, read from the registry, opened on first use). Weight and style follow the CSS Fonts 4
+  matching rules. On Windows generic families map to Times New Roman, Arial, Consolas
   and Segoe UI. A character missing from the chosen font comes from the
   next font in the list that has it, then from a fallback list (Segoe UI,
   Arial, Segoe UI Symbol, Segoe UI Emoji, Microsoft YaHei, Yu Gothic,
@@ -507,7 +507,9 @@ ui_set_value(u, field, "Ada");                         /* no events */
 - `<img src>` is read relative to the page's folder (PNG, JPEG, WebP, GIF
   first frame, BMP, TGA; the format comes from the file's signature),
   decoded once and kept in an RGBA atlas at about the size it is
-  drawn, so a large photo shown small costs little. Images size like a
+  drawn, so a large photo shown small costs little. Decoded pictures share
+  256 MB; those not drawn for longest go first and are read again when
+  needed. Images size like a
   browser's: natural size, `width` / `height` attributes, CSS sizes and
   min / max keep the aspect ratio; `border-radius` and `opacity` apply. A
   frame that needs more than the atlas holds empties it and paints again.
@@ -571,7 +573,7 @@ Two libraries do the work:
   and say where its source is; see <https://ffmpeg.org/legal.html>. Without
   FFmpeg those files report an error and the rest works.
 
-The library is compiled for FFmpeg 6, 7 and 8; the tests have run with 8.
+The library is written for FFmpeg 6.1, 7 and 8; the tests have run with 8.
 
 `ui_app_set_fullscreen` gives the window the whole screen, `cursor: none`
 hides the pointer, and `<link rel="icon">` is the window's icon.
@@ -653,8 +655,8 @@ int main(void) {
 - **Your allocator.** `ui_set_allocator` (before the first call that
   allocates) routes every allocation through your functions: the
   library's own and those of lexbor, FreeType, HarfBuzz, SheenBidi,
-  libunibreak, zlib, libpng, libjpeg-turbo, libwebp and stb_image. Only
-  the Vulkan driver keeps its own heap, and arenas (`ui_arena.h`) take
+  libunibreak, zlib, libpng, libjpeg-turbo, libwebp, stb_image and
+  miniaudio. The Vulkan driver and FFmpeg keep their own heaps, and arenas (`ui_arena.h`) take
   address space from the OS directly.
   Strings the library returns are freed with `ui_mem_free`.
 - **Threads.** A `ui_app` belongs to the thread that opened it. Handlers

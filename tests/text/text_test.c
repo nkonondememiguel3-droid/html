@@ -566,6 +566,25 @@ UT_TEST(system_fonts_and_fallback) {
   teardown();
 }
 
+UT_TEST(families_are_told_apart_by_content) {
+  make_system(0, 0);
+  char name[32] = "DejaVu Sans";
+  text_font f = font(name, 100);
+  float sans = measure("iiii", &f);
+  strcpy(name, "DejaVu Sans Mono"); /* another list at the same address */
+  UT_ASSERT(measure("iiii", &f) > sans * 1.5f);
+}
+
+UT_TEST(fonts_added_later_are_found) {
+  teardown();
+  UT_ASSERT_EQ_INT(TEXT_OK, text_create(NULL, &ts));
+  UT_ASSERT_EQ_INT(TEXT_OK, text_add_font_file(ts, FONT("DejaVuSans.ttf")));
+  text_font f = font("DejaVu Sans Mono", 100);
+  float stand_in = measure("iiii", &f);
+  UT_ASSERT_EQ_INT(TEXT_OK, text_add_font_file(ts, FONT("DejaVuSansMono.ttf")));
+  UT_ASSERT(measure("iiii", &f) > stand_in * 1.5f);
+}
+
 int main(void) {
   static const ut_case cases[] = {
       UT_CASE(rejects_bad_arguments_and_files),
@@ -589,6 +608,8 @@ int main(void) {
       UT_CASE(prepare_rebuilds_a_full_atlas),
       UT_CASE(parallel_prepare_matches_serial),
       UT_CASE(system_fonts_and_fallback),
+      UT_CASE(families_are_told_apart_by_content),
+      UT_CASE(fonts_added_later_are_found),
   };
   text_global_init(); /* HarfBuzz's process-wide tables, freed at exit */
   ut_set_teardown(teardown);

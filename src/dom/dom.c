@@ -113,9 +113,16 @@ static void notify_release(dom_document *doc, node_ext *e) {
   e->userdata = NULL;
 }
 
+/* Before a subtree is freed. */
 static void ext_release_subtree(dom_document *doc, lxb_dom_node_t *root) {
+  lxb_html_document_t *html = doc->html;
   for (lxb_dom_node_t *n = root; n != NULL;
        n = (lxb_dom_node_t *)dom_next_in_tree(DOMN(root), DOMN(n))) {
+    /* lexbor keeps direct pointers to <head> and <body>. */
+    if (n == lxb_dom_interface_node(html->head))
+      html->head = NULL;
+    if (n == lxb_dom_interface_node(html->body))
+      html->body = NULL;
     node_ext *e = n->user;
     if (e != NULL && e != &doc->root_ext) {
       notify_release(doc, e);
@@ -917,12 +924,6 @@ dom_status dom_remove(dom_node *node) {
   dom_document *doc = doc_of(LXB(node));
   if (node == dom_root(doc) || node == dom_html(doc))
     return DOM_ERR_INVALID_ARG;
-  lxb_html_document_t *html = doc->html;
-  /* lexbor keeps direct pointers to <head> and <body>. */
-  if (LXB(node) == lxb_dom_interface_node(html->head))
-    html->head = NULL;
-  if (LXB(node) == lxb_dom_interface_node(html->body))
-    html->body = NULL;
   if (is_attached(LXB(node)))
     invalidate_index(doc);
   if (LXB(node)->parent != NULL)
@@ -956,8 +957,14 @@ void dom_clear_dirty(dom_node *node, unsigned flags) {
 }
 
 void dom_clear_dirty_subtree(dom_node *root) {
-  for (dom_node *n = root; n != NULL; n = dom_next_in_tree(root, n))
+  for (dom_node *n = root; n != NULL;) {
+    if (dom_dirty(n) == 0) { /* nor is anything in it */
+      n = dom_next_skip_children(root, n);
+      continue;
+    }
     dom_clear_dirty(n, DOM_DIRTY_ALL);
+    n = dom_next_in_tree(root, n);
+  }
 }
 
 /* --- userdata ----------------------------------------------------------- */

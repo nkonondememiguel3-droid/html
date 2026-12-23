@@ -112,7 +112,9 @@ void forms_mouse_drag(ui *u);
 int forms_key(ui *u, const plat_event *e);
 void forms_text(ui *u, uint32_t codepoint, unsigned mods);
 int forms_activate(ui *u, dom_node *target); /* after a click */
-void forms_focus_moved(ui *u, dom_node *from, dom_node *to);
+/* The focus leaves, and has come to, a control. */
+void forms_focus_left(ui *u, dom_node *from); /* its handlers may free it */
+void forms_focus_came(ui *u, dom_node *to);
 int forms_wheel(ui *u, dom_node *target, float dy);
 /* Checkboxes, radios and submit buttons: Space clicks them. */
 int forms_is_button(const dom_node *n);

@@ -317,7 +317,7 @@ static size_t wrap(const control *c, const metrics *mt, float width,
           --e;
         if (found && adv(mt, t + ls0, e - ls0) > width)
           break;
-        if (!found && adv(mt, t + ls0, e - ls0) > width && b != pend) {
+        if (!found && e > ls0 && adv(mt, t + ls0, e - ls0) > width) {
           /* the first word does not fit: fall through to a hard cut */
           break;
         }
@@ -494,8 +494,8 @@ static void commit(ui *u, control *c) {
   ui__fire(u, UI_EV_CHANGE, c->el);
 }
 
-void forms_focus_moved(ui *u, dom_node *from, dom_node *to) {
-  control *c = from ? find(u, from) : NULL;
+void forms_focus_left(ui *u, dom_node *from) {
+  control *c = find(u, from);
   if (c != NULL && is_text(c->kind)) {
     dom_node *el = c->el;
     commit(u, c);
@@ -506,7 +506,10 @@ void forms_focus_moved(ui *u, dom_node *from, dom_node *to) {
       c->ed.anchor = c->ed.caret;
     }
   }
-  c = to ? get(u, to) : NULL;
+}
+
+void forms_focus_came(ui *u, dom_node *to) {
+  control *c = get(u, to);
   if (c != NULL && is_text(c->kind)) {
     ui_mem_free(c->at_focus);
     c->at_focus = dup_n(c->ed.text, c->ed.len);
@@ -585,8 +588,11 @@ int forms_activate(ui *u, dom_node *target) {
       dom_node *c = labelled(u, n);
       if (c == NULL || disabled(c))
         return 0;
+      frame f = {u->frames, &c, 1, NULL}; /* survives the handlers? */
+      u->frames = &f;
       ui_focus(u, c);
-      if (forms_is_button(c) || ui__tag_is(c, "button"))
+      u->frames = f.outer;
+      if (c != NULL && (forms_is_button(c) || ui__tag_is(c, "button")))
         ui__click(u, c);
       return 1;
     }

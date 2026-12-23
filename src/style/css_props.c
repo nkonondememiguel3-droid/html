@@ -547,6 +547,14 @@ static css_value num(float n) {
   return v;
 }
 
+/* A float is exact only up to 2^24: the integer itself is in rgba. */
+static css_value integer(double n) {
+  n = n > INT32_MAX ? INT32_MAX : n < INT32_MIN ? INT32_MIN : n;
+  css_value v = num((float)n);
+  v.rgba = (uint32_t)(int32_t)n;
+  return v;
+}
+
 static css_value px(float n) {
   css_value v;
   memset(&v, 0, sizeof v);
@@ -1272,7 +1280,7 @@ static pv parse_kind(css_prop prop, const comp *c, size_t n, css_value *v,
     if (!is_single(c) || c->b->type != CSS_TOK_NUMBER ||
         !(c->b->is_integer || c->b->calc))
       return PV_INVALID;
-    *v = num((float)floor(c->b->number + 0.5)); /* math is rounded */
+    *v = integer(floor(c->b->number + 0.5)); /* math is rounded */
     return PV_OK;
   case K_FLEX_BASIS:
     if (comp_is_ident(c, "auto")) {

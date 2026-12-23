@@ -527,6 +527,41 @@ UT_TEST(bad_arguments) {
   teardown();
 }
 
+static void remove_target(ui *ui_, ui_event *ev, void *ud) {
+  (void)ui_, (void)ud;
+  dom_remove(ev->target);
+}
+
+UT_TEST(entering_an_element_may_remove_it) {
+  setup("<div id=a class=box style='width:100px;height:50px'>text</div>"
+        "<div id=b class=box style='width:100px;height:50px'>text</div>"
+        "<div id=c class=box style='width:100px;height:50px'>text</div>"
+        "<div id=d class=box style='width:100px;height:50px'>text</div>"
+        "<div id=e class=box style='width:100px;height:50px'>text</div>");
+  UT_ASSERT_EQ_INT(UI_OK,
+                   ui_on(u, ".box", UI_EV_MOUSE_ENTER, remove_target, NULL));
+  plat_event e;
+  memset(&e, 0, sizeof e);
+  e.x = e.y = 20;
+  for (int i = 0; i < 2; ++i) { /* the next one comes to be there, and so on */
+    e.type = i == 0 ? PLAT_EV_MOUSE_MOVE : PLAT_EV_MOUSE_DOWN;
+    ui_handle(u, &e);
+    UT_ASSERT_EQ_INT(UI_OK, ui_update(u, 800, 600, NULL));
+    dl_list *list = NULL;
+    UT_ASSERT_EQ_INT(DL_OK, dl_create(&list));
+    ui_status st = ui_paint(u, list, NULL, NULL);
+    dl_destroy(list);
+    UT_ASSERT_EQ_INT(UI_OK, st);
+  }
+}
+
+UT_TEST(hidden_elements_do_not_take_the_focus) {
+  setup("<button id=a>a</button><button id=b style='visibility:hidden'>b"
+        "</button>");
+  UT_ASSERT(ui_focus(u, dom_get_by_id(ui_document(u), "a")));
+  UT_ASSERT(!ui_focus(u, dom_get_by_id(ui_document(u), "b")));
+}
+
 int main(void) {
   static const ut_case cases[] = {
       UT_CASE(clicks_bubble_from_the_target_through_matching_ancestors),
@@ -547,6 +582,8 @@ int main(void) {
       UT_CASE(cursor_comes_from_the_hovered_element_style),
       UT_CASE(physical_pixels_are_scaled_to_css_px),
       UT_CASE(bad_arguments),
+      UT_CASE(entering_an_element_may_remove_it),
+      UT_CASE(hidden_elements_do_not_take_the_focus),
   };
   ut_set_teardown(teardown);
   return ut_run("ui", cases, UT_COUNT(cases));

@@ -283,10 +283,7 @@ void fonts_free(font_db *db) {
     hb_blob_destroy(db->files[i].blob);
     ui_mem_free(db->files[i].path);
   }
-  for (uint32_t i = 0; i < db->nchains; ++i) {
-    ui_mem_free(db->chains[i].key);
-    ui_mem_free(db->chains[i].faces);
-  }
+  fonts_forget_chains(db);
   for (uint32_t i = 0; i < db->nsys; ++i) {
     ui_mem_free(db->sys[i].name);
     ui_mem_free(db->sys[i].path);
@@ -406,12 +403,23 @@ static uint32_t resolve_family(font_db *db, FT_Library lib, const char *name,
   return f;
 }
 
+void fonts_forget_chains(font_db *db) {
+  for (uint32_t i = 0; i < db->nchains; ++i) {
+    ui_mem_free(db->chains[i].key);
+    ui_mem_free(db->chains[i].faces);
+  }
+  db->nchains = 0;
+  if (db->fb_vals != NULL)
+    memset(db->fb_vals, 0, db->fb_cap * sizeof *db->fb_vals);
+  db->fb_count = 0;
+}
+
 const chain *fonts_chain(font_db *db, FT_Library lib, const char *families,
                          uint16_t weight, int italic) {
   if (families == NULL)
     families = "";
-  char key[512];
-  snprintf(key, sizeof key, "%s\x1f%u\x1f%d", families, weight, italic);
+  char key[600];
+  snprintf(key, sizeof key, "%u\x1f%d\x1f%s", weight, italic, families);
   for (uint32_t i = 0; i < db->nchains; ++i)
     if (strcmp(db->chains[i].key, key) == 0)
       return db->chains[i].count ? &db->chains[i] : NULL;

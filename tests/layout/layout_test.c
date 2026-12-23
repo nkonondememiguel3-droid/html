@@ -1779,6 +1779,144 @@ UT_TEST(radii_follow_each_side) {
   dl_destroy(l);
 }
 
+/* --- limits ---------------------------------------------------------------- */
+
+UT_TEST(nested_containers_do_not_multiply) {
+  /* measured and then placed at each level, 40 levels would never end */
+  static const char *const css[] = {
+      "div{display:flex}", "div{display:flex;flex-direction:column}",
+      "div{display:grid}",
+      "div{display:flex;flex-direction:column}"
+      "div>div>div{display:grid}div>div>div>div{display:flex}"};
+  char html[40 * 5 + 32] = "";
+  for (int i = 0; i < 40; ++i)
+    strcat(html, "<div>");
+  strcat(html, "<p id=a>abc");
+  for (size_t i = 0; i < sizeof css / sizeof css[0]; ++i) {
+    setup(html, css[i]);
+    relayout();
+    ASSERT_NEAR(12, box("a").border_box.h);
+  }
+}
+
+UT_TEST(deep_documents_do_not_exhaust_the_stack) {
+  enum { DEEP = 20000 };
+  char *html = malloc(DEEP * 5 + 16);
+  UT_ASSERT_NOT_NULL(html);
+  for (int i = 0; i < DEEP; ++i)
+    memcpy(html + i * 5, "<div>", 5);
+  strcpy(html + DEEP * 5, "x");
+  setup(html, NULL);
+  free(html);
+}
+
+UT_TEST(many_nested_clips_are_painted) {
+  char html[100 * 5 + 16] = "";
+  for (int i = 0; i < 100; ++i)
+    strcat(html, "<div>");
+  strcat(html, "<p>x");
+  setup(html, "div{overflow:hidden} div:nth-child(1){transform:scale(1)}"
+              "p{height:9px;background:red}");
+  dl_list *list = NULL;
+  UT_ASSERT_EQ_INT(DL_OK, dl_create(&list));
+  layout_status st = layout_paint(lay, list, 0, 1, NULL, NULL);
+  dl_destroy(list);
+  UT_ASSERT_EQ_INT(LAYOUT_OK, st);
+}
+
+UT_TEST(repeat_after_too_many_tracks) {
+  setup("<div id=g><p id=a style='grid-column:a'>x</div>",
+        "#g{display:grid;grid-template-columns:repeat(1000,1px)"
+        " repeat(auto-fill,[a] 10px)}");
+  box("a");
+}
+
+UT_TEST(list_numbers) {
+  setup("<ol start=-1><li>x<li>x<li style='list-style:none'>x<li>x</ol>"
+        "<ol style='list-style:lower-alpha' start=26><li>x<li>x</ol>"
+        "<ol style='list-style:upper-roman' start=3999><li>x<ol><li>x</ol>"
+        "<li>x</ol>",
+        NULL);
+  static const char *const want[] = {"-1.", "0.",         "2.", "z.",
+                                     "aa.", "MMMCMXCIX.", "1.", "4000."};
+  const layout_text_run *r;
+  size_t n = runs(&r), k = 0;
+  for (size_t i = 0; i < n; ++i)
+    if (r[i].node == NULL) {
+      UT_ASSERT(k < sizeof want / sizeof want[0]);
+      UT_ASSERT(r[i].len == strlen(want[k]) &&
+                memcmp(r[i].text, want[k], r[i].len) == 0);
+      ++k;
+    }
+  UT_ASSERT_EQ_UINT(sizeof want / sizeof want[0], k);
+}
+
+/* --- positioned boxes in scroll containers ----------------------------------- */
+
+static void scroll(const char *id, float y) {
+  UT_ASSERT_EQ_INT(LAYOUT_OK,
+                   layout_scroll_set(lay, dom_get_by_id(doc, id), 0, y));
+  relayout();
+}
+
+UT_TEST(fixed_boxes_ignore_scroll_containers_around_them) {
+  setup("<div id=s><div id=tall></div><div id=f></div><div id=a></div>"
+        "<div id=r><div id=in></div></div></div>",
+        "#s{width:100px;height:50px;overflow:auto}#tall{height:400px}"
+        "#f{position:fixed;left:200px;top:10px;width:20px;height:20px}"
+        "#a{position:absolute;left:300px;top:10px;width:20px;height:20px}"
+        "#r{position:relative;height:10px}"
+        "#in{position:absolute;top:2px;left:0;width:5px;height:5px}");
+  layout_scroll sc;
+  UT_ASSERT(layout_scroll_get(lay, dom_get_by_id(doc, "s"), &sc));
+  ASSERT_NEAR(360, sc.max_y); /* neither makes it longer */
+  float before = box("in").border_box.y;
+  scroll("s", 30);
+  ASSERT_RECT(box("f").border_box, 200, 10, 20, 20);
+  ASSERT_RECT(box("a").border_box, 300, 10, 20, 20);
+  ASSERT_NEAR(before - 30, box("in").border_box.y); /* its block scrolls */
+  /* and are not cut off by them */
+  UT_ASSERT(layout_hit_test(lay, 210, 20) == dom_get_by_id(doc, "f"));
+  UT_ASSERT(layout_hit_test(lay, 310, 20) == dom_get_by_id(doc, "a"));
+}
+
+/* How many clips are open where the first fill of this colour is. */
+static int clips_around(uint8_t red) {
+  dl_list *list = NULL;
+  int depth = 0, found = -1;
+  UT_ASSERT_EQ_INT(DL_OK, dl_create(&list));
+  UT_ASSERT_EQ_INT(LAYOUT_OK, layout_paint(lay, list, 0, 1, NULL, NULL));
+  const dl_cmd *c = dl_commands(list);
+  for (size_t i = 0; i < dl_count(list) && found < 0; ++i) {
+    depth += c[i].type == DL_CMD_PUSH_CLIP;
+    depth -= c[i].type == DL_CMD_POP_CLIP;
+    if (c[i].type == DL_CMD_FILL && c[i].color.r == red)
+      found = depth;
+  }
+  dl_destroy(list);
+  return found;
+}
+
+UT_TEST(fixed_boxes_are_painted_outside_the_clips_around_them) {
+  setup("<div class=c><div class=c><div id=f></div><div id=n></div></div>"
+        "</div>",
+        ".c{position:relative;width:100px;height:50px;overflow:hidden}"
+        "#f{position:fixed;left:200px;top:0;width:9px;height:9px;"
+        "background:rgb(77,0,0)}"
+        "#n{height:5px;background:rgb(78,0,0)}");
+  UT_ASSERT_EQ_INT(0, clips_around(77));
+  UT_ASSERT(clips_around(78) > 0);
+}
+
+UT_TEST(scroll_containers_in_fixed_boxes_scroll) {
+  setup("<div id=f><div id=s><div id=tall></div></div></div>",
+        "#f{position:fixed;top:0;left:0;width:100px}"
+        "#s{height:50px;overflow:auto}#tall{height:400px}");
+  layout_scroll sc;
+  UT_ASSERT(layout_scroll_get(lay, dom_get_by_id(doc, "s"), &sc));
+  ASSERT_NEAR(350, sc.max_y);
+}
+
 int main(void) {
   static const ut_case cases[] = {
       UT_CASE(rejects_bad_arguments),
@@ -1876,6 +2014,14 @@ int main(void) {
       UT_CASE(transforms_count_for_scrolling_and_clips),
       UT_CASE(transforms_are_painted),
       UT_CASE(radii_follow_each_side),
+      UT_CASE(nested_containers_do_not_multiply),
+      UT_CASE(deep_documents_do_not_exhaust_the_stack),
+      UT_CASE(many_nested_clips_are_painted),
+      UT_CASE(repeat_after_too_many_tracks),
+      UT_CASE(list_numbers),
+      UT_CASE(fixed_boxes_ignore_scroll_containers_around_them),
+      UT_CASE(fixed_boxes_are_painted_outside_the_clips_around_them),
+      UT_CASE(scroll_containers_in_fixed_boxes_scroll),
   };
   ut_set_teardown(teardown);
   return ut_run("layout", cases, UT_COUNT(cases));

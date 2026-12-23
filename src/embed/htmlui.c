@@ -63,13 +63,15 @@ dom_status htmlui_set_text(dom_node *element, const char *utf8) {
 
 /* --- driving ---------------------------------------------------------------- */
 
+/* x, y: CSS px */
 static void send(ui_app *app, plat_event_type type, float x, float y,
                  int key, unsigned mods, uint32_t cp) {
+  float scale = ui_scale(ui_app_ui(app));
   plat_event e;
   memset(&e, 0, sizeof e);
   e.type = type;
-  e.x = (int32_t)x;
-  e.y = (int32_t)y;
+  e.x = (int32_t)(x * scale);
+  e.y = (int32_t)(y * scale);
   e.key = key;
   e.mods = mods;
   e.codepoint = cp;

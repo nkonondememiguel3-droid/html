@@ -566,6 +566,60 @@ UT_TEST(checkboxes_paint_their_state) {
   teardown();
 }
 
+UT_TEST(words_too_long_for_a_line_are_cut) {
+  setup("<textarea id=ta cols=10 rows=3>abcdefghijklmnopqrstuvwxy</textarea>");
+  click_at("ta", 1);
+  key(PLAT_KEY_DOWN, 0);
+  type("!"); /* at the start of the second line of ten */
+  UT_ASSERT_EQ_STR("abcdefghij!klmnopqrstuvwxy", value("ta"));
+}
+
+/* --- handlers that remove what the event is about --------------------------- */
+
+static void remove_it(ui *ui_, ui_event *ev, void *ud) {
+  (void)ev;
+  dom_node *n = dom_get_by_id(ui_document(ui_), ud);
+  if (n != NULL)
+    dom_remove(n);
+}
+
+static void bind_remove(const char *sel, ui_event_type t, const char *id) {
+  UT_ASSERT_EQ_INT(UI_OK, ui_on(u, sel, t, remove_it, (void *)(uintptr_t)id));
+}
+
+UT_TEST(leaving_a_field_may_remove_what_was_clicked) {
+  static const ui_event_type on[] = {UI_EV_CHANGE, UI_EV_BLUR};
+  for (int i = 0; i < 2; ++i) {
+    setup("<input id=a><div><input id=b></div>");
+    bind_remove("#a", on[i], "b");
+    click("a");
+    type("x");
+    layout_box_info b = box("b");
+    send(PLAT_EV_MOUSE_DOWN, 5, b.border_box.y + 4, 0, 0, 0);
+    send(PLAT_EV_MOUSE_UP, 5, b.border_box.y + 4, 0, 0, 0);
+    UT_ASSERT_NULL(dom_get_by_id(ui_document(u), "b"));
+    UT_ASSERT_NULL(ui_focused(u));
+  }
+}
+
+UT_TEST(taking_the_focus_may_remove_what_was_clicked) {
+  setup("<input id=a><input id=b>");
+  bind_remove("#b", UI_EV_FOCUS, "b");
+  layout_box_info b = box("b");
+  send(PLAT_EV_MOUSE_DOWN, 5, b.border_box.y + 4, 0, 0, 0);
+  UT_ASSERT_NULL(dom_get_by_id(ui_document(u), "b"));
+}
+
+UT_TEST(a_label_may_lose_its_control) {
+  setup("<input id=a><label id=l for=cb>text</label>"
+        "<input id=cb type=checkbox>");
+  bind_remove("#a", UI_EV_CHANGE, "cb");
+  click("a");
+  type("x");
+  click("l");
+  UT_ASSERT_NULL(dom_get_by_id(ui_document(u), "cb"));
+}
+
 int main(void) {
   static const ut_case cases[] = {
       UT_CASE(values_start_from_the_markup),
@@ -586,6 +640,10 @@ int main(void) {
       UT_CASE(fields_paint_their_text_caret_and_selection),
       UT_CASE(long_text_scrolls_to_keep_the_caret_visible),
       UT_CASE(checkboxes_paint_their_state),
+      UT_CASE(words_too_long_for_a_line_are_cut),
+      UT_CASE(leaving_a_field_may_remove_what_was_clicked),
+      UT_CASE(taking_the_focus_may_remove_what_was_clicked),
+      UT_CASE(a_label_may_lose_its_control),
   };
   ut_set_teardown(teardown);
   return ut_run("ui_forms", cases, UT_COUNT(cases));

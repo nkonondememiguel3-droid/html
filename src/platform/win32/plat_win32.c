@@ -521,6 +521,8 @@ void plat_window_destroy(plat_window *w) {
     return;
   if (w->hwnd != NULL)
     DestroyWindow(w->hwnd);
+  if (w->icon != NULL)
+    DestroyIcon(w->icon);
   /* Fails with ERROR_CLASS_HAS_WINDOWS while other windows exist; the last
    * window to go unregisters it. */
   UnregisterClassW(PLAT_CLASS_NAME, w->hinstance);

@@ -40,6 +40,7 @@ typedef struct frame_slot {
   VkCommandBuffer cmd;
   VkSemaphore image_acquired; /* window mode only */
   VkFence in_flight;
+  int submitted, upload_submitted; /* .. so the fence will be signalled */
   vk_buffer instances; /* this frame's instance data */
   vk_buffer states;    /* and the states it refers to */
   VkDescriptorSet states_set;

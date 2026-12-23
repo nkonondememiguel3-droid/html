@@ -10,7 +10,7 @@
 
 #define MAX_SIMPLES 32
 #define MAX_COMPOUNDS 32
-#define MAX_LIST 64
+#define MAX_LIST 256 /* a reset sheet names every element in one list */
 
 /* --- parser state ------------------------------------------------------- */
 
@@ -83,7 +83,7 @@ static int parse_nth(sel_parser *p, const css_token *b, const css_token *e,
       memcpy(tmp, t->str, (size_t)len);
       break;
     case CSS_TOK_NUMBER:
-      if (!t->is_integer)
+      if (!t->is_integer || t->number > 100000 || t->number < -100000)
         return 0;
       if (n > 0 && (buf[n - 1] == '+' || buf[n - 1] == '-')) {
         /* "2n - 1": the sign came as a delim; the number must be bare. */
@@ -95,7 +95,8 @@ static int parse_nth(sel_parser *p, const css_token *b, const css_token *e,
       }
       break;
     case CSS_TOK_DIMENSION:
-      if (!t->is_integer || t->len >= 24)
+      if (!t->is_integer || t->number > 100000 || t->number < -100000 ||
+          t->len >= 24)
         return 0;
       len = snprintf(tmp, sizeof tmp, "%d%.*s", (int)t->number, (int)t->len,
                      t->str);
@@ -951,7 +952,11 @@ static int compound_matches(const css_compound *c, const dom_node *el,
 }
 
 /* Matches compounds [0, idx] with compound idx at `el`. Backtracks over
- * descendant and subsequent-sibling combinators. */
+ * descendant and subsequent-sibling combinators. 1: it matches; 0: not from
+ * here; NOWHERE: nor from any element further up or before, because all
+ * ancestors were tried for some compound. Without that, a long chain of
+ * descendant combinators tries every way to choose ancestors. */
+enum { NOWHERE = -1 };
 static int match_from(const css_selector *sel, size_t idx, const dom_node *el,
                       const css_match_ctx *ctx) {
   const css_compound *c = &sel->compounds[idx];
@@ -963,19 +968,23 @@ static int match_from(const css_selector *sel, size_t idx, const dom_node *el,
   switch ((css_combinator)c->combinator) {
   case CSS_COMB_CHILD:
     n = dom_parent(el);
-    return is_el(n) && match_from(sel, idx - 1, n, ctx);
+    return is_el(n) ? match_from(sel, idx - 1, n, ctx) : NOWHERE;
   case CSS_COMB_DESCENDANT:
-    for (n = dom_parent(el); is_el(n); n = dom_parent(n))
-      if (match_from(sel, idx - 1, n, ctx))
-        return 1;
-    return 0;
+    for (n = dom_parent(el); is_el(n); n = dom_parent(n)) {
+      int r = match_from(sel, idx - 1, n, ctx);
+      if (r != 0)
+        return r;
+    }
+    return NOWHERE;
   case CSS_COMB_NEXT:
     n = prev_el(el);
-    return n != NULL && match_from(sel, idx - 1, n, ctx);
+    return n != NULL ? match_from(sel, idx - 1, n, ctx) : 0;
   case CSS_COMB_SUBSEQUENT:
-    for (n = prev_el(el); n != NULL; n = prev_el(n))
-      if (match_from(sel, idx - 1, n, ctx))
-        return 1;
+    for (n = prev_el(el); n != NULL; n = prev_el(n)) {
+      int r = match_from(sel, idx - 1, n, ctx);
+      if (r != 0)
+        return r;
+    }
     return 0;
   case CSS_COMB_NONE:
     break;
@@ -987,5 +996,5 @@ int css_selector_matches(const css_selector *sel, const dom_node *element,
                          const css_match_ctx *ctx) {
   if (sel == NULL || sel->count == 0)
     return 0;
-  return match_from(sel, sel->count - 1, element, ctx);
+  return match_from(sel, sel->count - 1, element, ctx) == 1;
 }

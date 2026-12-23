@@ -38,6 +38,7 @@ struct media_system {
   media *first;
   ma_device device;
   int has_device, device_failed, device_on;
+  uint64_t retry_at; /* when to try again to start it */
   volatile long quiet; /* ms that nothing has played */
 };
 
@@ -244,6 +245,11 @@ static void run_device(media_system *sys) {
     }
     return;
   }
+  /* it may have stopped by itself: unplugged, or the sound server ended */
+  if (sys->device_on && !ma_device_is_started(&sys->device))
+    sys->device_on = 0;
+  if (!sys->device_on && os_ticks_ms() < sys->retry_at)
+    return;
   if (!sys->has_device) {
     ma_device_config c = ma_device_config_init(ma_device_type_playback);
     c.playback.format = ma_format_f32;
@@ -262,6 +268,11 @@ static void run_device(media_system *sys) {
   if (!sys->device_on) {
     os_atomic_swap(&sys->quiet, 0);
     sys->device_on = ma_device_start(&sys->device) == MA_SUCCESS;
+    if (!sys->device_on) { /* perhaps another one will do */
+      ma_device_uninit(&sys->device);
+      sys->has_device = 0;
+      sys->retry_at = os_ticks_ms() + 1000;
+    }
   }
 }
 
@@ -665,7 +676,7 @@ int media_wait(media *m, uint32_t ms) {
 /* Locked. */
 static void seek_to(media *m, double t) {
   m->seek_wanted = 1;
-  m->seek_to = t > 0 ? t : 0; /* (and for NAN) */
+  m->seek_to = t > 0 ? (t < 1e9 ? t : 1e9) : 0; /* (0 for NAN) */
   m->ended = 0;
   os_cond_signal(&m->work);
 }
@@ -792,7 +803,7 @@ const char *media_status_str(media_status s) {
   case MEDIA_ERR_CODEC:
     return "no decoder for what is in the file";
   case MEDIA_ERR_NO_FFMPEG:
-    return "this format needs FFmpeg's libraries (version 6, 7 or 8)";
+    return "this format needs FFmpeg's libraries (version 6.1, 7 or 8)";
   }
   return "unknown error";
 }

@@ -109,7 +109,8 @@ os_file_status os_read_file(const char *path, size_t max, char **data,
                             size_t *len) {
   *data = NULL;
   *len = 0;
-  int fd = open(path, O_RDONLY | O_CLOEXEC);
+  /* (a pipe is refused below, but opening one would wait for its writer) */
+  int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
   if (fd < 0)
     return errno == ENOENT || errno == ENOTDIR ? OS_FILE_NOT_FOUND
                                                : OS_FILE_ERROR;

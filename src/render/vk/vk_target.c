@@ -260,6 +260,7 @@ render_status rvk_swapchain_create(render *r) {
   if (old != VK_NULL_HANDLE)
     RVK_TRY(r, vkDeviceWaitIdle(r->device));
 
+  r->needs_recreate = 1; /* until all below has worked */
   VkSwapchainKHR created = VK_NULL_HANDLE;
   VkResult res = vkCreateSwapchainKHR(r->device, &info, NULL, &created);
   /* The old swapchain is retired either way. */

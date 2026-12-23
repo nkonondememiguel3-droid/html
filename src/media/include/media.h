@@ -16,8 +16,8 @@
  * pictures that come too late are left out.
  *
  * WAV, FLAC and MP3 always work. The other formats (MP4, WebM, MKV, OGG,
- * AAC, Opus...) and all video need FFmpeg's shared libraries, version 6, 7
- * or 8, which are looked for when a file is opened: the system's on Linux,
+ * AAC, Opus...) and all video need FFmpeg's shared libraries, version 6.1,
+ * 7 or 8, which are looked for when a file is opened: the system's on Linux,
  * on Windows those next to the program or on the PATH. Without them such a
  * file fails with MEDIA_ERR_NO_FFMPEG.
  *

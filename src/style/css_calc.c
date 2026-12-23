@@ -8,6 +8,8 @@
 #include <string.h>
 
 #define MAX_DEPTH 32
+/* A long sum is as deep as it has terms, and is walked by recursion. */
+#define MAX_NODES 1024
 
 int css_length_unit(const char *name, size_t len, uint8_t *unit,
                     double *scale) {
@@ -51,6 +53,7 @@ typedef struct mparser {
   const css_token *t, *e;
   css_arena **arena;
   int depth;
+  int nodes;
   int nomem;
 } mparser;
 
@@ -69,9 +72,12 @@ static int skip_ws(mparser *p) {
   return any;
 }
 
+/* NULL when out of memory (then p->nomem is set) or too much of it. */
 static const style_calc *mknode(mparser *p, calc_op op, uint8_t unit,
                                 double value, const style_calc *a,
                                 const style_calc *b) {
+  if (++p->nodes > MAX_NODES || !isfinite((float)value))
+    return NULL;
   style_calc *c = css_arena_alloc(p->arena, sizeof *c);
   if (c == NULL) {
     p->nomem = 1;
@@ -279,7 +285,7 @@ css_fold css_fold_math(const css_token *b, const css_token *e, css_token *out,
       out[(*n)++] = *b++;
       continue;
     }
-    mparser p = {b, e, arena, 0, 0};
+    mparser p = {b, e, arena, 0, 0, 0};
     term r;
     int ok = parse_function(&p, &r);
     if (p.nomem)
@@ -340,14 +346,21 @@ static float eval(const style_calc *c, float base) {
   }
 }
 
+float css_px_limit(float px) {
+  return px > CSS_MAX_PX    ? CSS_MAX_PX
+         : px >= -CSS_MAX_PX ? px
+         : px < -CSS_MAX_PX  ? -CSS_MAX_PX
+                             : 0; /* not a number */
+}
+
 float style_length_px(style_length l, float percent_base) {
   switch ((style_unit)l.unit) {
   case STYLE_UNIT_PX:
     return l.value;
   case STYLE_UNIT_PERCENT:
-    return l.value * percent_base / 100.0f;
+    return css_px_limit(l.value * percent_base / 100.0f);
   case STYLE_UNIT_CALC:
-    return eval(l.calc, percent_base);
+    return css_px_limit(eval(l.calc, percent_base));
   default:
     return 0;
   }

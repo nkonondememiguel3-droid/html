@@ -176,7 +176,7 @@ typedef struct css_value {
   uint8_t unit;  /* css_unit, for CSS_V_LENGTH */
   uint16_t ident;
   float number;
-  uint32_t rgba; /* 0xRRGGBBAA */
+  uint32_t rgba; /* 0xRRGGBBAA; z-index and order: the integer */
   union { /* by kind */
     const char *str;
     const struct style_calc *calc;

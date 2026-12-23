@@ -267,6 +267,7 @@ static float max_scroll(const ui *u) {
 static dom_node *hit(ui *u, float x, float y) {
   if (!u->has_size)
     return NULL;
+  fresh_layout(u); /* a handler may just have removed something */
   return layout_hit_test_viewport(lay(u), x, y, u->scroll_y);
 }
 
@@ -336,9 +337,12 @@ static int rendered(const ui *u, const dom_node *n) {
   return layout_box(lay(u), n, &bi);
 }
 
-/* -1: not focusable; else its tab index (-1 never comes from Tab). */
+/* -2: not focusable; else its tab index (-1 never comes from Tab). */
 static int focus_index(const ui *u, const dom_node *n) {
   if (!is_element(n) || !rendered(u, n))
+    return -2;
+  const style_computed *cs = style_get(styles(u), n);
+  if (cs != NULL && cs->visibility != STYLE_VISIBILITY_VISIBLE)
     return -2;
   int ti;
   if (tabindex_of(n, &ti))
@@ -359,23 +363,26 @@ static int focusable(const ui *u, const dom_node *n) {
 int ui_focus(ui *u, dom_node *el) {
   if (u == NULL || (el != NULL && !focusable(u, el)))
     return 0;
-  dom_node *old = u->focused;
-  if (old == el)
+  if (u->focused == el)
     return 1;
-  frame f = {u->frames, &old, 1, NULL}; /* CHANGE handlers may free it */
+  dom_node *both[2] = {u->focused, el}; /* CHANGE handlers may free them */
+  frame f = {u->frames, both, 2, NULL};
   u->frames = &f;
-  forms_focus_moved(u, old, el);
+  if (both[0] != NULL)
+    forms_focus_left(u, both[0]);
+  if (both[1] != NULL)
+    forms_focus_came(u, both[1]);
+  if (both[0] != NULL)
+    set_bits(u, both[0], STYLE_STATE_FOCUS, 0);
+  if (both[1] != NULL)
+    set_bits(u, both[1], STYLE_STATE_FOCUS, 1);
+  u->focused = both[1];
+  if (both[0] != NULL)
+    fire(u, UI_EV_BLUR, both[0]);
+  if (both[1] != NULL && u->focused == both[1])
+    fire(u, UI_EV_FOCUS, both[1]);
   u->frames = f.outer;
-  if (old != NULL)
-    set_bits(u, old, STYLE_STATE_FOCUS, 0);
-  if (el != NULL)
-    set_bits(u, el, STYLE_STATE_FOCUS, 1);
-  u->focused = el;
-  if (old != NULL)
-    fire(u, UI_EV_BLUR, old);
-  if (el != NULL && u->focused == el)
-    fire(u, UI_EV_FOCUS, el);
-  return 1;
+  return el == NULL || both[1] != NULL;
 }
 
 dom_node *ui_focused(const ui *u) { return u ? u->focused : NULL; }
@@ -560,14 +567,14 @@ static void mouse_down(ui *u, const plat_event *e) {
   frame f = {u->frames, &target, 1, NULL}; /* survives the handlers? */
   u->frames = &f;
   dispatch(u, &ev);
+  if (!ev.default_prevented) {
+    dom_node *n = target;
+    while (is_element(n) && !focusable(u, n))
+      n = dom_parent(n);
+    ui_focus(u, is_element(n) ? n : NULL);
+  }
   u->frames = f.outer;
-  if (ev.default_prevented)
-    return;
-  dom_node *n = target;
-  while (is_element(n) && !focusable(u, n))
-    n = dom_parent(n);
-  ui_focus(u, is_element(n) ? n : NULL);
-  if (target == NULL || e->button != PLAT_BUTTON_LEFT)
+  if (ev.default_prevented || target == NULL || e->button != PLAT_BUTTON_LEFT)
     return;
   float x = u->mx, y = u->my + u->scroll_y;
   if (ui__has_controls(target) && u->media != NULL &&
@@ -906,7 +913,7 @@ ui_status ui_update(ui *u, float width, float height, int *changed) {
   u->vw = width;
   u->vh = height;
   u->has_size = 1;
-  for (int pass = 0; pass < HOVER_PASSES; ++pass) {
+  for (int pass = 0;; ++pass) {
     int c = 0;
     page_status ps = page_update(u->page, width, height, &c);
     if (ps != PAGE_OK)
@@ -914,7 +921,8 @@ ui_status ui_update(ui *u, float width, float height, int *changed) {
     if (changed != NULL)
       *changed |= c;
     ui_scroll_to(u, u->scroll_y); /* the page may have become shorter */
-    if (u->dispatching || !update_hover(u))
+    /* (after handlers that hovering runs, the page is always updated) */
+    if (u->dispatching || pass == HOVER_PASSES || !update_hover(u))
       break;
   }
   return UI_OK;

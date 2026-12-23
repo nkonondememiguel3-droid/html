@@ -201,6 +201,7 @@ static void scan(ui_media *m) {
 static int tick_one(ui_media *m, entry *en) {
   if (en->m == NULL)
     return 0;
+  const media *of = en->m;
   media_state now;
   media_get(en->m, &now);
   media_state was = en->last;
@@ -210,8 +211,8 @@ static int tick_one(ui_media *m, entry *en) {
   do {                                                                         \
     ui__fire(m->ui, type, en->el);                                             \
     look = 1;                                                                  \
-    if (en->el == NULL || en->m == NULL)                                       \
-      return 1; /* a handler removed it */                                     \
+    if (en->el == NULL || en->m != of)                                         \
+      return 1; /* a handler removed it, or gave it another file */            \
   } while (0)
 
   if (now.ready && !was.ready) {
