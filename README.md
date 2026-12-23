@@ -1,4 +1,4 @@
-# html — an HTML/CSS desktop UI framework in C
+# html - an HTML/CSS desktop UI framework in C
 
 Plain HTML and CSS files describe the UI, application logic is written in C,
 and a Vulkan 1.3 renderer draws it in a native window, on Windows and Linux.
@@ -132,23 +132,6 @@ The image decoders are tested against the reference encoders (libpng,
 libjpeg-turbo, libwebp) and with damaged files: every prefix of a PNG,
 JPEG and WebP file must be refused, and every single-byte corruption must
 decode or fail without a crash or a leak (with ASan in the asan preset).
-
-### Arenas
-
-`ui_arena.h` wraps vmbla, miguel's virtual-memory-backed linear arena:
-address space is reserved up front and pages are committed as pushes
-reach them, so an arena never moves and pushes of one size form a flat
-array. It is used where everything dies together:
-
-- each layout run (the box tree, inline items, line fragments, flex
-  scratch), reset by the next run;
-- the layout's measured-text cache (its strings);
-- each CSS tokenization (tokens and unescaped strings).
-
-Not where objects are freed one by one or live as long as the document:
-DOM nodes (lexbor's own pools), computed styles (kept per node for
-incremental restyling), the display list (one array reused every frame
-already) and the caches that evict (glyphs, images).
 
 ## Using the document tree
 

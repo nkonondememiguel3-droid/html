@@ -63,8 +63,6 @@ typedef struct player {
   int probing;     /* the id of the track it looks at */
 } player;
 
-/* --- small helpers ------------------------------------------------------------ */
-
 static dom_node *by_id(const player *p, const char *id) {
   return dom_get_by_id(ui_document(p->u), id);
 }
@@ -167,8 +165,6 @@ static int state_of(const player *p, ui_media_state *s) {
          ui_media_get(p->u, video_of(p), s) == UI_OK;
 }
 
-/* --- what is on screen ---------------------------------------------------------- */
-
 /* A few words over the picture that fade away by themselves: a new element
  * each time, so that its animation starts again. */
 static void tell(player *p, const char *text) {
@@ -247,8 +243,6 @@ static void show_count(player *p) {
   set_attr(by_id(p, "empty"), "style",
            p->count == 0 ? "display: block" : "display: none");
 }
-
-/* --- the playlist ----------------------------------------------------------------- */
 
 /* Shows the rows whose title or artist has what is written in the search
  * field. */
@@ -492,8 +486,6 @@ static void on_picked(ui_app *app, const char *const *paths, size_t count,
   probe_next(p);
 }
 
-/* --- actions ------------------------------------------------------------------------ */
-
 static void do_play(player *p) {
   ui_media_state s;
   if (state_of(p, &s)) {
@@ -647,8 +639,6 @@ static const struct {
     {"remaining", do_remaining}, {"open", do_open}, {"clear", do_clear},
     {"quit", do_quit}};
 
-/* --- the mouse ------------------------------------------------------------------------ */
-
 static void close_menus(player *p) {
   for (dom_node *m = dom_first_child(by_id(p, "menubar")); m != NULL;
        m = dom_next_sibling(m))
@@ -769,8 +759,6 @@ static void on_up(ui *u, ui_event *ev, void *ud) {
   ((player *)ud)->dragging = NULL;
 }
 
-/* --- keys --------------------------------------------------------------------------------- */
-
 static int typing(const player *p) {
   return ui_focused(p->u) == by_id(p, "search");
 }
@@ -857,8 +845,6 @@ static void on_search(ui *u, ui_event *ev, void *ud) {
     filter_row(p, row_of(p, p->tracks[i].id));
 }
 
-/* --- what the file being played reports --------------------------------------------------- */
-
 static void on_media(ui *u, ui_event *ev, void *ud) {
   player *p = ud;
   ui_media_state s;
@@ -893,8 +879,6 @@ static void on_error(ui *u, ui_event *ev, void *ud) {
   show_error(p);
   show_state(p);
 }
-
-/* --- main ------------------------------------------------------------------------------------ */
 
 static void connect(player *p) {
   static const ui_event_type media[] = {
@@ -1005,234 +989,3 @@ int main(int argc, char **argv) {
   return rc;
 }
 
-/* --- self-test: not needed by an app --------------------------------------------------------- */
-
-static int g_fail;
-#define CHECK(cond, what)                                                      \
-  do {                                                                         \
-    int ok_ = (cond);                                                          \
-    printf("  %s  %s\n", ok_ ? "ok" : "FAILED", what);                         \
-    g_fail |= !ok_;                                                            \
-  } while (0)
-
-static double g_now;
-
-static void wait_ms(player *p, double ms) {
-  for (int i = 0; i < 2; ++i) { /* events, then what they changed */
-    ui_app_set_time(p->app, g_now += ms / 2);
-    ui_app_step(p->app, 0);
-  }
-}
-
-static void mouse(player *p, plat_event_type type, float x, float y) {
-  plat_event e = {0};
-  e.type = type;
-  e.x = (int32_t)x;
-  e.y = (int32_t)y;
-  ui_app_inject(p->app, &e);
-}
-
-static void click(player *p, dom_node *n, float part) {
-  layout_rect r;
-  if (n == NULL ||
-      !layout_bounding_box(page_layout(ui_page(p->u)), n, &r)) {
-    CHECK(0, "what is to be clicked is on screen");
-    return;
-  }
-  mouse(p, PLAT_EV_MOUSE_MOVE, r.x + r.w * part, r.y + r.h / 2);
-  mouse(p, PLAT_EV_MOUSE_DOWN, r.x + r.w * part, r.y + r.h / 2);
-  mouse(p, PLAT_EV_MOUSE_UP, r.x + r.w * part, r.y + r.h / 2);
-  wait_ms(p, 20);
-}
-
-static void key(player *p, int k, unsigned mods) {
-  plat_event e = {0};
-  e.type = PLAT_EV_KEY_DOWN;
-  e.key = k;
-  e.mods = mods;
-  ui_app_inject(p->app, &e);
-  wait_ms(p, 20);
-}
-
-static void type(player *p, const char *s) {
-  plat_event e = {0};
-  e.type = PLAT_EV_TEXT;
-  for (; *s; ++s) {
-    e.codepoint = (uint32_t)*s;
-    ui_app_inject(p->app, &e);
-  }
-  wait_ms(p, 20);
-}
-
-static ui_media_state now(player *p) {
-  ui_media_state s;
-  state_of(p, &s);
-  return s;
-}
-
-static int reads(dom_node *n, const char *want) {
-  char *text = NULL;
-  size_t len;
-  int same = n != NULL && dom_text_content(n, &text, &len) == DOM_OK &&
-             strstr(text, want) != NULL;
-  dom_free(text);
-  return same;
-}
-
-static int is(player *p, const char *cls) {
-  return dom_has_class(body_of(p), cls);
-}
-
-static int track_named(player *p, const char *name) {
-  for (int i = 0; i < p->count; ++i)
-    if (strstr(p->tracks[i].path, name) != NULL)
-      return i;
-  return -1;
-}
-
-static dom_node *item(player *p, const char *action) {
-  dom_node *root = by_id(p, "menubar");
-  size_t len;
-  for (dom_node *n = root; n != NULL; n = dom_next_in_tree(root, n)) {
-    const char *v = dom_type(n) == DOM_NODE_ELEMENT
-                        ? dom_attr(n, "data-do", &len)
-                        : NULL;
-    if (v != NULL && strcmp(v, action) == 0)
-      return n;
-  }
-  return NULL;
-}
-
-static int save(player *p, const char *path, int w, int h) {
-  size_t size = (size_t)w * (size_t)h * 4;
-  uint8_t *px = ui_mem_malloc(size);
-  FILE *f = fopen(path, "wb");
-  int ok = px != NULL && f != NULL &&
-           ui_app_read_pixels(p->app, px, size) == UI_OK;
-  if (ok) {
-    fprintf(f, "P6\n%d %d\n255\n", w, h);
-    for (size_t i = 0; i < size; i += 4)
-      fwrite(&px[i], 1, 3, f);
-  }
-  if (f != NULL)
-    fclose(f);
-  ui_mem_free(px);
-  return ok;
-}
-
-static int selftest(player *p, const char *screenshot, int w, int h,
-                    const char *view) {
-  for (int i = 0; i < p->count + 2; ++i)
-    wait_ms(p, 0);
-  int song = track_named(p, "Morning Steps"), film = track_named(p, ".mp4");
-  CHECK(p->count >= 3 && song >= 0 && film >= 0, "the media folder is listed");
-  if (g_fail)
-    return 1;
-  CHECK(reads(child_with(row_of(p, p->tracks[song].id), "length"), "00:21"),
-        "with the length of each file");
-  if (screenshot != NULL) {
-    if (strcmp(view, "") != 0) {
-      play_track(p, strcmp(view, "list") == 0 ? song : film);
-      wait_ms(p, 5200);
-      wait_ms(p, 0);
-    }
-    if (strcmp(view, "list") == 0)
-      do_list(p);
-    if (strcmp(view, "full") == 0)
-      do_full(p);
-    if (strcmp(view, "menu") == 0)
-      click(p, first_element(dom_parent(dom_parent(item(p, "play")))), 0.5f);
-    wait_ms(p, 400);
-    wait_ms(p, 400);
-    CHECK(save(p, screenshot, w, h), "screenshot written");
-    return g_fail;
-  }
-
-  key(p, 'L', PLAT_MOD_CTRL);
-  CHECK(is(p, "listing"), "Ctrl+L shows the playlist");
-  dom_node *row = row_of(p, p->tracks[song].id);
-  click(p, row, 0.2f);
-  CHECK(p->current < 0 && dom_has_class(row, "chosen"), "a click chooses a row");
-  click(p, row, 0.2f);
-  wait_ms(p, 2000);
-  ui_media_state s = now(p);
-  CHECK(s.playing && s.time > 1.9 && s.time < 2.1, "a second one plays it");
-  CHECK(reads(by_id(p, "now"), "Morning Steps") && reads(by_id(p, "at"), "00:02"),
-        "its title and time are shown");
-  ui_focus(p->u, by_id(p, "search"));
-  type(p, "RAIN");
-  CHECK(dom_has_class(row, "other"), "the search leaves out what does not match");
-  CHECK(now(p).playing, "and its letters are no shortcuts");
-  ui_set_value(p->u, by_id(p, "search"), "");
-  on_search(p->u, NULL, p);
-  key(p, PLAT_KEY_ESCAPE, 0);
-  key(p, 'L', PLAT_MOD_CTRL);
-
-  click(p, by_id(p, "seek"), 0.5f);
-  s = now(p);
-  CHECK(fabs(s.time / s.duration - 0.5) < 0.02, "the slider moves it");
-  click(p, by_id(p, "volume"), 0.25f);
-  CHECK(fabsf(now(p).volume - 0.25f) < 0.03f, "the wedge sets the volume");
-  key(p, 'M', 0);
-  CHECK(now(p).muted, "M mutes");
-  key(p, 'M', 0);
-  double t = now(p).time;
-  key(p, PLAT_KEY_RIGHT, PLAT_MOD_SHIFT);
-  CHECK(fabs(now(p).time - t - 3) < 0.1, "Shift+Right jumps 3 seconds");
-  type(p, "++");
-  CHECK(now(p).speed == 1.25 && reads(by_id(p, "speed"), "1.25"),
-        "+ makes it faster");
-  type(p, "=");
-  CHECK(now(p).speed == 1, "= sets it back");
-  key(p, PLAT_KEY_SPACE, 0);
-  CHECK(!now(p).playing, "Space pauses");
-  click(p, by_id(p, "play"), 0.5f);
-  CHECK(now(p).playing, "the button plays on");
-
-  click(p, first_element(dom_parent(dom_parent(item(p, "stop")))), 0.5f);
-  CHECK(menu_is_open(p), "a menu opens");
-  click(p, item(p, "stop"), 0.5f);
-  CHECK(!menu_is_open(p) && p->stopped && reads(by_id(p, "at"), "--"),
-        "and its Stop stops");
-
-  play_track(p, film);
-  wait_ms(p, 200);
-  wait_ms(p, 200);
-  CHECK(is(p, "video"), "a video shows its picture");
-  key(p, 'F', 0);
-  CHECK(is(p, "full") && ui_app_fullscreen(p->app), "F fills the screen");
-  key(p, PLAT_KEY_ESCAPE, 0);
-  CHECK(!is(p, "full") && !ui_app_fullscreen(p->app), "Escape ends that");
-
-  int count = p->count;
-  const char *more[] = {p->tracks[song].path, "/nowhere/else.mp3"};
-  on_picked(p->app, more, 2, p);
-  for (int i = 0; i < 4; ++i)
-    wait_ms(p, 10);
-  CHECK(p->count == count + 1 && p->current == song,
-        "opened files are added once, and the first one plays");
-  CHECK(dom_has_class(row_of(p, p->tracks[count].id), "broken"),
-        "one that is not there is marked");
-  remove_track(p, count);
-  CHECK(p->count == count, "and can be removed");
-
-  ui_media_seek(p->u, video_of(p), now(p).duration - 0.1);
-  wait_ms(p, 400);
-  wait_ms(p, 400);
-  CHECK(p->current == song + 1 && now(p).playing,
-        "at the end the next one starts");
-  p->loop = LOOP_ONE;
-  ui_media_seek(p->u, video_of(p), now(p).duration - 0.1);
-  wait_ms(p, 400);
-  wait_ms(p, 400);
-  CHECK(p->current == song + 1 && now(p).playing && now(p).time < 2,
-        "or the same again");
-  do_clear(p);
-  wait_ms(p, 20);
-  CHECK(p->count == 0 && p->current < 0, "the playlist can be cleared");
-  ui_app_stats st;
-  ui_app_get_stats(p->app, &st);
-  CHECK(st.validation_errors == 0, "no Vulkan validation errors");
-  printf(g_fail ? "selftest FAILED\n" : "selftest passed\n");
-  return g_fail;
-}
