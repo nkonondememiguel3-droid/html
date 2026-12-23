@@ -53,7 +53,7 @@ and a Vulkan 1.3 renderer draws it in a native window, on Windows and Linux.
 ./scripts/run-example.ps1 profile --selftest             # typing, clicks, submit, headless
 ./scripts/run-example.ps1 profile --screenshot p.ppm     # the self-test's last frame
 ./scripts/run-example.ps1 dashboard                      # grid, var(), @media, transitions
-./scripts/run-example.ps1 media_player                   # audio and video with a playlist
+./scripts/run-example.ps1 media_player                   # a player in the manner of VLC
 ./scripts/run-example.ps1 media_player --selftest        # the same, headless and silent
 ./scripts/run-example.ps1 java_notes                     # htmlui.dll driven from Java
 ./scripts/run-example.ps1 java_notes --selftest          # the same, headless
@@ -550,11 +550,12 @@ ui_media_get(u, element, &s);   /* time, duration, playing, title... */
 
 `ui_app` plays `<audio>` and `<video>` with `src` or `<source>`, `controls`,
 `autoplay`, `loop`, `muted`, `poster` and `object-fit`. From C there are
-`ui_media_play`, `_pause`, `_seek`, `_set_volume` and `_get`, and the events
+`ui_media_play`, `_pause`, `_seek`, `_set_volume`, `_set_speed` (0.25 to 4
+times, at the same pitch) and `_get`, and the events
 `UI_EV_MEDIA_LOADED`, `ERROR`, `PLAY`, `PAUSE`, `ENDED` and `TIME`. Files are
 local ones, from the page's folder or by absolute path. Up to eight videos
-show at once. Not yet: streaming from the network, `playbackRate`, subtitles,
-hardware decoding, full screen.
+show at once. Not yet: streaming from the network, subtitles, hardware
+decoding.
 
 Two libraries do the work:
 
@@ -572,14 +573,28 @@ Two libraries do the work:
 
 The library is compiled for FFmpeg 6, 7 and 8; the tests have run with 8.
 
+`ui_app_set_fullscreen` gives the window the whole screen, `cursor: none`
+hides the pointer, and `<link rel="icon">` is the window's icon.
+
 `ui_app_pick_files` opens the system's file dialog without stopping the page:
 Explorer's on Windows, the desktop's own on Linux (through its portal, or else
 zenity or kdialog).
 
-`examples/media_player` puts this together: a playlist of the files in its
-`media` folder, more through the file dialog, and an interface made of the
-grid, transforms and keyframe animations above. Its two tunes and the clip
-were made for it and may be used freely.
+`examples/media_player` puts this together: Reel, a player laid out like VLC,
+in HTML and CSS with menus, a playlist with a search field, speed, loop,
+random order, full screen with controls that hide themselves, and VLC's keys
+(Space, S, N, P, M, F, L, R, T, C, `+ - =`, Ctrl+O, Ctrl+L, Ctrl+Q; the arrows
+jump 10 seconds, with Shift 3, with Ctrl a minute). It lists the files of its
+`media` folder and opens others through the file dialog. Its icons, two tunes
+and clip were made for it and may be used freely.
+
+It finds its files next to the program, so it can be put anywhere:
+
+```sh
+cmake --build --preset linux-release --target example_media_player
+cmake --install build/linux --config Release --component player --prefix ~/apps/reel
+~/apps/reel/media_player
+```
 
 ## Linux notes
 

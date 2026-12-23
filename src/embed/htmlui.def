@@ -129,3 +129,6 @@ EXPORTS
   ui_media_seek
   ui_media_set_volume
   ui_app_pick_files
+  ui_media_set_speed
+  ui_app_set_fullscreen
+  ui_app_fullscreen

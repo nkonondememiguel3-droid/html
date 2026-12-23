@@ -37,6 +37,7 @@ typedef struct media_ops {
   ui_status (*play)(void *ud, dom_node *el, int on);
   ui_status (*seek)(void *ud, dom_node *el, double seconds);
   ui_status (*volume)(void *ud, dom_node *el, float volume, int muted);
+  ui_status (*speed)(void *ud, dom_node *el, double speed);
   /* On the controls: 1 if it took the press, which it then follows. */
   int (*mouse_down)(void *ud, dom_node *el, float x, float y);
   void (*mouse_drag)(void *ud, dom_node *el, float x, float y);

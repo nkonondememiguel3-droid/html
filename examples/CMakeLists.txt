@@ -23,3 +23,14 @@ foreach(name IN LISTS example_dirs)
       VS_DEBUGGER_WORKING_DIRECTORY ${dir})
   endif()
 endforeach()
+
+# cmake --install <build> --component player --prefix <folder> puts the media
+# player there, ready to run: the program with its page, icons and files.
+if(TARGET example_media_player)
+  install(TARGETS example_media_player RUNTIME DESTINATION .
+          COMPONENT player EXCLUDE_FROM_ALL)
+  install(DIRECTORY media_player/icons media_player/media DESTINATION .
+          COMPONENT player EXCLUDE_FROM_ALL)
+  install(FILES media_player/index.html media_player/app.css DESTINATION .
+          COMPONENT player EXCLUDE_FROM_ALL)
+endif()

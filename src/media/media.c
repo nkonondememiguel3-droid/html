@@ -10,13 +10,14 @@
 #include "media.h"
 #include "media_miniaudio.h"
 #include "media_source.h"
+#include "media_stretch.h"
 #include "ui_mem.h"
 #include "ui_os.h"
 
 #include <math.h>
 #include <string.h>
 
-#define RING (MEDIA_RATE / 2) /* sound decoded ahead, in frames */
+#define RING MEDIA_RATE /* sound decoded ahead, in frames */
 #define CHUNK 2048
 #define PICTURES 4       /* decoded ahead */
 #define TICK 0.2         /* seconds between notifications while playing */
@@ -58,11 +59,13 @@ struct media {
   float volume;
   double position; /* of what is heard now */
   double tick;     /* when to notify again */
+  double speed;    /* as asked for */
+  double rate;     /* .. and as the ring has it, since the last seek */
   int seek_wanted;
   double seek_to;
   int settled; /* since the last seek something has been decoded */
 
-  float *ring; /* RING frames of stereo */
+  float *ring; /* RING frames of stereo, at `rate` */
   uint32_t ring_at, ring_n;
   int audio_end, video_end; /* everything is decoded */
 
@@ -78,6 +81,9 @@ struct media {
   void *source;
   double from;       /* what comes before is passed over */
   double sound_next; /* where the ring ends */
+  media_stretch stretch;
+  int late;          /* frames in the buffer that wait for silence .. */
+  double late_time;  /* .. up to here */
   int passed;        /* since the last seek pictures were only passed over */
   picture spare;
 };
@@ -129,7 +135,7 @@ static int mix_one(media *m, float *out, uint32_t frames) {
   m->ring_at = (m->ring_at + n) % RING;
   m->ring_n -= n;
   if (go > 0) {
-    m->position += (double)go / MEDIA_RATE;
+    m->position += (double)go / MEDIA_RATE * m->rate;
     if (m->queue_n > 0 && !m->told && queued(m, 0)->time <= m->position)
       m->told = tell = 1;
     if (m->position >= m->tick) {
@@ -190,7 +196,7 @@ static int supplied(media *m, uint32_t frames) {
     return 1;
   if (!m->ready || m->seek_wanted || !m->settled)
     return 0;
-  double to = m->position + (double)frames / MEDIA_RATE;
+  double to = m->position + (double)frames / MEDIA_RATE * m->rate;
   return (!m->info.has_audio || m->audio_end || m->ring_n >= frames) &&
          (!m->info.has_video || m->video_end ||
           (m->queue_n > 0 && queued(m, m->queue_n - 1)->end > to) ||
@@ -310,29 +316,59 @@ static void do_seek(media *m) {
   m->position = to;
   m->tick = to;
   m->from = to;
-  m->passed = 0;
+  m->passed = m->late = 0;
   m->sound_next = to;
+  m->rate = m->speed;
+  media_stretch_start(&m->stretch, m->rate);
 }
 
-/* Puts n frames into the ring, or silence. There is room. Locked. */
+/* Puts n frames (at most CHUNK), or silence, at the end of the ring, faster
+ * or slower as is asked. There is room. Locked. */
 static void add_sound(media *m, const float *s, uint32_t n) {
-  for (uint32_t i = 0; i < n; ++i) {
-    float *to = &m->ring[(m->ring_at + m->ring_n + i) % RING * 2];
-    to[0] = s != NULL ? s[i * 2] : 0;
-    to[1] = s != NULL ? s[i * 2 + 1] : 0;
-  }
-  m->ring_n += n;
   m->sound_next += (double)n / MEDIA_RATE;
+  if (m->rate != 1)
+    media_stretch_put(&m->stretch, s, n);
+  for (;;) {
+    float some[256 * 2];
+    if (m->rate != 1) {
+      n = media_stretch_take(&m->stretch, some, 256);
+      s = some;
+    }
+    if (n == 0)
+      return;
+    for (uint32_t i = 0; i < n; ++i) {
+      float *to = &m->ring[(m->ring_at + m->ring_n + i) % RING * 2];
+      to[0] = s != NULL ? s[i * 2] : 0;
+      to[1] = s != NULL ? s[i * 2 + 1] : 0;
+    }
+    m->ring_n += n;
+    if (m->rate == 1)
+      return;
+  }
+}
+
+/* Room in the ring for one more CHUNK and as much silence before it? */
+static int has_room(const media *m) {
+  return m->ring_n + (uint32_t)(CHUNK * 2 / m->rate) + MEDIA_STRETCH_MORE <=
+         RING;
 }
 
 static void decode_sound(media *m, float *buf) {
-  double time = 0;
-  os_lock_release(&m->lock);
-  int n = m->ops->audio(m->source, buf, CHUNK, &time);
-  os_lock_acquire(&m->lock);
+  double time = m->late_time;
+  int n = m->late;
+  m->late = 0;
+  if (n == 0) {
+    os_lock_release(&m->lock);
+    n = m->ops->audio(m->source, buf, CHUNK, &time);
+    os_lock_acquire(&m->lock);
+  }
   if (m->seek_wanted)
     return;
   if (n <= 0) {
+    if (m->rate != 1) { /* what is still in there */
+      media_stretch_end(&m->stretch);
+      add_sound(m, NULL, 0);
+    }
     m->audio_end = 1;
     return;
   }
@@ -340,8 +376,12 @@ static void decode_sound(media *m, float *buf) {
   double off = time - m->sound_next;
   if (off > SLIP) { /* it starts later: silence until then */
     double gap = off * MEDIA_RATE;
-    uint32_t room = RING - m->ring_n - (uint32_t)n;
-    add_sound(m, NULL, gap < room ? (uint32_t)gap : room);
+    add_sound(m, NULL, gap < CHUNK ? (uint32_t)gap : CHUNK);
+    if (gap > CHUNK) { /* more than fits: the rest the next time round */
+      m->late = n;
+      m->late_time = time;
+      return;
+    }
   } else if (off < -SLIP || time < m->from) { /* before where we want to be */
     double early = (m->sound_next - time) * MEDIA_RATE;
     if (early >= n)
@@ -454,7 +494,7 @@ static OS_THREAD_FN(work, arg) {
       m->queue_at = (m->queue_at + 1) % PICTURES;
       --m->queue_n;
     }
-    int sound = !m->audio_end && m->ring_n + CHUNK * 2 <= RING;
+    int sound = !m->audio_end && has_room(m);
     int picture_due = !m->video_end && m->queue_n < PICTURES;
     /* sound first when it is short: a gap is heard, a late picture is not
      * seen */
@@ -477,7 +517,7 @@ static OS_THREAD_FN(work, arg) {
       continue;
     }
     os_cond_broadcast(&m->news);
-    sound = !m->audio_end && m->ring_n + CHUNK * 2 <= RING;
+    sound = !m->audio_end && has_room(m);
     if (!sound && (m->video_end || m->queue_n == PICTURES))
       os_cond_wait(&m->work, &m->lock, OS_FOREVER);
   }
@@ -524,6 +564,7 @@ media_status media_open(media_system *sys, const char *path, media **out) {
   }
   m->sys = sys;
   m->volume = 1;
+  m->speed = m->rate = 1;
   os_lock_init(&m->lock);
   os_cond_init(&m->work);
   os_cond_init(&m->news);
@@ -585,6 +626,7 @@ void media_get(const media *cm, media_state *out) {
   out->status = m->status;
   out->playing = m->playing;
   out->ended = m->ended;
+  out->speed = m->speed;
   out->volume = m->volume;
   out->muted = m->muted;
   out->position = m->seek_wanted ? m->seek_to : m->position;
@@ -671,6 +713,25 @@ void media_set_loop(media *m, int loop) {
     return;
   os_lock_acquire(&m->lock);
   m->loop = loop != 0;
+  os_lock_release(&m->lock);
+}
+
+void media_set_speed(media *m, double speed) {
+  if (m == NULL || !(speed > 0))
+    return;
+  speed = speed < MEDIA_SLOWEST   ? MEDIA_SLOWEST
+          : speed > MEDIA_FASTEST ? MEDIA_FASTEST
+                                  : speed;
+  os_lock_acquire(&m->lock);
+  if (m->speed != speed) {
+    m->speed = speed;
+    /* what is decoded has the old speed: again from here */
+    if (!m->seek_wanted && !m->ended) {
+      m->seek_wanted = 1;
+      m->seek_to = m->position;
+      os_cond_signal(&m->work);
+    }
+  }
   os_lock_release(&m->lock);
 }
 

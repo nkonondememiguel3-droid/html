@@ -246,6 +246,11 @@ ui_status ui_media_set_volume(ui *u, dom_node *el, float volume, int muted) {
              : UI_ERR_INVALID_ARG;
 }
 
+ui_status ui_media_set_speed(ui *u, dom_node *el, double speed) {
+  return media_ready(u, el) ? u->media->speed(u->media_ud, el, speed)
+                            : UI_ERR_INVALID_ARG;
+}
+
 /* --- layout and hit testing ---------------------------------------------- */
 
 /* Layout for the current DOM, so hit tests see no freed element. */
@@ -949,6 +954,8 @@ int ui_cursor(const ui *u) {
     return PLAT_CURSOR_MOVE;
   case STYLE_CURSOR_NOT_ALLOWED:
     return PLAT_CURSOR_NOT_ALLOWED;
+  case STYLE_CURSOR_NONE:
+    return PLAT_CURSOR_NONE;
   case STYLE_CURSOR_WAIT:
     return PLAT_CURSOR_WAIT;
   default:

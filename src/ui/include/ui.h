@@ -199,6 +199,7 @@ typedef struct ui_media_state {
   float volume; /* 0..1 */
   int muted;
   const char *title, *artist; /* as the file says; "" if it does not */
+  double speed; /* 1: as recorded */
 } ui_media_state;
 
 /* `element` is an <audio> or <video>, in the page or not. The strings are
@@ -211,6 +212,9 @@ ui_status ui_media_pause(ui *ui, dom_node *element);
 ui_status ui_media_seek(ui *ui, dom_node *element, double seconds);
 ui_status ui_media_set_volume(ui *ui, dom_node *element, float volume,
                               int muted);
+/* Faster or slower at the same pitch, from 0.25 to 4. It stays when the
+ * element gets another src. */
+ui_status ui_media_set_speed(ui *ui, dom_node *element, double speed);
 
 /* Where Ctrl+C / X / V go. `get` returns a malloc'd UTF-8 string (or
  * NULL); ui frees it. NULL: a clipboard inside ui (the default). */

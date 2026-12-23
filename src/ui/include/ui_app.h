@@ -62,6 +62,11 @@ void ui_app_destroy(ui_app *app); /* accepts NULL */
 ui *ui_app_ui(const ui_app *app);
 plat_window *ui_app_window(const ui_app *app); /* NULL when headless */
 
+/* The whole screen, or back (see plat_window_set_fullscreen). Headless, it is
+ * only remembered. */
+void ui_app_set_fullscreen(ui_app *app, int on);
+int ui_app_fullscreen(const ui_app *app);
+
 /* Opens the system's file dialog for the window; the page goes on
  * meanwhile. fn is called later, from ui_app_run or _step, once. `filters`
  * as in plat_pick_files; they are copied. UI_ERR_INVALID_ARG while one is

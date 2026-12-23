@@ -67,6 +67,7 @@ struct ui_app {
   double now; /* the clock of ui_app_set_time */
   int own_clock;
   double played_to; /* headless: the clock when media last went on */
+  int fullscreen; /* headless */
   int atlas_retry; /* this frame is the second try */
 };
 
@@ -451,6 +452,44 @@ void ui_app_get_stats(const ui_app *a, ui_app_stats *out) {
 ui *ui_app_ui(const ui_app *a) { return a ? a->ui : NULL; }
 plat_window *ui_app_window(const ui_app *a) { return a ? a->window : NULL; }
 
+void ui_app_set_fullscreen(ui_app *a, int on) {
+  if (a == NULL)
+    return;
+  a->fullscreen = on != 0;
+  if (a->window != NULL)
+    plat_window_set_fullscreen(a->window, on);
+}
+
+int ui_app_fullscreen(const ui_app *a) {
+  if (a == NULL)
+    return 0;
+  return a->window != NULL ? plat_window_fullscreen(a->window) : a->fullscreen;
+}
+
+/* <link rel=icon href=...>: the window's picture. */
+static void set_icon(ui_app *a) {
+  dom_node *head = dom_head(ui_document(a->ui));
+  for (dom_node *n = head; n != NULL; n = dom_next_in_tree(head, n)) {
+    size_t len = 0, rlen = 0;
+    const char *tag = dom_tag(n, &len);
+    const char *rel = dom_attr(n, "rel", &rlen);
+    if (tag == NULL || len != 4 || memcmp(tag, "link", 4) != 0 ||
+        rel == NULL || strcmp(rel, "icon") != 0)
+      continue;
+    char path[OS_PATH_MAX];
+    const char *href = dom_attr(n, "href", &len);
+    image img;
+    if (href == NULL || !ui_local_path(ui_images_folder(a->images), href, path,
+                                       sizeof path) ||
+        image_load_file(path, &img) != IMAGE_OK)
+      return;
+    if (image_fit(&img, 128) == IMAGE_OK)
+      plat_window_set_icon(a->window, img.rgba, img.width, img.height);
+    image_free(&img);
+    return;
+  }
+}
+
 static ui_status open_window(ui_app *a, const ui_app_options *o) {
   plat_enable_dpi_awareness();
   plat_window_desc wd = {0};
@@ -545,6 +584,7 @@ ui_status ui_app_create(const ui_app_options *o, ui_app **out) {
     if ((st = open_window(a, o)) != UI_OK)
       goto fail;
     ui_clipboard cb = {clipboard_get, clipboard_set, a->window};
+    set_icon(a);
     ui_set_clipboard(a->ui, &cb); /* headless: ui's own clipboard */
   }
 

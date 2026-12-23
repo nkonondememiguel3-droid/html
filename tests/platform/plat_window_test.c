@@ -153,6 +153,35 @@ UT_TEST(dpi_is_reported) {
   plat_window_destroy(w);
 }
 
+UT_TEST(full_screen_and_back) {
+  plat_window *w = make_window(300, 200);
+  plat_event ev;
+  UT_ASSERT_EQ_INT(PLAT_OK, plat_window_set_state(w, PLAT_WINDOW_NORMAL));
+  uint8_t icon[4 * 4 * 4];
+  memset(icon, 200, sizeof icon);
+  UT_ASSERT_EQ_INT(PLAT_OK, plat_window_set_icon(w, icon, 4, 4));
+  UT_ASSERT_EQ_INT(PLAT_ERR_INVALID_ARG, plat_window_set_icon(w, icon, 0, 4));
+  UT_ASSERT_EQ_INT(PLAT_ERR_INVALID_ARG, plat_window_set_fullscreen(NULL, 1));
+  UT_ASSERT(!plat_window_fullscreen(w));
+  UT_ASSERT_EQ_INT(PLAT_OK, plat_window_set_fullscreen(w, 1));
+  if (!wait_for(w, PLAT_EV_RESIZE, &ev)) {
+    plat_window_destroy(w);
+    UT_SKIP("nothing here makes windows full screen");
+  }
+  UT_ASSERT(plat_window_fullscreen(w));
+  UT_ASSERT(ev.width > 600 && ev.height > 400);
+  UT_ASSERT_EQ_INT(PLAT_OK, plat_window_set_fullscreen(w, 0));
+  UT_ASSERT(wait_for(w, PLAT_EV_RESIZE, &ev));
+  if (ev.height != 200) /* GNOME puts the title bar back in a second step */
+    UT_ASSERT(wait_for(w, PLAT_EV_RESIZE, &ev));
+  UT_ASSERT(!plat_window_fullscreen(w));
+  UT_ASSERT_EQ_INT(300, ev.width);
+  UT_ASSERT_EQ_INT(200, ev.height);
+  UT_ASSERT_EQ_INT(PLAT_OK, plat_set_cursor(w, PLAT_CURSOR_NONE));
+  UT_ASSERT_EQ_INT(PLAT_OK, plat_set_cursor(w, PLAT_CURSOR_ARROW));
+  plat_window_destroy(w);
+}
+
 int main(void) {
   static const ut_case cases[] = {
       UT_CASE(create_rejects_bad_arguments),
@@ -163,6 +192,7 @@ int main(void) {
       UT_CASE(set_size_queues_resize_event),
       UT_CASE(request_close_sets_flag_and_event),
       UT_CASE(minimize_and_restore),
+      UT_CASE(full_screen_and_back),
       UT_CASE(windows_are_independent),
       UT_CASE(wake_from_another_thread_ends_a_wait),
       UT_CASE(cursor_shape_is_settable),

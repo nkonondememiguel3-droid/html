@@ -27,6 +27,7 @@ typedef struct entry {
   int failed;   /* none can be played */
   float volume;
   int muted;
+  double speed;
   int wants;    /* it was last told to play, not to pause */
   int started;  /* has played or moved: the poster is gone */
   media_state last; /* as of the last tick */
@@ -132,6 +133,7 @@ static void sync_file(ui_media *m, entry *en) {
     return;
   }
   media_set_volume(en->m, en->volume, en->muted);
+  media_set_speed(en->m, en->speed);
   media_set_loop(en->m, ui__has_attr(en->el, "loop"));
   if (ui__has_attr(en->el, "autoplay"))
     en->wants = 1;
@@ -171,6 +173,7 @@ static entry *get(ui_media *m, dom_node *el) {
     style_set_state(ui__styles(m->ui), el, style_state(ui__styles(m->ui), el));
     en->el = el;
     en->volume = 1;
+    en->speed = 1;
     en->muted = ui__has_attr(el, "muted");
     m->e[m->n++] = en;
   }
@@ -327,6 +330,7 @@ static ui_status op_get(void *ud, dom_node *el, ui_media_state *out) {
   out->seeking = s.seeking;
   out->volume = s.volume;
   out->muted = s.muted;
+  out->speed = s.speed;
   out->title = s.title;
   out->artist = s.artist;
   return UI_OK;
@@ -370,6 +374,18 @@ static ui_status op_volume(void *ud, dom_node *el, float volume, int muted) {
   en->volume = volume > 0 ? (volume < 1 ? volume : 1) : 0;
   en->muted = muted != 0;
   media_set_volume(en->m, en->volume, en->muted);
+  return UI_OK;
+}
+
+static ui_status op_speed(void *ud, dom_node *el, double speed) {
+  ui_media *m = ud;
+  entry *en = get(m, el);
+  if (en == NULL || !(speed > 0))
+    return UI_ERR_INVALID_ARG;
+  en->speed = speed;
+  media_set_speed(en->m, speed);
+  if (m->no_device)
+    media_wait(en->m, 10000);
   return UI_OK;
 }
 
@@ -799,7 +815,7 @@ ui_media *ui_media_create(const char *folder, ui_images *images,
 void ui_media_set_ui(ui_media *m, ui *u) {
   static const media_ops ops = {
       .get = op_get,       .play = op_play,     .seek = op_seek,
-      .volume = op_volume, .mouse_down = op_down, .mouse_drag = op_drag,
+      .volume = op_volume, .speed = op_speed, .mouse_down = op_down, .mouse_drag = op_drag,
       .mouse_up = op_up,
       .click = op_click,   .key = op_key,       .forget = op_forget,
       .clear = op_clear};

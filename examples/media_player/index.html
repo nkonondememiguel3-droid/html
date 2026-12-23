@@ -2,46 +2,108 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <title>Media player</title>
+  <title>Reel</title>
+  <link rel="icon" href="icons/logo.png">
   <link rel="stylesheet" href="app.css">
 </head>
 <body>
-  <aside id="side">
-    <header>
-      <h1>Playlist</h1>
-      <button id="open">Open files…</button>
-    </header>
-    <ul id="list"></ul>
-    <p id="hint">Files in the <b>media</b> folder are listed by themselves.</p>
-  </aside>
+  <nav id="menubar">
+    <div class="menu">
+      <button>Media</button>
+      <div class="drop">
+        <button data-do="open">Open files…<i>Ctrl+O</i></button>
+        <button data-do="clear">Clear the playlist</button>
+        <hr>
+        <button data-do="quit">Quit<i>Ctrl+Q</i></button>
+      </div>
+    </div>
+    <div class="menu">
+      <button>Playback</button>
+      <div class="drop">
+        <button data-do="play">Play / Pause<i>Space</i></button>
+        <button data-do="stop">Stop<i>S</i></button>
+        <button data-do="prev">Previous<i>P</i></button>
+        <button data-do="next">Next<i>N</i></button>
+        <hr>
+        <button data-do="back">Jump back 10 seconds<i>Alt+Left</i></button>
+        <button data-do="forward">Jump forward 10 seconds<i>Alt+Right</i></button>
+        <hr>
+        <button data-do="faster">Faster<i>+</i></button>
+        <button data-do="slower">Slower<i>-</i></button>
+        <button data-do="normal">Normal speed<i>=</i></button>
+        <hr>
+        <button data-do="loop">Loop: all, one, off<i>L</i></button>
+        <button data-do="random">Random<i>R</i></button>
+      </div>
+    </div>
+    <div class="menu">
+      <button>Audio</button>
+      <div class="drop">
+        <button data-do="louder">Increase volume<i>Ctrl+Up</i></button>
+        <button data-do="quieter">Decrease volume<i>Ctrl+Down</i></button>
+        <button data-do="mute">Mute<i>M</i></button>
+      </div>
+    </div>
+    <div class="menu">
+      <button>Video</button>
+      <div class="drop">
+        <button data-do="full">Full screen<i>F</i></button>
+        <button data-do="crop">Crop to fill the window<i>C</i></button>
+      </div>
+    </div>
+    <div class="menu">
+      <button>View</button>
+      <div class="drop">
+        <button data-do="list">Playlist<i>Ctrl+L</i></button>
+        <button data-do="time">Show the time<i>T</i></button>
+      </div>
+    </div>
+  </nav>
 
   <main id="stage">
     <video id="player"></video>
-    <div id="disc"><div id="label"></div></div>
-    <div id="bars"><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div>
+    <img id="logo" src="icons/reel.png" alt="">
     <p id="message"></p>
   </main>
 
-  <footer id="bar">
-    <div id="now">
-      <b id="title">Nothing playing</b>
-      <span id="artist"></span>
+  <section id="playlist">
+    <header>
+      <b>Playlist</b>
+      <span id="count"></span>
+      <input id="search" placeholder="Search">
+    </header>
+    <div class="row head"><span class="title">Title</span><span class="artist">Artist</span><span class="length">Duration</span></div>
+    <div id="rows"></div>
+    <p id="empty">Nothing here yet. Open files with Ctrl+O.</p>
+  </section>
+
+  <footer id="controls">
+    <div id="progress">
+      <span id="at">--:--</span>
+      <div id="seek"><div class="rail"><div class="fill"></div></div><div class="knob"></div></div>
+      <span id="of" data-do="remaining">--:--</span>
     </div>
     <div id="buttons">
-      <button id="shuffle" class="pill">Shuffle</button>
-      <button id="prev" class="round"><i class="icon next flip"></i></button>
-      <button id="play" class="round big"><i class="icon play"></i></button>
-      <button id="next" class="round"><i class="icon next"></i></button>
-      <button id="repeat" class="pill">Repeat</button>
-    </div>
-    <div id="sound">
-      <button id="mute" class="pill">Sound</button>
-      <div id="volume" class="slider"><div class="fill"></div></div>
-    </div>
-    <div id="progress">
-      <span id="at">0:00</span>
-      <div id="seek" class="slider"><div class="fill"></div></div>
-      <span id="of">0:00</span>
+      <button id="play" class="tool big" data-do="play"><img src="icons/play.png" alt=""></button>
+      <div class="group">
+        <button class="tool" data-do="prev"><img src="icons/prev.png" alt=""></button>
+        <button class="tool" data-do="stop"><img src="icons/stop.png" alt=""></button>
+        <button class="tool" data-do="next"><img src="icons/next.png" alt=""></button>
+      </div>
+      <div class="group">
+        <button id="full" class="tool" data-do="full"><img src="icons/full.png" alt=""></button>
+        <button id="list" class="tool" data-do="list"><img src="icons/list.png" alt=""></button>
+        <button id="loop" class="tool" data-do="loop"><img src="icons/loop.png" alt=""></button>
+        <button id="random" class="tool" data-do="random"><img src="icons/random.png" alt=""></button>
+      </div>
+      <span id="now"></span>
+      <button id="speed" data-do="normal">1.00x</button>
+      <button id="mute" class="tool" data-do="mute"><img src="icons/sound.png" alt=""></button>
+      <div id="volume">
+        <div class="wedge"></div>
+        <div class="fill"><div class="wedge"></div></div>
+        <span id="percent">100%</span>
+      </div>
     </div>
   </footer>
 </body>

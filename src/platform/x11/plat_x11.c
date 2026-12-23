@@ -39,6 +39,8 @@ enum {
   NET_WM_PID,
   NET_WM_NAME,
   NET_WM_STATE,
+  NET_WM_STATE_FULLSCREEN,
+  NET_WM_ICON,
   NET_WM_STATE_MAX_H,
   NET_WM_STATE_MAX_V,
   NET_ACTIVE_WINDOW,
@@ -59,6 +61,8 @@ static const char *const k_atoms[ATOM_COUNT] = {
     "_NET_WM_PID",
     "_NET_WM_NAME",
     "_NET_WM_STATE",
+    "_NET_WM_STATE_FULLSCREEN",
+    "_NET_WM_ICON",
     "_NET_WM_STATE_MAXIMIZED_HORZ",
     "_NET_WM_STATE_MAXIMIZED_VERT",
     "_NET_ACTIVE_WINDOW",
@@ -83,6 +87,7 @@ struct plat_window {
   int mapped;    /* it is */
   int managed;   /* the window manager has put it in its normal state */
   int minimized; /* by the window manager's word */
+  int fullscreen;
   int iconic;    /* its very word, also while it takes the window in */
   int maximized;
   int resizable;
@@ -204,7 +209,7 @@ static void read_state(plat_window *w) {
   int format;
   unsigned long n;
   int minimized = 0, maximized = 0;
-  w->iconic = 0;
+  w->iconic = w->fullscreen = 0;
   unsigned char *p = get_property(w, w->win, w->atom[WM_STATE],
                                   w->atom[WM_STATE], False, &actual, &format,
                                   &n);
@@ -224,6 +229,7 @@ static void read_state(plat_window *w) {
   if (p != NULL && format == 32)
     for (unsigned long i = 0; i < n; ++i) {
       Atom a = ((const Atom *)(void *)p)[i];
+      w->fullscreen |= a == w->atom[NET_WM_STATE_FULLSCREEN];
       maximized |= a == w->atom[NET_WM_STATE_MAX_H] ? 1 : 0;
       maximized |= a == w->atom[NET_WM_STATE_MAX_V] ? 2 : 0;
     }
@@ -963,6 +969,40 @@ plat_status plat_window_set_state(plat_window *w, plat_window_state state) {
   return PLAT_OK;
 }
 
+plat_status plat_window_set_fullscreen(plat_window *w, int on) {
+  if (w == NULL)
+    return PLAT_ERR_INVALID_ARG;
+  send_to_root(w, w->atom[NET_WM_STATE], on ? 1 : 0,
+               (long)w->atom[NET_WM_STATE_FULLSCREEN], 0, 1);
+  XFlush(w->dpy);
+  return PLAT_OK;
+}
+
+int plat_window_fullscreen(const plat_window *w) {
+  return w != NULL && w->fullscreen;
+}
+
+plat_status plat_window_set_icon(plat_window *w, const uint8_t *rgba,
+                                 uint32_t width, uint32_t height) {
+  if (w == NULL || rgba == NULL || width == 0 || height == 0 ||
+      width > 256 || height > 256)
+    return PLAT_ERR_INVALID_ARG;
+  size_t n = (size_t)width * height;
+  unsigned long *v = ui_mem_malloc((n + 2) * sizeof *v); /* 32 bits in each */
+  if (v == NULL)
+    return PLAT_ERR_NOMEM;
+  v[0] = width;
+  v[1] = height;
+  for (size_t i = 0; i < n; ++i, rgba += 4)
+    v[i + 2] = (unsigned long)rgba[3] << 24 | (unsigned long)rgba[0] << 16 |
+               (unsigned long)rgba[1] << 8 | rgba[2];
+  XChangeProperty(w->dpy, w->win, w->atom[NET_WM_ICON], XA_CARDINAL, 32,
+                  PropModeReplace, (const unsigned char *)v, (int)n + 2);
+  XFlush(w->dpy);
+  ui_mem_free(v);
+  return PLAT_OK;
+}
+
 plat_window_state plat_window_get_state(const plat_window *w) {
   if (w == NULL || !w->shown)
     return PLAT_WINDOW_HIDDEN;
@@ -1021,6 +1061,15 @@ plat_status plat_set_cursor(plat_window *w, int cursor) {
   if (w == NULL || cursor < 0 || cursor >= PLAT_CURSOR_COUNT)
     return PLAT_ERR_INVALID_ARG;
   if (w->cursor != cursor || w->cursors[cursor] == None) {
+    if (w->cursors[cursor] == None && cursor == PLAT_CURSOR_NONE) {
+      static const char nothing[1] = {0};
+      XColor black;
+      memset(&black, 0, sizeof black);
+      Pixmap p = XCreateBitmapFromData(w->dpy, w->win, nothing, 1, 1);
+      w->cursors[cursor] =
+          XCreatePixmapCursor(w->dpy, p, p, &black, &black, 0, 0);
+      XFreePixmap(w->dpy, p);
+    }
     if (w->cursors[cursor] == None)
       w->cursors[cursor] = XCreateFontCursor(w->dpy, shapes[cursor]);
     w->cursor = cursor;

@@ -323,6 +323,72 @@ UT_TEST(closing_while_busy) {
   }
 }
 
+/* How often the left channel goes up through zero in `n` frames. */
+static int ups(const float *s, uint32_t n) {
+  int k = 0;
+  for (uint32_t i = 1; i < n; ++i)
+    k += s[i * 2 - 2] < 0 && s[i * 2] >= 0;
+  return k;
+}
+
+/* clip.mp4's second half is a tone of 440 Hz. */
+static void at_speed(double speed) {
+  static float out[MEDIA_RATE * 2];
+  media_state s = open_clip("clip.mp4");
+  UT_ASSERT_EQ_INT(MEDIA_OK, s.status);
+  media_seek(file, 1.1);
+  media_set_speed(file, speed);
+  media_play(file);
+  media_system_mix(sys, out, MEDIA_RATE / 5);
+  s = state();
+  NEAR(speed, s.speed, 0);
+  NEAR(1.1 + 0.2 * speed, s.position, 0.001);
+  int k = ups(out, MEDIA_RATE / 5); /* 88 in 0.2 s, whatever the speed */
+  UT_ASSERT_MSG(k >= 86 && k <= 90, "%g: %d", speed, k);
+  float low = 1, top = 0; /* and no holes: each 5 ms as loud */
+  for (int b = 2; b < 38; ++b) {
+    float t = 0;
+    for (int i = 0; i < 240; ++i)
+      t = fmaxf(t, fabsf(out[(b * 240 + i) * 2]));
+    low = fminf(low, t);
+    top = fmaxf(top, t);
+  }
+  UT_ASSERT_MSG(low > top * 0.8f, "%g: %g..%g", speed, (double)low,
+                (double)top);
+  UT_ASSERT_EQ_INT(2, colour());
+  for (int i = 0; i < 400 && !state().ended; ++i)
+    media_system_mix(sys, NULL, 480);
+  UT_ASSERT(state().ended);
+  media_close(file);
+  file = NULL;
+  teardown();
+}
+
+UT_TEST(speed_keeps_the_pitch) {
+  at_speed(0.25);
+  at_speed(0.8);
+  at_speed(1);
+  at_speed(1.5);
+  at_speed(3);
+}
+
+UT_TEST(speed_changes_while_it_plays) {
+  start(1);
+  open_path(wav(48000, 48000, 8192));
+  media_play(file);
+  play(0.1);
+  media_set_speed(file, 2);
+  play(0.2);
+  NEAR(0.5, state().position, 0.001);
+  media_set_speed(file, 1);
+  play(0.1);
+  NEAR(0.6, state().position, 0.001);
+  media_set_speed(file, 100);
+  NEAR(MEDIA_FASTEST, state().speed, 0);
+  media_set_speed(file, 0); /* nothing */
+  NEAR(MEDIA_FASTEST, state().speed, 0);
+}
+
 UT_TEST(two_at_once_are_mixed) {
   start(1);
   media *other;
@@ -385,6 +451,7 @@ int main(int argc, char **argv) {
       UT_CASE(seeking_and_looping),     UT_CASE(problems_are_told_apart),
       UT_CASE(mp4_sound_and_pictures),  UT_CASE(webm_sound_and_pictures),
       UT_CASE(turned_and_small_pictures), UT_CASE(closing_while_busy),
+      UT_CASE(speed_keeps_the_pitch),    UT_CASE(speed_changes_while_it_plays),
       UT_CASE(two_at_once_are_mixed),     UT_CASE(out_of_memory_fails_cleanly),
   };
   ut_set_teardown(teardown);

@@ -80,6 +80,7 @@ typedef struct media_state {
   double duration;        /* seconds; 0 if unknown */
   double position;
   int playing, seeking, ended;
+  double speed;
   float volume;
   int muted;
   const char *title, *artist; /* from the file; "" if not given */
@@ -96,6 +97,11 @@ void media_pause(media *m);
 void media_seek(media *m, double seconds);
 void media_set_volume(media *m, float volume, int muted); /* 0..1 */
 void media_set_loop(media *m, int loop);
+/* 1: as recorded; from MEDIA_SLOWEST to MEDIA_FASTEST. Voices and music keep
+ * their pitch. */
+void media_set_speed(media *m, double speed);
+#define MEDIA_SLOWEST 0.25
+#define MEDIA_FASTEST 4.0
 
 typedef struct media_picture {
   const uint8_t *rgba; /* tightly packed rows, opaque */

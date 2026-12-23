@@ -685,6 +685,7 @@ static const kwmap k_align_content[] = {
     {NULL, 0}};
 static const kwmap k_cursor[] = {
     {"auto", STYLE_CURSOR_AUTO},
+    {"none", STYLE_CURSOR_NONE},
     {"default", STYLE_CURSOR_DEFAULT},
     {"pointer", STYLE_CURSOR_POINTER},
     {"text", STYLE_CURSOR_TEXT},

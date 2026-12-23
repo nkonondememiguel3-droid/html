@@ -239,6 +239,10 @@ os_file_status os_read_file(const char *path, size_t max, char **data,
 /* Is there a file (not a folder) at this UTF-8 path? */
 int os_file_exists(const char *path);
 
+/* The folder that the running program is in (UTF-8, no slash at the end);
+ * 0 if it cannot be told. */
+int os_program_folder(char *out, size_t cap);
+
 /* Calls fn for each file and folder in a folder (UTF-8), in no order,
  * without "." and "..". 0 if it cannot be read. */
 int os_list_folder(const char *path,

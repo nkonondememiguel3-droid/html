@@ -4,6 +4,18 @@
 #include "ui_mem.h"
 #include "ui_os.h"
 
+/* "/a/b" -> "/a" */
+static int cut_name(char *path) {
+  char *cut = NULL;
+  for (char *c = path; *c; ++c)
+    if (*c == '/' || *c == '\\')
+      cut = c;
+  if (cut == NULL)
+    return 0;
+  *cut = '\0';
+  return 1;
+}
+
 #ifdef _WIN32
 
 os_file_status os_read_file(const char *path, size_t max, char **data,
@@ -55,6 +67,15 @@ int os_file_exists(const char *path) {
     return 0;
   DWORD a = GetFileAttributesW(w);
   return a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY);
+}
+
+int os_program_folder(char *out, size_t cap) {
+  wchar_t w[OS_PATH_MAX];
+  DWORD n = GetModuleFileNameW(NULL, w, OS_PATH_MAX);
+  return n > 0 && n < OS_PATH_MAX &&
+         WideCharToMultiByte(CP_UTF8, 0, w, -1, out, (int)cap, NULL, NULL) !=
+             0 &&
+         cut_name(out);
 }
 
 int os_list_folder(const char *path,
@@ -126,6 +147,14 @@ os_file_status os_read_file(const char *path, size_t max, char **data,
 int os_file_exists(const char *path) {
   struct stat info;
   return stat(path, &info) == 0 && !S_ISDIR(info.st_mode);
+}
+
+int os_program_folder(char *out, size_t cap) {
+  ssize_t n = readlink("/proc/self/exe", out, cap);
+  if (n <= 0 || (size_t)n >= cap)
+    return 0;
+  out[n] = '\0';
+  return cut_name(out);
 }
 
 int os_list_folder(const char *path,

@@ -99,6 +99,7 @@ typedef enum plat_cursor {
   PLAT_CURSOR_MOVE,
   PLAT_CURSOR_NOT_ALLOWED,
   PLAT_CURSOR_WAIT,
+  PLAT_CURSOR_NONE, /* hidden */
   PLAT_CURSOR_COUNT
 } plat_cursor;
 
@@ -151,12 +152,21 @@ plat_status plat_window_set_size(plat_window *window, int32_t width,
 plat_status plat_window_set_state(plat_window *window,
                                   plat_window_state state);
 plat_window_state plat_window_get_state(const plat_window *window);
+/* Covers the whole monitor, without a frame, or goes back to what it was.
+ * The PLAT_EV_RESIZE follows. On X11 the window manager does it. */
+plat_status plat_window_set_fullscreen(plat_window *window, int on);
+int plat_window_fullscreen(const plat_window *window);
 uint32_t plat_window_dpi(const plat_window *window);
 
 plat_status plat_window_set_title(plat_window *window, const char *title);
 /* Copies the UTF-8 title into buf (always NUL-terminated when cap > 0) and
  * returns the full title length in bytes, excluding the terminator. */
 size_t plat_window_title(const plat_window *window, char *buf, size_t cap);
+
+/* The picture that stands for the window where the system lists them: RGBA,
+ * straight alpha, up to 256 x 256. */
+plat_status plat_window_set_icon(plat_window *window, const uint8_t *rgba,
+                                 uint32_t width, uint32_t height);
 
 int plat_should_close(const plat_window *window);
 

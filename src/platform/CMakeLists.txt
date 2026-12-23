@@ -8,7 +8,7 @@ if(WIN32)
   target_sources(ui_platform PRIVATE win32/plat_win32.c win32/plat_win32_vk.c
                                      win32/plat_win32_files.c)
   target_compile_definitions(ui_platform PRIVATE _WIN32_WINNT=0x0A00 WINVER=0x0A00)
-  target_link_libraries(ui_platform PRIVATE user32 ole32 shell32 uuid
+  target_link_libraries(ui_platform PRIVATE user32 gdi32 ole32 shell32 uuid
                                             Vulkan::Vulkan)
 elseif(UNIX AND NOT APPLE)
   find_package(X11 REQUIRED)

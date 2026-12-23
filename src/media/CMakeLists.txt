@@ -23,7 +23,8 @@ if(UNIX)
   target_compile_definitions(ui_miniaudio PRIVATE _GNU_SOURCE)
 endif()
 
-add_library(ui_media STATIC media.c media_builtin.c media_load.c)
+add_library(ui_media STATIC media.c media_stretch.c media_builtin.c
+                            media_load.c)
 ui_target_defaults(ui_media)
 target_include_directories(ui_media PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(ui_media PRIVATE ui_miniaudio)
