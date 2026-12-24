@@ -1,38 +1,38 @@
 <!doctype html>
 <html>
-<head>
-<title>java_notes</title>
-<link rel="stylesheet" href="app.css">
-</head>
-<body>
-<header>
-  <h1>Notes</h1>
-  <span id="count">0 open</span>
-</header>
+  <head>
+    <title>java_notes</title>
+    <link rel="stylesheet" href="app.css" />
+  </head>
+  <body>
+    <header>
+      <h1>Notes</h1>
+      <span id="count">0 open</span>
+    </header>
 
-<main>
-  <form id="new">
-    <input id="text" maxlength="80" placeholder="What needs doing?">
-    <button id="add">Add</button>
-    <div class="options">
-      <label><input id="urgent" type="checkbox"> Urgent</label>
-      <span id="chars" class="hint">0 / 80</span>
-    </div>
-  </form>
+    <main>
+      <form id="new">
+        <input id="text" maxlength="80" placeholder="What needs doing?" />
+        <button id="add">Add</button>
+        <div class="options">
+          <label><input id="urgent" type="checkbox" /> Urgent</label>
+          <span id="chars" class="hint">0 / 80</span>
+        </div>
+      </form>
 
-  <ul id="notes"></ul>
-  <p id="empty" class="hint hidden">Nothing to do. Enjoy the day.</p>
+      <ul id="notes"></ul>
+      <p id="empty" class="hint hidden">Nothing to do. Enjoy the day.</p>
 
-  <div class="actions">
-    <button id="clear">Clear done</button>
-    <span id="status" class="hint"></span>
-  </div>
-</main>
+      <div class="actions">
+        <button id="clear">Clear done</button>
+        <span id="status" class="hint"></span>
+      </div>
+    </main>
 
-<footer class="hint">
-  The logic is Java (Main.java); the page is this file and app.css, drawn
-  by htmlui.dll. Click a note to tick it, &times; or <b>Delete</b> to
-  remove it. Save app.css or index.html: the page reloads, the notes stay.
-</footer>
-</body>
+    <footer class="hint">
+      The logic is Java (Main.java); the page is this file and app.css, drawn by
+      htmlui.dll. Click a note to tick it, &times; or <b>Delete</b> to remove
+      it. Save app.css or index.html: the page reloads, the notes stay.
+    </footer>
+  </body>
 </html>
