@@ -3,7 +3,7 @@
   Builds and launches an example from examples/<Name>.
 
 .DESCRIPTION
-  Any folder under examples/ with a main.c (or its own CMakeLists.txt) is an
+  Any folder under examples/ with a main.c, an app.c (or its own CMakeLists.txt) is an
   example. This script configures the CMake preset if needed, builds only that
   example, and runs it from its own folder so it finds its HTML/CSS files.
 
@@ -39,6 +39,7 @@ $examplesDir = Join-Path $root 'examples'
 function Get-Examples {
   Get-ChildItem -Path $examplesDir -Directory | Where-Object {
     (Test-Path (Join-Path $_.FullName 'main.c')) -or
+    (Test-Path (Join-Path $_.FullName 'app.c')) -or
     (Test-Path (Join-Path $_.FullName 'CMakeLists.txt'))
   } | ForEach-Object { $_.Name } | Sort-Object
 }

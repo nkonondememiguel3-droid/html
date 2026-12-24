@@ -25,6 +25,7 @@
 #include "ui_arena.h"
 #include "ui_mem.h"
 #include "layout.h"
+#include "layout_top.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -118,6 +119,12 @@ typedef struct ifc {
   size_t nseq, cap_seq;
 } ifc;
 
+/* An open popover or a modal dialog. */
+typedef struct top_rec {
+  layout_top info;
+  struct box *b, *backdrop;
+} top_rec;
+
 typedef struct box {
   dom_node *node; /* NULL: anonymous block or list marker text */
   const style_computed *cs;
@@ -133,6 +140,8 @@ typedef struct box {
 
   uint8_t kind, atomic, inline_kids, is_abs, through, clips;
   uint8_t flex_item; /* or grid item */
+  uint8_t with_anchor; /* it scrolls with the page, as its anchor does */
+  uint8_t top;       /* in the top layer: painted after everything else */
   uint8_t replaced, no_ratio;
   float nat_w, nat_h; /* replaced: natural size, negative when none */
   uint8_t has_fb, has_lb, intr_ready, has_geom, in_fixed, has_clip;
@@ -216,6 +225,10 @@ struct layout_engine {
   struct mcache *mcache; /* measured text, kept across runs */
   layout_replaced_handler repl;
   int has_repl;
+  layout_top_fn top_fn;
+  void *top_ud;
+  top_rec *tops; /* of this run, in no order */
+  size_t ntops, cap_tops;
 
   ui_arena box_mem; /* the boxes: a flat array, boxes[0..nbox) */
   ui_arena mem;     /* everything else one run builds */
@@ -946,6 +959,12 @@ static const char *marker_text(layout_engine *e, const box *li, long ord,
     to_roman((unsigned)ord, type == STYLE_LIST_UPPER_ROMAN, buf);
     strcat(buf, ".");
     break;
+  case STYLE_LIST_CLOSED:
+    strcpy(buf, "\xE2\x96\xB8");
+    break;
+  case STYLE_LIST_OPEN:
+    strcpy(buf, "\xE2\x96\xBE");
+    break;
   default:
     strcpy(buf, "\xE2\x80\xA2");
     break;
@@ -967,24 +986,25 @@ static box *make_box(layout_engine *e, dom_node *el, const style_computed *cs,
 
 /* The box of ::before or ::after, with its text; anonymous, so what is
  * asked about it falls to the element. */
-static void build_pseudo(layout_engine *e, box *p, const dom_node *el,
+static box *build_pseudo(layout_engine *e, box *p, const dom_node *el,
                          box *anc, style_pseudo which) {
   const style_computed *cs = style_get_pseudo(e->styles, el, which);
   if (cs == NULL)
-    return;
+    return NULL;
   box *b = make_box(e, NULL, cs, anc);
   if (b == NULL)
-    return;
+    return NULL;
   if (cs->content[0] != '\0') {
     box *t = new_box(e, NULL, cs, K_TEXT);
     if (t == NULL)
-      return;
+      return NULL;
     t->text = cs->content;
     t->text_len = strlen(cs->content);
     append(b, t);
   }
   fixup(e, b);
   append(p, b);
+  return b;
 }
 
 static void build_children(layout_engine *e, box *p, dom_node *el,
@@ -994,6 +1014,16 @@ static void build_children(layout_engine *e, box *p, dom_node *el,
   e->ordinal = before_first(el);
   if (transformed(p))
     e->fixed_cb = p;
+  if (p->top && e->tops[e->ntops - 1].info.modal) {
+    box *fixed = e->fixed_cb;
+    size_t at = e->ntops - 1;
+    e->fixed_cb = NULL;
+    box *back = build_pseudo(e, p, el, NULL, STYLE_BACKDROP);
+    e->fixed_cb = fixed;
+    if (back != NULL)
+      back->top = 1;
+    e->tops[at].backdrop = back;
+  }
   build_pseudo(e, p, el, anc, STYLE_BEFORE);
   for (dom_node *c = dom_first_child(el); c != NULL && !e->nomem;
        c = dom_next_sibling(c)) {
@@ -1090,7 +1120,22 @@ static box *make_box(layout_engine *e, dom_node *el, const style_computed *cs,
     b->atomic = 0;
     if (b->kind == K_INLINE)
       b->kind = K_BLOCK;
-    b->cb = cs->position == STYLE_POSITION_FIXED ? e->fixed_cb : pos_anc;
+    layout_top info;
+    memset(&info, 0, sizeof info);
+    b->top = el != NULL && e->top_fn != NULL &&
+             e->top_fn(e->top_ud, el, &info);
+    if (b->top) {
+      if (!grow((void **)&e->tops, &e->cap_tops, e->ntops + 1,
+                sizeof *e->tops)) {
+        e->nomem = 1;
+        return NULL;
+      }
+      top_rec t = {info, b, NULL};
+      e->tops[e->ntops++] = t;
+    }
+    b->cb = b->top                                  ? NULL
+            : cs->position == STYLE_POSITION_FIXED ? e->fixed_cb
+                                                    : pos_anc;
     box **list = b->cb ? &b->cb->abs_list : &e->icb_abs;
     b->abs_next = *list;
     *list = b;
@@ -3723,6 +3768,8 @@ static void lay_out(layout_engine *e, box *b, float cbw, float cbh, float fw,
     float w;
     if (spec(b->cs->width, cbw, &v))
       w = to_border_w(b, v);
+    else if (b->cs->width.unit == STYLE_UNIT_FIT)
+      w = fit_width(e, b, cbw, cbw - b->m[L] - b->m[R]);
     else
       w = cbw - b->m[L] - b->m[R];
     w = clamp_w(b, w, cbw);
@@ -3868,15 +3915,27 @@ static void layout_abs(layout_engine *e, box *a) {
   float v = 0, fw, fh = -1;
   if (spec(a->cs->width, cbw, &v))
     fw = clamp_w(a, to_border_w(a, v), cbw);
-  else if (a->ins_def[L] && a->ins_def[R])
+  else if (a->ins_def[L] && a->ins_def[R] &&
+           a->cs->width.unit != STYLE_UNIT_FIT)
     fw = clamp_w(a, cbw - a->ins[L] - a->ins[R] - a->m[L] - a->m[R], cbw);
   else
     fw = fit_width(e, a, cbw,
                    cbw - (a->ins_def[L] ? a->ins[L] : 0) -
                        (a->ins_def[R] ? a->ins[R] : 0) - a->m[L] - a->m[R]);
-  if (!spec(a->cs->height, cbh, &v) && a->ins_def[T] && a->ins_def[B])
+  if (!spec(a->cs->height, cbh, &v) && a->ins_def[T] && a->ins_def[B] &&
+      a->cs->height.unit != STYLE_UNIT_FIT)
     fh = clamp_h(a, cbh - a->ins[T] - a->ins[B] - a->m[T] - a->m[B], cbh);
   lay_box(e, a, cbw, cbh, fw, fh);
+  /* between two insets, `auto` margins take what is left */
+  for (int i = 0; i < 2; ++i) {
+    int s = i ? T : L, n = i ? B : R;
+    if (!a->ins_def[s] || !a->ins_def[n] || !(a->mauto[s] || a->mauto[n]))
+      continue;
+    float left = (i ? cbh - a->h : cbw - a->w) - a->ins[s] - a->ins[n] -
+                 a->m[s] - a->m[n];
+    a->m[s] += !a->mauto[s] ? 0 : maxf(0, a->mauto[n] ? left / 2 : left);
+    a->m[n] += !a->mauto[n] ? 0 : maxf(0, a->mauto[s] ? left / 2 : left);
+  }
 }
 
 /* --- final positions, clips ---------------------------------------------- */
@@ -4076,11 +4135,12 @@ static void finalize(layout_engine *e, box *b, box *parent) {
     else if (spec(b->cs->inset[B], -1, &v))
       b->ay -= v;
   }
-  b->opacity = (parent ? parent->opacity : 1) * b->cs->opacity;
+  b->opacity = (parent && !b->top ? parent->opacity : 1) * b->cs->opacity;
   b->in_fixed =
-      (uint8_t)((parent && parent->in_fixed) ||
-                (b->cs->position == STYLE_POSITION_FIXED && b->cb == NULL));
-  b->space = parent ? parent->space : 0;
+      (uint8_t)((parent && parent->in_fixed && !b->top) ||
+                (b->cb == NULL && !b->with_anchor &&
+                 (b->top || b->cs->position == STYLE_POSITION_FIXED)));
+  b->space = parent && !b->top ? parent->space : 0;
   b->has_clip = around ? around->has_cclip : 0;
   if (b->has_clip)
     b->clip = around->cclip;
@@ -4100,7 +4160,7 @@ static void finalize(layout_engine *e, box *b, box *parent) {
     b->has_cclip = 1;
   }
   layout_rect all = {b->ax, b->ay, b->w, b->h};
-  if (!b->has_clip && b->kind != K_TEXT && !e->spaces[b->space].clipped) {
+  if (!b->has_clip && b->kind != K_TEXT && !b->top && !e->spaces[b->space].clipped) {
     layout_rect r = rect_between(e, all, b->space, 0);
     e->doc_w = maxf(e->doc_w, r.x + r.w);
     e->doc_h = maxf(e->doc_h, r.y + r.h);
@@ -4375,6 +4435,8 @@ static void collect_positioned(layout_engine *e, box *b, box ***out,
   for (box *c = b->first; c && !e->nomem; c = c->next) {
     if (c->kind == K_TEXT)
       continue;
+    if (c->top)
+      continue;
     if (stacked(c)) {
       if (!grow((void **)out, cap, *n + 1, sizeof **out)) {
         e->nomem = 1;
@@ -4485,6 +4547,100 @@ static void place_all(layout_engine *e) {
   if (!e->nomem)
     paint_context(e, r);
   paint_late(e, NULL, 0);
+  /* the top layer: few, so sorted by looking for the next */
+  for (int last = 0; !e->nomem;) {
+    const top_rec *next = NULL;
+    for (size_t i = 0; i < e->ntops; ++i)
+      if (e->tops[i].info.order > last &&
+          (next == NULL || e->tops[i].info.order < next->info.order))
+        next = &e->tops[i];
+    if (next == NULL)
+      break;
+    last = next->info.order;
+    if (next->backdrop != NULL)
+      paint_context(e, next->backdrop);
+    paint_context(e, next->b);
+    paint_late(e, NULL, 0);
+  }
+}
+
+/* One direction of position-area: the start of a box of `size` (margins
+ * m0, m1) beside [at, at + length). */
+static float area_start(int area, float at, float length, float size,
+                        float m0, float m1) {
+  switch (area) {
+  case STYLE_AREA_BEFORE: return at - size - m1;
+  case STYLE_AREA_AFTER: return at + length + m0;
+  case STYLE_AREA_SPAN_AFTER: return at + m0;
+  case STYLE_AREA_SPAN_BEFORE: return at + length - size - m1;
+  default: return at + (length - size) / 2;
+  }
+}
+
+/* The other side, if there is no room on this one; and within [0, end]. */
+static float area_fit(int area, float at, float length, float size, float m0,
+                      float m1, float lo, float end) {
+  static const int other[] = {
+      [STYLE_AREA_CENTER] = STYLE_AREA_CENTER,
+      [STYLE_AREA_BEFORE] = STYLE_AREA_AFTER,
+      [STYLE_AREA_AFTER] = STYLE_AREA_BEFORE,
+      [STYLE_AREA_SPAN_AFTER] = STYLE_AREA_SPAN_BEFORE,
+      [STYLE_AREA_SPAN_BEFORE] = STYLE_AREA_SPAN_AFTER};
+  float x = area_start(area, at, length, size, m0, m1);
+  if (x < lo || x + size > end) {
+    float y = area_start(other[area], at, length, size, m0, m1);
+    if (y >= lo && y + size <= end)
+      return y;
+  }
+  return maxf(lo, x + size > end ? end - size : x);
+}
+
+/* (the elements do not know their new boxes yet) */
+static const box *new_box_of(const layout_engine *e, const dom_node *el) {
+  for (size_t i = 0; el != NULL && i < e->nbox; ++i)
+    if (e->boxes[i].node == el && e->boxes[i].kind != K_TEXT)
+      return &e->boxes[i];
+  return NULL;
+}
+
+/* Puts the popovers that say where beside what opened them, which has been
+ * placed. Returns how many. */
+static int place_anchored(layout_engine *e) {
+  int n = 0;
+  for (size_t i = 0; i < e->ntops; ++i) {
+    const layout_top *t = &e->tops[i].info;
+    box *b = e->tops[i].b;
+    const box *a = new_box_of(e, t->anchor);
+    int area = b->cs->position_area;
+    if (area == 0 || a == NULL)
+      continue;
+    layout_rect own = {a->ax, a->ay, a->w, a->h};
+    layout_rect r = rect_between(e, own, a->space, 0);
+    float top = a->in_fixed ? 0 : t->scroll_y;
+    for (int k = 0; k < 4; ++k)
+      b->m[k] = b->mauto[k] ? 0 : b->m[k];
+    b->ins[L] = area_fit((area & 7) - 1, r.x, r.w, b->w, b->m[L], b->m[R], 0,
+                         e->vw) - b->m[L];
+    b->ins[T] = area_fit((area >> 3) - 1, r.y, r.h, b->h, b->m[T], b->m[B],
+                         top, top + e->vh) - b->m[T];
+    b->ins_def[L] = b->ins_def[T] = 1;
+    b->ins_def[R] = b->ins_def[B] = 0;
+    b->with_anchor = !a->in_fixed;
+    ++n;
+  }
+  return n;
+}
+
+static const box *box_of(const layout_engine *e, const dom_node *el);
+
+int layout_is_fixed(const layout_engine *e, const dom_node *el) {
+  const box *b = box_of(e, el);
+  return b != NULL && b->in_fixed;
+}
+
+void layout_set_top(layout_engine *e, layout_top_fn fn, void *ud) {
+  e->top_fn = fn;
+  e->top_ud = ud;
 }
 
 /* --- public API --------------------------------------------------------- */
@@ -4534,6 +4690,7 @@ void layout_destroy(layout_engine *e) {
   ui_mem_free(e->order);
   ui_mem_free(e->scrolls);
   ui_mem_free(e->late);
+  ui_mem_free(e->tops);
   ui_mem_free(e);
 }
 
@@ -4644,6 +4801,7 @@ layout_status layout_run(layout_engine *e, float vw, float vh, int force,
   e->nomem = 0;
   e->root = NULL;
   e->icb_abs = e->fixed_cb = NULL;
+  e->ntops = 0;
   e->depth = 0;
   e->nruns = e->nitems = 0;
   e->vw = vw;
@@ -4665,6 +4823,12 @@ layout_status layout_run(layout_engine *e, float vw, float vh, int force,
     for (box *a = e->icb_abs; a; a = a->abs_next)
       layout_abs(e, a);
     place_all(e);
+    if (e->ntops > 0 && place_anchored(e) > 0) {
+      e->doc_w = vw;
+      e->doc_h = 0;
+      e->cur_scroller = NULL;
+      place_all(e);
+    }
   }
   if (e->nomem) {
     e->nruns = e->nitems = 0;

@@ -12,6 +12,8 @@
 #include "ui_mem.h"
 #include "ui_internal.h"
 
+#include "layout_top.h"
+
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -31,6 +33,8 @@ typedef enum kind {
   C_CHECK,    /* checkbox */
   C_RADIO,    /* radio button */
   C_BUTTON,   /* input type=submit / button / reset / image */
+  C_RANGE,    /* input type=range (ui_pick.c) */
+  C_SELECT,   /* select (ui_pick.c) */
 } kind;
 
 typedef struct control {
@@ -38,7 +42,8 @@ typedef struct control {
   kind kind;
   textedit ed;
   char *at_focus; /* the value when it got focus: CHANGE if it differs */
-  char *value;    /* checkbox, radio: the value attribute */
+  char *value;    /* checkbox, radio: the value attribute; range, select:
+                     the value */
   float sx, sy;   /* scroll of the text inside the content box */
 } control;
 
@@ -62,7 +67,7 @@ static const char *attr(const dom_node *n, const char *name, char *buf,
   return buf;
 }
 
-static int attr_is(const dom_node *n, const char *name, const char *value) {
+int forms_attr_is(const dom_node *n, const char *name, const char *value) {
   size_t len = 0;
   const char *v = dom_attr(n, name, &len);
   if (v == NULL || len != strlen(value))
@@ -91,27 +96,31 @@ static kind kind_of(const dom_node *n) {
     return C_NONE;
   if (ui__tag_is(n, "textarea"))
     return C_AREA;
+  if (pick_is_select(n))
+    return C_SELECT;
   if (!ui__tag_is(n, "input"))
     return C_NONE;
-  if (attr_is(n, "type", "checkbox"))
+  if (pick_is_range(n))
+    return C_RANGE;
+  if (forms_attr_is(n, "type", "checkbox"))
     return C_CHECK;
-  if (attr_is(n, "type", "radio"))
+  if (forms_attr_is(n, "type", "radio"))
     return C_RADIO;
-  if (attr_is(n, "type", "submit") || attr_is(n, "type", "button") ||
-      attr_is(n, "type", "reset") || attr_is(n, "type", "image"))
+  if (forms_attr_is(n, "type", "submit") || forms_attr_is(n, "type", "button") ||
+      forms_attr_is(n, "type", "reset") || forms_attr_is(n, "type", "image"))
     return C_BUTTON;
-  if (attr_is(n, "type", "hidden"))
+  if (forms_attr_is(n, "type", "hidden"))
     return C_NONE;
   return C_TEXT; /* text, password, email, search... and unknown types */
 }
 
 static int is_text(kind k) { return k == C_TEXT || k == C_AREA; }
-static int disabled(const dom_node *n) { return ui__has_attr(n, "disabled"); }
+int forms_disabled(const dom_node *n) { return ui__has_attr(n, "disabled"); }
 static int editable(const dom_node *n) {
-  return !disabled(n) && !ui__has_attr(n, "readonly");
+  return !forms_disabled(n) && !ui__has_attr(n, "readonly");
 }
 static int masked(const control *c) {
-  return c->kind == C_TEXT && attr_is(c->el, "type", "password");
+  return c->kind == C_TEXT && forms_attr_is(c->el, "type", "password");
 }
 
 static dom_node *form_of(dom_node *n) {
@@ -123,9 +132,9 @@ static dom_node *form_of(dom_node *n) {
 
 static int is_submit(const dom_node *n) {
   if (ui__tag_is(n, "button"))
-    return !ui__has_attr(n, "type") || attr_is(n, "type", "submit");
+    return !ui__has_attr(n, "type") || forms_attr_is(n, "type", "submit");
   return kind_of(n) == C_BUTTON &&
-         (attr_is(n, "type", "submit") || attr_is(n, "type", "image"));
+         (forms_attr_is(n, "type", "submit") || forms_attr_is(n, "type", "image"));
 }
 
 int forms_is_button(const dom_node *n) {
@@ -191,6 +200,18 @@ static control *get(ui *u, dom_node *el) {
     c->value = v ? dup_n(v, len) : dup_n("on", 2);
     ok = c->value != NULL;
   }
+  if (k == C_RANGE) { /* in the middle without a value */
+    char text[32], buf[32];
+    const char *v = attr(el, "value", buf, sizeof buf);
+    const char *lo = attr(el, "min", text, sizeof text);
+    double min = lo ? strtod(lo, NULL) : 0;
+    const char *hi = attr(el, "max", text, sizeof text);
+    double max = hi ? strtod(hi, NULL) : 100;
+    snprintf(text, sizeof text, "%.10g",
+             v ? strtod(v, NULL) : max > min ? (min + max) / 2 : min);
+    c->value = ui_mem_strdup(text);
+    ok = c->value != NULL;
+  }
   if (!ok) {
     te_free(&c->ed);
     ui_mem_free(c->value);
@@ -209,6 +230,7 @@ static void drop(control *c) {
 void forms_forget(ui *u, const dom_node *el) {
   if (u->selecting == el)
     u->selecting = NULL;
+  pick_forget(u, el);
   control *c = find(u, el);
   if (c == NULL)
     return;
@@ -220,7 +242,7 @@ void forms_clear(ui *u) {
   for (size_t i = 0; i < u->ncontrols; ++i)
     drop(&u->controls[i]);
   u->ncontrols = 0;
-  u->selecting = NULL;
+  u->selecting = u->choosing = u->sliding = NULL;
 }
 
 void forms_free(ui *u) {
@@ -234,13 +256,7 @@ void forms_free(ui *u) {
 
 /* --- text metrics --------------------------------------------------------- */
 
-typedef struct metrics {
-  layout_text_measurer m;
-  const style_computed *cs;
-  float ascent, descent, lh;
-} metrics;
-
-static int metrics_of(const ui *u, const dom_node *el, metrics *out) {
+int forms_metrics_of(const ui *u, const dom_node *el, form_metrics *out) {
   out->cs = style_get(ui__styles(u), el);
   if (out->cs == NULL)
     return 0;
@@ -262,25 +278,25 @@ static int metrics_of(const ui *u, const dom_node *el, metrics *out) {
   return 1;
 }
 
-static float adv(const metrics *mt, const char *s, size_t len) {
+float forms_adv(const form_metrics *mt, const char *s, size_t len) {
   return len ? mt->m.advance(s, len, mt->cs, mt->m.userdata) : 0;
 }
 
 /* Width of the text between two positions, as drawn (bullets for a
  * password). */
-static float span(const control *c, const metrics *mt, size_t a, size_t b) {
+static float span(const control *c, const form_metrics *mt, size_t a, size_t b) {
   if (b <= a)
     return 0;
   if (!masked(c))
-    return adv(mt, c->ed.text + a, b - a);
+    return forms_adv(mt, c->ed.text + a, b - a);
   size_t n = 0;
   for (size_t i = a; i < b; ++i)
     n += ((unsigned char)c->ed.text[i] & 0xC0) != 0x80;
-  return (float)n * adv(mt, k_bullet, 3);
+  return (float)n * forms_adv(mt, k_bullet, 3);
 }
 
 /* Baseline below the top of a line box. */
-static float baseline_in_line(const metrics *mt) {
+float forms_baseline(const form_metrics *mt) {
   return (mt->lh - (mt->ascent + mt->descent)) / 2 + mt->ascent;
 }
 
@@ -291,7 +307,7 @@ static int is_space(char ch) { return ch == ' ' || ch == '\t'; }
 /* Lines of a textarea `width` wide: hard breaks at '\n', soft ones after
  * runs of spaces (or inside a word too long for a line). The caller
  * frees *out. Returns the count (at least 1); 0 when out of memory. */
-static size_t wrap(const control *c, const metrics *mt, float width,
+static size_t wrap(const control *c, const form_metrics *mt, float width,
                    line **out) {
   const char *t = c->ed.text;
   size_t len = c->ed.len, n = 0, cap = 8;
@@ -315,9 +331,9 @@ static size_t wrap(const control *c, const metrics *mt, float width,
         size_t e = b;
         while (e > ls0 && is_space(t[e - 1]))
           --e;
-        if (found && adv(mt, t + ls0, e - ls0) > width)
+        if (found && forms_adv(mt, t + ls0, e - ls0) > width)
           break;
-        if (!found && e > ls0 && adv(mt, t + ls0, e - ls0) > width) {
+        if (!found && e > ls0 && forms_adv(mt, t + ls0, e - ls0) > width) {
           /* the first word does not fit: fall through to a hard cut */
           break;
         }
@@ -330,7 +346,7 @@ static size_t wrap(const control *c, const metrics *mt, float width,
         size_t at = te_next(&c->ed, ls0);
         for (;;) {
           size_t next = te_next(&c->ed, at);
-          if (at >= pend || next > pend || adv(mt, t + ls0, next - ls0) > width)
+          if (at >= pend || next > pend || forms_adv(mt, t + ls0, next - ls0) > width)
             break;
           at = next;
         }
@@ -383,7 +399,7 @@ static size_t line_of(const line *ls, size_t n, size_t pos) {
 }
 
 /* The character boundary in [a, b] nearest to x px from a. */
-static size_t nearest(const control *c, const metrics *mt, size_t a,
+static size_t nearest(const control *c, const form_metrics *mt, size_t a,
                       size_t b, float x) {
   size_t best = a;
   float best_d = fabsf(x);
@@ -402,7 +418,7 @@ static size_t nearest(const control *c, const metrics *mt, size_t a,
 
 /* --- geometry -------------------------------------------------------------- */
 
-static int content_box(const ui *u, const dom_node *el, layout_rect *out) {
+int forms_content_box(const ui *u, const dom_node *el, layout_rect *out) {
   layout_box_info bi;
   if (!layout_box(ui__layout(u), el, &bi))
     return 0;
@@ -410,11 +426,17 @@ static int content_box(const ui *u, const dom_node *el, layout_rect *out) {
   return 1;
 }
 
+void forms_local(const ui *u, const dom_node *el, float *x, float *y) {
+  if (!layout_is_fixed(ui__layout(u), el))
+    *y += u->scroll_y;
+  layout_to_local(ui__layout(u), el, x, y);
+}
+
 /* Scrolls the text so the caret shows. */
 static void reveal(ui *u, control *c) {
   layout_rect r;
-  metrics mt;
-  if (!content_box(u, c->el, &r) || !metrics_of(u, c->el, &mt))
+  form_metrics mt;
+  if (!forms_content_box(u, c->el, &r) || !forms_metrics_of(u, c->el, &mt))
     return;
   if (c->kind == C_TEXT) {
     float x = span(c, &mt, 0, c->ed.caret);
@@ -450,11 +472,11 @@ static void reveal(ui *u, control *c) {
 /* The text position under the pointer (viewport CSS px). */
 static size_t position_at(ui *u, control *c, float vx, float vy) {
   layout_rect r;
-  metrics mt;
-  if (!content_box(u, c->el, &r) || !metrics_of(u, c->el, &mt))
+  form_metrics mt;
+  if (!forms_content_box(u, c->el, &r) || !forms_metrics_of(u, c->el, &mt))
     return c->ed.caret;
-  float x = vx, y = vy + u->scroll_y;
-  layout_to_local(ui__layout(u), c->el, &x, &y);
+  float x = vx, y = vy;
+  forms_local(u, c->el, &x, &y);
   x += c->sx - r.x;
   y += c->sy - r.y;
   if (c->kind == C_TEXT)
@@ -518,8 +540,11 @@ void forms_focus_came(ui *u, dom_node *to) {
 
 static void submit(ui *u, dom_node *from) {
   dom_node *form = form_of(from);
-  if (form != NULL)
-    ui__fire(u, UI_EV_SUBMIT, form);
+  frame f = {u->frames, &form, 1, NULL};
+  u->frames = &f;
+  if (form != NULL && ui__fire(u, UI_EV_SUBMIT, form) && form != NULL)
+    popup_submit(u, form);
+  u->frames = f.outer;
 }
 
 static void set_checked_attr(dom_node *el, int on) {
@@ -576,9 +601,9 @@ static dom_node *labelled(ui *u, dom_node *label) {
 int forms_activate(ui *u, dom_node *target) {
   for (dom_node *n = target; ui__is_element(n); n = dom_parent(n)) {
     kind k = kind_of(n);
-    if ((k == C_CHECK || k == C_RADIO) && !disabled(n))
+    if ((k == C_CHECK || k == C_RADIO) && !forms_disabled(n))
       return toggle(u, n);
-    if (is_submit(n) && !disabled(n)) {
+    if (is_submit(n) && !forms_disabled(n)) {
       submit(u, n);
       return 1;
     }
@@ -586,7 +611,7 @@ int forms_activate(ui *u, dom_node *target) {
       return 0;
     if (ui__tag_is(n, "label")) {
       dom_node *c = labelled(u, n);
-      if (c == NULL || disabled(c))
+      if (c == NULL || forms_disabled(c))
         return 0;
       frame f = {u->frames, &c, 1, NULL}; /* survives the handlers? */
       u->frames = &f;
@@ -601,6 +626,8 @@ int forms_activate(ui *u, dom_node *target) {
 }
 
 void forms_mouse_down(ui *u, dom_node *target, unsigned mods) {
+  if (pick_mouse_down(u, target))
+    return;
   control *c = target ? get(u, target) : NULL;
   if (c == NULL || !is_text(c->kind) || u->focused != target)
     return;
@@ -642,10 +669,10 @@ static char *clipboard_text(ui *u) {
 /* Up / Down in a textarea: the same x on the next line. */
 static void vertical(ui *u, control *c, int dir, int extend) {
   layout_rect r;
-  metrics mt;
+  form_metrics mt;
   line *ls = NULL;
   size_t n;
-  if (!content_box(u, c->el, &r) || !metrics_of(u, c->el, &mt) ||
+  if (!forms_content_box(u, c->el, &r) || !forms_metrics_of(u, c->el, &mt) ||
       (n = wrap(c, &mt, r.w, &ls)) == 0)
     return;
   size_t i = line_of(ls, n, c->ed.caret);
@@ -666,10 +693,10 @@ static void vertical(ui *u, control *c, int dir, int extend) {
 /* Home / End in a textarea: the visual line's start / end. */
 static void line_edge(ui *u, control *c, int end, int extend) {
   layout_rect r;
-  metrics mt;
+  form_metrics mt;
   line *ls = NULL;
   size_t n;
-  if (!content_box(u, c->el, &r) || !metrics_of(u, c->el, &mt) ||
+  if (!forms_content_box(u, c->el, &r) || !forms_metrics_of(u, c->el, &mt) ||
       (n = wrap(c, &mt, r.w, &ls)) == 0)
     return;
   size_t i = line_of(ls, n, c->ed.caret);
@@ -678,6 +705,8 @@ static void line_edge(ui *u, control *c, int end, int extend) {
 }
 
 int forms_key(ui *u, const plat_event *e) {
+  if (pick_key(u, e))
+    return 1;
   control *c = focused_text(u);
   if (c == NULL)
     return 0;
@@ -768,6 +797,8 @@ int forms_key(ui *u, const plat_event *e) {
 }
 
 void forms_text(ui *u, uint32_t cp, unsigned mods) {
+  if ((mods & PLAT_MOD_CTRL) == 0 && pick_text(u, cp))
+    return;
   control *c = focused_text(u);
   if (c == NULL || !editable(c->el) || cp < 0x20 || cp == 0x7F ||
       cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF))
@@ -805,10 +836,10 @@ int forms_wheel(ui *u, dom_node *target, float dy) {
   if (c == NULL || c->kind != C_AREA || dy == 0)
     return 0;
   layout_rect r;
-  metrics mt;
+  form_metrics mt;
   line *ls = NULL;
   size_t n;
-  if (!content_box(u, c->el, &r) || !metrics_of(u, c->el, &mt) ||
+  if (!forms_content_box(u, c->el, &r) || !forms_metrics_of(u, c->el, &mt) ||
       (n = wrap(c, &mt, r.w, &ls)) == 0)
     return 0;
   ui_mem_free(ls);
@@ -834,6 +865,8 @@ const char *ui_value(ui *u, dom_node *el) {
     return NULL;
   if (is_text(c->kind))
     return c->ed.text;
+  if (c->kind == C_SELECT)
+    return pick_value(el, &c->value);
   return c->value; /* NULL for buttons */
 }
 
@@ -841,6 +874,18 @@ ui_status ui_set_value(ui *u, dom_node *el, const char *utf8) {
   if (u == NULL || el == NULL || utf8 == NULL)
     return UI_ERR_INVALID_ARG;
   control *c = get(u, el);
+  if (c != NULL && c->kind == C_SELECT)
+    return pick_set_value(u, el, utf8) ? UI_OK : UI_ERR_INVALID_ARG;
+  if (c != NULL && c->kind == C_RANGE) {
+    if (u->sliding == el || strcmp(c->value, utf8) == 0)
+      return UI_OK; /* the hand on it knows better */
+    char *copy = ui_mem_strdup(utf8);
+    if (copy == NULL)
+      return UI_ERR_NOMEM;
+    ui_mem_free(c->value);
+    c->value = copy;
+    return UI_OK;
+  }
   if (c == NULL || !is_text(c->kind))
     return UI_ERR_INVALID_ARG;
   if (!te_set(&c->ed, utf8, strlen(utf8)))
@@ -879,9 +924,9 @@ static const char *button_label(const dom_node *el, char *buf, size_t size) {
   const char *v = attr(el, "value", buf, size);
   if (v != NULL)
     return v;
-  if (attr_is(el, "type", "submit"))
+  if (forms_attr_is(el, "type", "submit"))
     return "Submit";
-  if (attr_is(el, "type", "reset"))
+  if (forms_attr_is(el, "type", "reset"))
     return "Reset";
   return "";
 }
@@ -889,9 +934,11 @@ static const char *button_label(const dom_node *el, char *buf, size_t size) {
 static int size_cb(void *ud, const dom_node *el, float *w, float *h) {
   ui *u = ud;
   kind k = kind_of(el);
-  metrics mt;
-  if (k != C_NONE && metrics_of(u, el, &mt)) {
-    float zero = adv(&mt, "0", 1);
+  form_metrics mt;
+  if (k == C_RANGE || k == C_SELECT)
+    return pick_size(u, el, w, h);
+  if (k != C_NONE && forms_metrics_of(u, el, &mt)) {
+    float zero = forms_adv(&mt, "0", 1);
     switch (k) {
     case C_TEXT:
       *w = (float)positive_attr(el, "size", DEFAULT_SIZE) * zero;
@@ -908,7 +955,7 @@ static int size_cb(void *ud, const dom_node *el, float *w, float *h) {
     case C_BUTTON: {
       char buf[256];
       const char *label = button_label(el, buf, sizeof buf);
-      *w = adv(&mt, label, strlen(label));
+      *w = forms_adv(&mt, label, strlen(label));
       *h = mt.lh;
       return LAYOUT_REPLACED_NO_RATIO;
     }
@@ -929,18 +976,18 @@ static int size_cb(void *ud, const dom_node *el, float *w, float *h) {
 
 /* --- painting ---------------------------------------------------------------- */
 
-static dl_color fade(style_color c, float opacity) {
+dl_color forms_fade(style_color c, float opacity) {
   float a = c.a * opacity + 0.5f;
   dl_color d = {c.r, c.g, c.b, (uint8_t)(a > 255 ? 255 : a)};
   return d;
 }
 
-static dl_color rgba(uint8_t r, uint8_t g, uint8_t b, float a) {
+dl_color forms_rgba(uint8_t r, uint8_t g, uint8_t b, float a) {
   dl_color d = {r, g, b, (uint8_t)(a * 255 + 0.5f)};
   return d;
 }
 
-static void text_run(ui *u, dl_list *list, const metrics *mt, const char *s,
+void forms_run(ui *u, dl_list *list, const form_metrics *mt, const char *s,
                      size_t len, float x, float baseline, dl_color color) {
   if (u->paint_text == NULL || len == 0 || color.a == 0)
     return;
@@ -951,19 +998,24 @@ static void text_run(ui *u, dl_list *list, const metrics *mt, const char *s,
   run.len = len;
   run.x = x;
   run.baseline = baseline;
-  run.width = adv(mt, s, len) * u->scale;
+  run.width = forms_adv(mt, s, len) * u->scale;
   run.ascent = mt->ascent * u->scale;
   run.descent = mt->descent * u->scale;
   run.opacity = 1;
   u->paint_text(list, &run, color, u->paint_ud);
 }
 
+dl_color forms_accent(const style_computed *cs, float opacity) {
+  return cs->accent_color.a > 0 ? forms_fade(cs->accent_color, opacity)
+                                : forms_rgba(0x00, 0x75, 0xFF, opacity);
+}
+
 /* The text of [a, b) as drawn: itself, or a bullet per code point. */
 static void draw_span(ui *u, dl_list *list, const control *c,
-                      const metrics *mt, size_t a, size_t b, float x,
+                      const form_metrics *mt, size_t a, size_t b, float x,
                       float baseline, dl_color color) {
   if (!masked(c)) {
-    text_run(u, list, mt, c->ed.text + a, b - a, x, baseline, color);
+    forms_run(u, list, mt, c->ed.text + a, b - a, x, baseline, color);
     return;
   }
   size_t n = 0;
@@ -974,26 +1026,26 @@ static void draw_span(ui *u, dl_list *list, const control *c,
     return;
   for (size_t i = 0; i < n; ++i)
     memcpy(s + i * 3, k_bullet, 3);
-  text_run(u, list, mt, s, n * 3, x, baseline, color);
+  forms_run(u, list, mt, s, n * 3, x, baseline, color);
   ui_mem_free(s);
 }
 
 static void paint_text_field(ui *u, control *c, dl_list *list, dl_rect r,
                              dl_radii radii, float opacity) {
-  metrics mt;
-  if (!metrics_of(u, c->el, &mt))
+  form_metrics mt;
+  if (!forms_metrics_of(u, c->el, &mt))
     return;
   float s = u->scale;
-  int focused = u->focused == c->el && !disabled(c->el);
-  dl_color ink = fade(mt.cs->color, opacity);
-  dl_color sel = rgba(0x33, 0x90, 0xFF, 0.35f * opacity);
+  int focused = u->focused == c->el && !forms_disabled(c->el);
+  dl_color ink = forms_fade(mt.cs->color, opacity);
+  dl_color sel = forms_rgba(0x33, 0x90, 0xFF, 0.35f * opacity);
   size_t a = 0, b = 0;
   int has_sel = focused && te_selection(&c->ed, &a, &b);
   dl_push_clip(list, r, radii);
   if (c->kind == C_TEXT) {
     float top = (r.h / s - mt.lh) / 2;
     float x0 = r.x - c->sx * s;
-    float base = r.y + (top + baseline_in_line(&mt)) * s;
+    float base = r.y + (top + forms_baseline(&mt)) * s;
     if (has_sel) {
       float xa = span(c, &mt, 0, a), xb = span(c, &mt, 0, b);
       dl_fill_rect(list, dl_make_rect(x0 + xa * s, r.y + top * s,
@@ -1006,8 +1058,8 @@ static void paint_text_field(ui *u, control *c, dl_list *list, dl_rect r,
       char buf[256];
       const char *ph = attr(c->el, "placeholder", buf, sizeof buf);
       if (ph != NULL)
-        text_run(u, list, &mt, ph, strlen(ph), x0, base,
-                 rgba(0x75, 0x75, 0x75, opacity));
+        forms_run(u, list, &mt, ph, strlen(ph), x0, base,
+                 forms_rgba(0x75, 0x75, 0x75, opacity));
     }
     if (focused && !has_sel) {
       float xc = span(c, &mt, 0, c->ed.caret);
@@ -1018,7 +1070,7 @@ static void paint_text_field(ui *u, control *c, dl_list *list, dl_rect r,
   } else {
     line *ls = NULL;
     size_t n = wrap(c, &mt, r.w / s, &ls);
-    float bl = baseline_in_line(&mt);
+    float bl = forms_baseline(&mt);
     for (size_t i = 0; i < n; ++i) {
       float top = (float)i * mt.lh - c->sy;
       if ((top + mt.lh) * s < 0 || top * s > r.h)
@@ -1030,7 +1082,7 @@ static void paint_text_field(ui *u, control *c, dl_list *list, dl_rect r,
         float xa = span(c, &mt, ls[i].start, sa);
         float xb = sb > sa ? span(c, &mt, ls[i].start, sb) : xa;
         if (b > ls[i].end) /* the selection goes on: show the line end */
-          xb += adv(&mt, " ", 1);
+          xb += forms_adv(&mt, " ", 1);
         dl_fill_rect(list, dl_make_rect(r.x + xa * s, y, (xb - xa) * s,
                                         mt.lh * s),
                      sel);
@@ -1042,8 +1094,8 @@ static void paint_text_field(ui *u, control *c, dl_list *list, dl_rect r,
       char buf[256];
       const char *ph = attr(c->el, "placeholder", buf, sizeof buf);
       if (ph != NULL)
-        text_run(u, list, &mt, ph, strlen(ph), r.x, r.y + bl * s,
-                 rgba(0x75, 0x75, 0x75, opacity));
+        forms_run(u, list, &mt, ph, strlen(ph), r.x, r.y + bl * s,
+                 forms_rgba(0x75, 0x75, 0x75, opacity));
     }
     if (focused && !has_sel && n > 0) {
       size_t i = line_of(ls, n, c->ed.caret);
@@ -1063,14 +1115,13 @@ static void paint_check(const ui *u, const dom_node *el, kind k,
                         dl_list *list, dl_rect r, float opacity) {
   float s = r.w / CHECK_SIZE;
   int on = ui__has_attr(el, "checked");
-  int off = disabled(el);
-  dl_color edge = off ? rgba(0xA0, 0xA0, 0xA0, opacity)
-                      : rgba(0x76, 0x76, 0x76, opacity);
-  dl_color accent = off ? rgba(0xA0, 0xA0, 0xA0, opacity)
-                        : rgba(0x00, 0x75, 0xFF, opacity);
-  dl_color white = rgba(0xFF, 0xFF, 0xFF, opacity);
+  int off = forms_disabled(el);
+  dl_color edge = off ? forms_rgba(0xA0, 0xA0, 0xA0, opacity)
+                      : forms_rgba(0x76, 0x76, 0x76, opacity);
+  dl_color accent = off ? forms_rgba(0xA0, 0xA0, 0xA0, opacity)
+                        : forms_accent(style_get(ui__styles(u), el), opacity);
+  dl_color white = forms_rgba(0xFF, 0xFF, 0xFF, opacity);
   dl_radii round = dl_uniform_radii(k == C_RADIO ? r.w / 2 : 2 * s);
-  (void)u;
   if (k == C_CHECK && on) {
     dl_fill_rounded_rect(list, r, round, accent);
     /* the tick: small squares along two strokes */
@@ -1103,16 +1154,16 @@ static void paint_check(const ui *u, const dom_node *el, kind k,
 
 static void paint_button(ui *u, const dom_node *el, dl_list *list, dl_rect r,
                          float opacity) {
-  metrics mt;
-  if (!metrics_of(u, el, &mt))
+  form_metrics mt;
+  if (!forms_metrics_of(u, el, &mt))
     return;
   char buf[256];
   const char *label = button_label(el, buf, sizeof buf);
   float s = u->scale;
-  float w = adv(&mt, label, strlen(label)) * s;
+  float w = forms_adv(&mt, label, strlen(label)) * s;
   float top = (r.h / s - mt.lh) / 2;
-  text_run(u, list, &mt, label, strlen(label), r.x + (r.w - w) / 2,
-           r.y + (top + baseline_in_line(&mt)) * s, fade(mt.cs->color, opacity));
+  forms_run(u, list, &mt, label, strlen(label), r.x + (r.w - w) / 2,
+           r.y + (top + forms_baseline(&mt)) * s, forms_fade(mt.cs->color, opacity));
 }
 
 static void paint_cb(void *ud, const dom_node *el, dl_list *list, dl_rect r,
@@ -1130,6 +1181,10 @@ static void paint_cb(void *ud, const dom_node *el, dl_list *list, dl_rect r,
   case C_CHECK:
   case C_RADIO:
     paint_check(u, el, k, list, r, opacity);
+    return;
+  case C_RANGE:
+  case C_SELECT:
+    pick_paint(u, el, list, r, opacity);
     return;
   case C_BUTTON:
     paint_button(u, el, list, r, opacity);

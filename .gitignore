@@ -4,3 +4,6 @@ compile_commands.json
 
 # Downloaded third-party archives (verified by SHA-256, shared by presets)
 .deps/
+
+# Programs made by htmlui build
+dist/

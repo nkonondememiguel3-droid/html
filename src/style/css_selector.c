@@ -208,6 +208,9 @@ static const pseudo_info k_pseudos[] = {
     {"visited", CSS_PC_VISITED, 0},
     {"root", CSS_PC_ROOT, 0},
     {"empty", CSS_PC_EMPTY, 0},
+    {"popover-open", CSS_PC_POPOVER_OPEN, 0},
+    {"modal", CSS_PC_MODAL, 0},
+    {"open", CSS_PC_OPEN, 0},
     {"first-child", CSS_PC_FIRST_CHILD, 0},
     {"last-child", CSS_PC_LAST_CHILD, 0},
     {"only-child", CSS_PC_ONLY_CHILD, 0},
@@ -247,11 +250,14 @@ static int parse_pseudo(sel_parser *p, css_simple *s) {
   /* ::before, or :before as it was once written. It ends the selector and
    * leaves no simple selector behind. */
   if (t->type == CSS_TOK_IDENT && (css_str_ieq(t->str, t->len, "before") ||
-                                   css_str_ieq(t->str, t->len, "after"))) {
+                                   css_str_ieq(t->str, t->len, "after") ||
+                                   (two && css_str_ieq(t->str, t->len,
+                                                       "backdrop")))) {
     if (p->depth > 0)
       return fail(p, CSS_SEL_INVALID); /* :not(::before) */
-    p->element = css_str_ieq(t->str, t->len, "after") ? STYLE_AFTER + 1
-                                                      : STYLE_BEFORE + 1;
+    p->element = css_str_ieq(t->str, t->len, "after")      ? STYLE_AFTER + 1
+                 : css_str_ieq(t->str, t->len, "backdrop") ? STYLE_BACKDROP + 1
+                                                           : STYLE_BEFORE + 1;
     ++p->t;
     return 1;
   }
@@ -836,6 +842,11 @@ static unsigned state_of(const dom_node *el, const css_match_ctx *ctx) {
                                            : 0;
 }
 
+static int has_attr(const dom_node *el, const char *name) {
+  size_t len;
+  return dom_attr(el, name, &len) != NULL;
+}
+
 static int pseudo_matches(const css_simple *s, const dom_node *el,
                           const css_match_ctx *ctx) {
   switch ((css_pseudo)s->pseudo) {
@@ -876,6 +887,12 @@ static int pseudo_matches(const css_simple *s, const dom_node *el,
     return dom_type(dom_parent(el)) == DOM_NODE_DOCUMENT;
   case CSS_PC_EMPTY:
     return is_empty_el(el);
+  case CSS_PC_POPOVER_OPEN: /* (set by src/ui/ui_popup.c) */
+    return has_attr(el, "data-ui-shown");
+  case CSS_PC_MODAL:
+    return has_attr(el, "data-ui-modal");
+  case CSS_PC_OPEN:
+    return has_attr(el, "open");
   case CSS_PC_FIRST_CHILD:
     return prev_el(el) == NULL;
   case CSS_PC_LAST_CHILD:

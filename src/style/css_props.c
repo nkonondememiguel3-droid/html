@@ -737,6 +737,8 @@ static const kwmap k_list_type[] = {
     {"upper-latin", STYLE_LIST_UPPER_ALPHA},
     {"lower-roman", STYLE_LIST_LOWER_ROMAN},
     {"upper-roman", STYLE_LIST_UPPER_ROMAN},
+    {"disclosure-closed", STYLE_LIST_CLOSED},
+    {"disclosure-open", STYLE_LIST_OPEN},
     {"none", STYLE_LIST_NONE},
     {NULL, 0}};
 static const kwmap k_list_position[] = {{"outside", STYLE_LIST_OUTSIDE},
@@ -777,6 +779,7 @@ typedef enum {
   K_LINE_HEIGHT,
   K_LETTER_SPACING,
   K_TEXT_DECORATION,
+  K_AREA,
   K_GRID,  /* css_grid.c */
   K_EFFECT /* css_effects.c */
 } prop_kind;
@@ -890,6 +893,8 @@ static const prop_info k_props[CSS_PROP_COUNT] = {
     [CSS_PROP_BACKGROUND_COLOR] = {"background-color", K_COLOR, 0, NULL},
     [CSS_PROP_OPACITY] = {"opacity", K_OPACITY, 0, NULL},
     [CSS_PROP_CURSOR] = {"cursor", K_KEYWORD, 1, k_cursor},
+    [CSS_PROP_POSITION_AREA] = {"position-area", K_AREA, 0, NULL},
+    [CSS_PROP_ACCENT_COLOR] = {"accent-color", K_COLOR, 1, NULL},
     [CSS_PROP_OBJECT_FIT] = {"object-fit", K_KEYWORD, 0, k_object_fit},
     [CSS_PROP_FONT_FAMILY] = {"font-family", K_FONT_FAMILY, 1, NULL},
     [CSS_PROP_FONT_SIZE] = {"font-size", K_FONT_SIZE, 1, NULL},
@@ -992,6 +997,7 @@ css_value css_prop_initial(css_prop prop) {
     return num(1);
   case CSS_PROP_COLOR:
     return color(0x000000FF);
+  case CSS_PROP_ACCENT_COLOR:
   case CSS_PROP_BACKGROUND_COLOR:
     return color(0);
   case CSS_PROP_FONT_FAMILY: {
@@ -1010,6 +1016,7 @@ css_value css_prop_initial(css_prop prop) {
   switch (k_props[prop].kind) {
   case K_KEYWORD:
   case K_TEXT_DECORATION:
+  case K_AREA:
     return kw(0);
   default:
     return px(0);
@@ -1115,6 +1122,41 @@ static int parse_font_weight(const comp *c, css_value *v) {
   return 1;
 }
 
+/* position-area: "bottom", "bottom span-right", "right span-bottom"... */
+static int parse_area(const comp *c, size_t n, css_value *v) {
+  static const kwmap across[] = {{"left", STYLE_AREA_BEFORE},
+                                 {"right", STYLE_AREA_AFTER},
+                                 {"span-left", STYLE_AREA_SPAN_BEFORE},
+                                 {"span-right", STYLE_AREA_SPAN_AFTER},
+                                 {NULL, 0}};
+  static const kwmap down[] = {{"top", STYLE_AREA_BEFORE},
+                               {"bottom", STYLE_AREA_AFTER},
+                               {"span-top", STYLE_AREA_SPAN_BEFORE},
+                               {"span-bottom", STYLE_AREA_SPAN_AFTER},
+                               {NULL, 0}};
+  int x = -1, y = -1;
+  uint16_t id;
+  if (n == 1 && comp_is_ident(c, "none")) {
+    *v = kw(0);
+    return 1;
+  }
+  if (n > 2)
+    return 0;
+  for (size_t i = 0; i < n; ++i) {
+    if (x < 0 && lookup_kw(&c[i], across, &id))
+      x = id;
+    else if (y < 0 && lookup_kw(&c[i], down, &id))
+      y = id;
+    else if (!comp_is_ident(&c[i], "center") &&
+             !comp_is_ident(&c[i], "span-all"))
+      return 0;
+  }
+  int area = (x < 0 ? STYLE_AREA_CENTER : x) + 1 +
+             (((y < 0 ? STYLE_AREA_CENTER : y) + 1) << 3);
+  *v = kw((uint16_t)area);
+  return 1;
+}
+
 static int parse_line_height(const comp *c, css_value *v) {
   if (comp_is_ident(c, "normal")) {
     *v = kw(CSS_KW_NORMAL);
@@ -1213,6 +1255,8 @@ static pv parse_kind(css_prop prop, const comp *c, size_t n, css_value *v,
     return parse_font_family(c, n, v, arena, nomem);
   if (info->kind == K_TEXT_DECORATION)
     return parse_text_decoration(c, n, v, 0) ? PV_OK : PV_INVALID;
+  if (info->kind == K_AREA)
+    return parse_area(c, n, v) ? PV_OK : PV_INVALID;
   if (info->kind == K_RADIUS && n == 2)
     return parse_radius(c, c + 1, v, arena, nomem);
   if (n != 1)
@@ -1226,6 +1270,10 @@ static pv parse_kind(css_prop prop, const comp *c, size_t n, css_value *v,
     return PV_OK;
   case K_SIZE:
   case K_MIN_SIZE:
+    if (info->kind == K_SIZE && comp_is_ident(c, "fit-content")) {
+      *v = kw(CSS_KW_FIT);
+      return PV_OK;
+    }
     if (comp_is_ident(c, "auto")) {
       *v = kw(CSS_KW_AUTO);
       return PV_OK;
@@ -1312,6 +1360,7 @@ static pv parse_kind(css_prop prop, const comp *c, size_t n, css_value *v,
     return parse_length(c, LEN_NEGATIVE, v) ? PV_OK : PV_INVALID;
   case K_FONT_FAMILY:
   case K_TEXT_DECORATION:
+  case K_AREA:
   case K_GRID:
   case K_EFFECT:
     break;

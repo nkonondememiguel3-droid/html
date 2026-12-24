@@ -1,5 +1,5 @@
-# Every folder under examples/ that has a main.c becomes the target
-# example_<folder>. A folder may provide its own CMakeLists.txt instead.
+# Every folder under examples/ that has a main.c, or an app.c (written with
+# html.h), becomes the target example_<folder>. A folder may provide its own CMakeLists.txt instead.
 # Folders without either are skipped. scripts/run-example.ps1 (.sh on Linux)
 # builds and launches them by name.
 
@@ -12,6 +12,11 @@ foreach(name IN LISTS example_dirs)
   endif()
   if(EXISTS ${dir}/CMakeLists.txt)
     add_subdirectory(${name})
+  elseif(EXISTS ${dir}/app.c)
+    html_add_app(example_${name} ${dir}/app.c)
+    set_target_properties(example_${name} PROPERTIES
+      OUTPUT_NAME ${name}
+      VS_DEBUGGER_WORKING_DIRECTORY ${dir})
   elseif(EXISTS ${dir}/main.c)
     set(target example_${name})
     add_executable(${target} ${dir}/main.c)

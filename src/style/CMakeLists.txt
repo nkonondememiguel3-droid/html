@@ -12,6 +12,10 @@ add_library(ui_style STATIC
   style.c
   style_ua.c)
 ui_target_defaults(ui_style)
+if(NOT MSVC) # the built-in stylesheet is one long string
+  set_source_files_properties(style_ua.c PROPERTIES
+    COMPILE_OPTIONS -Wno-overlength-strings)
+endif()
 target_include_directories(ui_style PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(ui_style PUBLIC ui_dom PRIVATE ui_dom_internal)
 

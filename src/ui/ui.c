@@ -111,8 +111,11 @@ static void on_release(dom_node *el, void *ud) {
   forget(&u->focused, el);
   forget(&u->media_drag, el);
   forms_forget(u, el);
+  popup_forget(u, el);
   if (u->media != NULL)
     u->media->forget(u->media_ud, el);
+  if (u->ops != NULL)
+    u->ops->forget(u->ops_ud, el);
   for (frame *f = u->frames; f != NULL; f = f->outer) {
     for (size_t i = 0; i < f->len; ++i)
       forget(&f->nodes[i], el);
@@ -156,11 +159,17 @@ static int dispatch(ui *u, ui_event *ev) {
       u->handlers_ran = 1;
       u->h[k].fn(u, ev, u->h[k].ud);
     }
+    if (u->ops != NULL && path.n[i] != NULL) {
+      ev->current = path.n[i];
+      u->ops->event(u->ops_ud, ev, path.n[i]);
+    }
   }
   ev->current = NULL;
   --u->dispatching;
   u->frames = f.outer;
   ui_mem_free(path.n);
+  if (u->dispatching == 0 && u->ops != NULL)
+    u->ops->settle(u->ops_ud);
   return 1;
 }
 
@@ -195,9 +204,19 @@ static void click_with(ui *u, dom_node *target, const plat_event *e) {
   dispatch(u, &ev); /* clears ev.target if a handler frees it */
   if (ev.default_prevented || ev.target == NULL)
     return;
-  if (!forms_activate(u, ev.target) && e != NULL &&
+  if (!popup_activate(u, ev.target) && !forms_activate(u, ev.target) && e != NULL &&
       ui__has_controls(ev.target) && u->media != NULL)
     u->media->click(u->media_ud, ev.target);
+}
+
+void ui__set_ops(ui *u, const page_ops *ops, void *ud) {
+  u->ops = ops;
+  u->ops_ud = ud;
+}
+
+int ui__reachable(const ui *u, const dom_node *el) {
+  const dom_node *modal = popup_modal(u);
+  return modal == NULL || popup_inside(el, modal);
 }
 
 void ui__click(ui *u, dom_node *target) { click_with(u, target, NULL); }
@@ -348,7 +367,7 @@ static int focus_index(const ui *u, const dom_node *n) {
   if (tabindex_of(n, &ti))
     return ti;
   if ((tag_is(n, "button") || tag_is(n, "input") || tag_is(n, "select") ||
-       tag_is(n, "textarea")) &&
+       tag_is(n, "textarea") || tag_is(n, "summary")) &&
       !has_attr(n, "disabled"))
     return 0;
   if ((tag_is(n, "a") && has_attr(n, "href")) || ui__has_controls(n))
@@ -415,7 +434,7 @@ static void tab(ui *u, int backwards) {
     if (el == u->focused)
       focus_order = order;
     int ti = focus_index(u, el);
-    if (ti < 0)
+    if (ti < 0 || !ui__reachable(u, el))
       continue;
     if (!grow((void **)&stops, &cap, n + 1, sizeof *stops)) {
       ui_mem_free(stops);
@@ -535,7 +554,7 @@ static dom_node *key_target(const ui *u) {
 }
 
 static int is_button(const dom_node *n) {
-  if (tag_is(n, "button") || forms_is_button(n))
+  if (tag_is(n, "button") || forms_is_button(n) || tag_is(n, "summary"))
     return 1;
   size_t len = 0;
   const char *role = dom_attr(n, "role", &len);
@@ -552,6 +571,15 @@ static void mouse_down(ui *u, const plat_event *e) {
   if (target == NULL)
     return;
   u->last_down = target;
+  if (e->button == PLAT_BUTTON_LEFT) {
+    dom_node *was = target;
+    frame gone = {u->frames, &was, 1, NULL};
+    u->frames = &gone;
+    popup_mouse_down(u, target);
+    u->frames = gone.outer;
+    if ((target = was) == NULL)
+      return;
+  }
   if (e->button == PLAT_BUTTON_LEFT) {
     for (size_t i = 0; i < u->active.len; ++i)
       if (u->active.n[i] != NULL)
@@ -606,6 +634,7 @@ static void mouse_up(ui *u, const plat_event *e) {
   if (e->button != PLAT_BUTTON_LEFT)
     return;
   u->selecting = NULL;
+  pick_mouse_up(u);
   dom_node *pressed = u->pressed;
   u->pressed = NULL;
   dom_node *c = pressed && target ? common_ancestor(pressed, target) : NULL;
@@ -641,7 +670,8 @@ static void key_down(ui *u, const plat_event *e) {
   ev.mods = e->mods;
   ev.repeat = e->repeat;
   dispatch(u, &ev);
-  if (ev.default_prevented || forms_key(u, e))
+  if (ev.default_prevented || (e->key == PLAT_KEY_ESCAPE && popup_escape(u)) ||
+      (u->ops != NULL && u->ops->key(u->ops_ud, e)) || forms_key(u, e))
     return;
   if (u->focused != NULL && ui__has_controls(u->focused) && u->media != NULL &&
       u->media->key(u->media_ud, u->focused, e))
@@ -700,11 +730,20 @@ int ui_handle(ui *u, const plat_event *e) {
   int changed = 0;
   float sy = u->scroll_y;
   fresh_layout(u);
+  if (u->choosing != NULL) {
+    if (e->type == PLAT_EV_MOUSE_MOVE || e->type == PLAT_EV_MOUSE_DOWN ||
+        e->type == PLAT_EV_MOUSE_UP || e->type == PLAT_EV_WHEEL)
+      set_pointer(u, e);
+    if (pick_list_event(u, e))
+      return 1;
+  }
   switch (e->type) {
   case PLAT_EV_MOUSE_MOVE: {
     set_pointer(u, e);
     u->mouse_in = 1;
     changed = update_hover(u);
+    if (changed)
+      popup_hover(u, hit(u, u->mx, u->my));
     dom_node *target = hit(u, u->mx, u->my);
     if (target != NULL) {
       ui_event ev = make_event(u, UI_EV_MOUSE_MOVE, target);
@@ -717,6 +756,8 @@ int ui_handle(ui *u, const plat_event *e) {
       u->media->mouse_drag(u->media_ud, u->media_drag, x, y);
       changed = 1;
     }
+    if (pick_mouse_drag(u))
+      changed = 1;
     if (u->selecting != NULL && u->pressed != NULL) {
       forms_mouse_drag(u);
       changed = 1;
@@ -760,7 +801,8 @@ int ui_handle(ui *u, const plat_event *e) {
     ev.codepoint = e->codepoint;
     ev.mods = e->mods;
     dispatch(u, &ev);
-    if (!ev.default_prevented)
+    if (!ev.default_prevented &&
+        !(u->ops != NULL && u->ops->key(u->ops_ud, e)))
       forms_text(u, e->codepoint, e->mods);
     changed = 1;
     break;
@@ -782,6 +824,8 @@ static void on_reload(page *p, void *ud) {
   u->hover.len = u->active.len = 0;
   u->pressed = u->last_down = NULL;
   forms_clear(u);
+  popup_clear(u);
+  popup_attach(u);
   u->media_drag = NULL;
   if (u->media != NULL)
     u->media->clear(u->media_ud);
@@ -792,6 +836,8 @@ static void on_reload(page *p, void *ud) {
     if (is_element(n))
       set_bits(u, n, STYLE_STATE_HOVER | STYLE_STATE_ACTIVE, 0);
   u->focused = style_focused(s);
+  if (u->ops != NULL)
+    u->ops->reload(u->ops_ud);
   if (u->user_reload != NULL)
     u->user_reload(p, u->user_reload_ud);
 }
@@ -836,6 +882,7 @@ ui_status ui_create(const char *html_path, const page_options *options,
                                 : UI_ERR_INVALID_ARG;
   }
   style_set_release_listener(page_styles(u->page), on_release, u);
+  popup_attach(u);
   *out = u;
   return UI_OK;
 }
@@ -846,6 +893,7 @@ void ui_destroy(ui *u) {
   style_set_release_listener(page_styles(u->page), NULL, NULL);
   page_close(u->page);
   forms_free(u);
+  popup_free(u);
   for (size_t i = 0; i < u->nh; ++i)
     style_selector_free(u->h[i].sel);
   ui_mem_free(u->h);
@@ -936,6 +984,8 @@ ui_status ui_paint(ui *u, dl_list *list, layout_text_paint_fn paint_text,
   u->paint_ud = userdata;
   layout_status ls = layout_paint(lay(u), list, u->scroll_y, u->scale,
                                   paint_text, userdata);
+  if (u->choosing != NULL)
+    pick_list_paint(u, list);
   u->paint_text = NULL;
   u->paint_ud = NULL;
   return ls == LAYOUT_OK ? UI_OK

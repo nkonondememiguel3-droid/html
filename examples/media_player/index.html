@@ -2,107 +2,139 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <title>Reel</title>
+  <title data-text="player.title">Reel</title>
+  <meta name="window" content="width=860, height=560">
   <link rel="icon" href="icons/logo.png">
   <link rel="stylesheet" href="app.css">
 </head>
-<body>
-  <nav id="menubar">
-    <div class="menu">
-      <button>Media</button>
-      <div class="drop">
-        <button data-do="open">Open files…<i>Ctrl+O</i></button>
-        <button data-do="clear">Clear the playlist</button>
-        <hr>
-        <button data-do="quit">Quit<i>Ctrl+Q</i></button>
-      </div>
+<body data-class="player.playing, video: player.has_video, loaded: player.ready,
+                  muted, listing, crop, full: window.fullscreen, window.idle">
+  <nav id="menubar" role="menubar">
+    <button popovertarget="media-menu">Media</button>
+    <button popovertarget="playback-menu">Playback</button>
+    <button popovertarget="audio-menu">Audio</button>
+    <button popovertarget="video-menu">Video</button>
+    <button popovertarget="view-menu">View</button>
+
+    <div id="media-menu" role="menu" popover>
+      <button data-do="open" data-key="Ctrl+O">Open files…<i>Ctrl+O</i></button>
+      <button data-do="clear">Clear the playlist</button>
+      <hr>
+      <button data-do="window.close" data-key="Ctrl+Q">Quit<i>Ctrl+Q</i></button>
     </div>
-    <div class="menu">
-      <button>Playback</button>
-      <div class="drop">
-        <button data-do="play">Play / Pause<i>Space</i></button>
-        <button data-do="stop">Stop<i>S</i></button>
-        <button data-do="prev">Previous<i>P</i></button>
-        <button data-do="next">Next<i>N</i></button>
-        <hr>
-        <button data-do="back">Jump back 10 seconds<i>Alt+Left</i></button>
-        <button data-do="forward">Jump forward 10 seconds<i>Alt+Right</i></button>
-        <hr>
-        <button data-do="faster">Faster<i>+</i></button>
-        <button data-do="slower">Slower<i>-</i></button>
-        <button data-do="normal">Normal speed<i>=</i></button>
-        <hr>
-        <button data-do="loop">Loop: all, one, off<i>L</i></button>
-        <button data-do="random">Random<i>R</i></button>
-      </div>
+    <div id="playback-menu" role="menu" popover>
+      <button data-do="play" data-key="Space">Play / Pause<i>Space</i></button>
+      <button data-do="stop" data-key="S">Stop<i>S</i></button>
+      <button data-do="step -1" data-key="P">Previous<i>P</i></button>
+      <button data-do="step 1" data-key="N">Next<i>N</i></button>
+      <hr>
+      <button data-do="jump -10" data-key="Left, Alt+Left">Jump back 10 seconds<i>Left</i></button>
+      <button data-do="jump 10" data-key="Right, Alt+Right">Jump forward 10 seconds<i>Right</i></button>
+      <hr>
+      <button data-do="speed 1" data-key="+, ]">Faster<i>+</i></button>
+      <button data-do="speed -1" data-key="-, [">Slower<i>-</i></button>
+      <button data-do="speed 0" data-key="=">Normal speed<i>=</i></button>
+      <hr>
+      <button data-do="loop" data-key="L">Loop: all, one, off<i>L</i></button>
+      <button data-do="random" data-key="R">Random<i>R</i></button>
     </div>
-    <div class="menu">
-      <button>Audio</button>
-      <div class="drop">
-        <button data-do="louder">Increase volume<i>Ctrl+Up</i></button>
-        <button data-do="quieter">Decrease volume<i>Ctrl+Down</i></button>
-        <button data-do="mute">Mute<i>M</i></button>
-      </div>
+    <div id="audio-menu" role="menu" popover>
+      <button data-do="louder 5" data-key="Ctrl+Up">Increase volume<i>Ctrl+Up</i></button>
+      <button data-do="louder -5" data-key="Ctrl+Down">Decrease volume<i>Ctrl+Down</i></button>
+      <button data-do="mute" data-key="M">Mute<i>M</i></button>
     </div>
-    <div class="menu">
-      <button>Video</button>
-      <div class="drop">
-        <button data-do="full">Full screen<i>F</i></button>
-        <button data-do="crop">Crop to fill the window<i>C</i></button>
-      </div>
+    <div id="video-menu" role="menu" popover>
+      <button data-do="window.fullscreen" data-key="F, F11">Full screen<i>F</i></button>
+      <button data-toggle="crop" data-key="C">Crop to fill the window<i>C</i></button>
     </div>
-    <div class="menu">
-      <button>View</button>
-      <div class="drop">
-        <button data-do="list">Playlist<i>Ctrl+L</i></button>
-        <button data-do="time">Show the time<i>T</i></button>
-      </div>
+    <div id="view-menu" role="menu" popover>
+      <button data-toggle="listing" data-key="Ctrl+L">Playlist<i>Ctrl+L</i></button>
+      <button data-do="jump 0" data-key="T">Show the time<i>T</i></button>
     </div>
   </nav>
 
-  <main id="stage">
-    <video id="player"></video>
+  <!-- keys that no button is for -->
+  <div hidden>
+    <button data-do="jump -3" data-key="Shift+Left"></button>
+    <button data-do="jump 3" data-key="Shift+Right"></button>
+    <button data-do="jump -60" data-key="Ctrl+Left"></button>
+    <button data-do="jump 60" data-key="Ctrl+Right"></button>
+    <button data-do="louder_key 5" data-key="Up"></button>
+    <button data-do="louder_key -5" data-key="Down"></button>
+    <button data-do="play_chosen" data-key="Enter"></button>
+    <button data-do="remove" data-key="Delete"></button>
+    <button data-set="window.fullscreen: 0" data-key="Escape"></button>
+  </div>
+
+  <main id="stage" data-on="dblclick: window.fullscreen, wheel: louder 5">
+    <video id="player"
+           data-bind="src: file, volume: volume, muted: muted, speed: speed"
+           data-on="loaded: loaded, ended: ended"></video>
     <img id="logo" src="icons/reel.png" alt="">
-    <p id="message"></p>
+    <p id="message" data-show="player.error">This file cannot be played:
+      <span data-text="player.error"></span>.</p>
+    <p id="osd"></p>
   </main>
 
   <section id="playlist">
     <header>
       <b>Playlist</b>
-      <span id="count"></span>
-      <input id="search" placeholder="Search">
+      <span id="count"><span data-text="tracks.count">0</span> files</span>
+      <input id="search" placeholder="Search" data-value="search" data-do="search">
     </header>
     <div class="row head"><span class="title">Title</span><span class="artist">Artist</span><span class="length">Duration</span></div>
-    <div id="rows"></div>
-    <p id="empty">Nothing here yet. Open files with Ctrl+O.</p>
+    <div id="rows" data-each="tracks" data-select="chosen">
+      <div class="row" data-class="playing, broken" data-hide="hidden" data-on="dblclick: play_chosen">
+        <span class="title" data-text="title">A song</span>
+        <span class="artist" data-text="artist">Someone</span>
+        <span class="length" data-text="length" data-as="clock">3:21</span>
+      </div>
+    </div>
+    <p id="empty" data-hide="tracks.count">Nothing here yet. Open files with Ctrl+O.</p>
   </section>
 
   <footer id="controls">
     <div id="progress">
-      <span id="at">--:--</span>
-      <div id="seek"><div class="rail"><div class="fill"></div></div><div class="knob"></div></div>
-      <span id="of" data-do="remaining">--:--</span>
+      <span id="at" data-text="player.time" data-as="clock">--:--</span>
+      <input id="seek" type="range" max="1" step="any" value="0" data-value="player.position">
+      <span id="of" data-toggle="remaining">
+        <span data-hide="remaining" data-text="player.duration" data-as="clock">--:--</span>
+        <span data-show="remaining" data-text="player.left" data-as="clock">--:--</span>
+      </span>
     </div>
     <div id="buttons">
-      <button id="play" class="tool big" data-do="play"><img src="icons/play.png" alt=""></button>
+      <button class="tool big" data-do="play">
+        <img data-hide="player.playing" src="icons/play.png" alt="Play">
+        <img data-show="player.playing" src="icons/pause.png" alt="Pause">
+      </button>
       <div class="group">
-        <button class="tool" data-do="prev"><img src="icons/prev.png" alt=""></button>
-        <button class="tool" data-do="stop"><img src="icons/stop.png" alt=""></button>
-        <button class="tool" data-do="next"><img src="icons/next.png" alt=""></button>
+        <button class="tool" data-do="step -1"><img src="icons/prev.png" alt="Previous"></button>
+        <button class="tool" data-do="stop"><img src="icons/stop.png" alt="Stop"></button>
+        <button class="tool" data-do="step 1"><img src="icons/next.png" alt="Next"></button>
       </div>
       <div class="group">
-        <button id="full" class="tool" data-do="full"><img src="icons/full.png" alt=""></button>
-        <button id="list" class="tool" data-do="list"><img src="icons/list.png" alt=""></button>
-        <button id="loop" class="tool" data-do="loop"><img src="icons/loop.png" alt=""></button>
-        <button id="random" class="tool" data-do="random"><img src="icons/random.png" alt=""></button>
+        <button class="tool" data-do="window.fullscreen">
+          <img data-hide="window.fullscreen" src="icons/full.png" alt="Full screen">
+          <img data-show="window.fullscreen" src="icons/window.png" alt="Leave full screen">
+        </button>
+        <button class="tool" data-toggle="listing"><img src="icons/list.png" alt="Playlist"></button>
+        <button class="tool" data-do="loop" data-class="on: loop">
+          <img data-hide="loop: 2" src="icons/loop.png" alt="Loop">
+          <img data-show="loop: 2" src="icons/loop1.png" alt="Loop one">
+        </button>
+        <button class="tool" data-do="random" data-class="on: random"><img src="icons/random.png" alt="Random"></button>
       </div>
-      <span id="now"></span>
-      <button id="speed" data-do="normal">1.00x</button>
-      <button id="mute" class="tool" data-do="mute"><img src="icons/sound.png" alt=""></button>
-      <div id="volume">
+      <span id="now"><span data-text="player.title"></span><span data-show="player.artist"> – <span data-text="player.artist"></span></span></span>
+      <button id="speed" data-do="speed 0" data-bind="data-speed: speed"><span data-text="speed" data-as="fixed2">1.00</span>x</button>
+      <button class="tool" data-do="mute">
+        <img data-hide="muted" src="icons/sound.png" alt="Mute">
+        <img data-show="muted" src="icons/mute.png" alt="Sound">
+      </button>
+      <div id="volume" data-on="wheel: louder 5" data-bind="--volume: volume">
         <div class="wedge"></div>
         <div class="fill"><div class="wedge"></div></div>
-        <span id="percent">100%</span>
+        <span id="percent" data-text="volume" data-as="percent">80%</span>
+        <input type="range" max="1" step="0.01" data-value="volume" data-do="louder 0">
       </div>
     </div>
   </footer>

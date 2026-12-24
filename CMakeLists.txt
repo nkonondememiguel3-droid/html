@@ -32,6 +32,8 @@ add_subdirectory(src/display_list)
 # Vulkan renderer (no Vulkan types in its public header)
 add_subdirectory(src/render)
 add_subdirectory(src/ui)
+# Applications written with html.h: page, state, actions
+add_subdirectory(src/app)
 # htmlui.dll / libhtmlui.so: the library behind one frozen C ABI, for embedding
 add_subdirectory(src/embed)
 

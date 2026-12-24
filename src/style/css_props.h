@@ -102,6 +102,8 @@ typedef enum css_prop {
   CSS_PROP_OPACITY,
   CSS_PROP_CURSOR,
   CSS_PROP_OBJECT_FIT,
+  CSS_PROP_ACCENT_COLOR,
+  CSS_PROP_POSITION_AREA,
   CSS_PROP_FONT_FAMILY,
   CSS_PROP_FONT_SIZE,
   CSS_PROP_FONT_WEIGHT,
@@ -147,7 +149,8 @@ typedef enum css_value_kind {
 } css_value_kind;
 
 /* Keyword idents shared by length-like properties (css_value.ident). */
-enum { CSS_KW_AUTO = 1, CSS_KW_NONE, CSS_KW_NORMAL, CSS_KW_CONTENT };
+enum { CSS_KW_AUTO = 1, CSS_KW_NONE, CSS_KW_NORMAL, CSS_KW_CONTENT,
+       CSS_KW_FIT };
 
 typedef enum css_unit {
   CSS_UNIT_PX = 0,

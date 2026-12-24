@@ -968,6 +968,7 @@ static style_length length_of(style_engine *e, const css_value *v,
              : v->ident == CSS_KW_NONE    ? STYLE_UNIT_NONE
              : v->ident == CSS_KW_NORMAL  ? STYLE_UNIT_NORMAL
              : v->ident == CSS_KW_CONTENT ? STYLE_UNIT_CONTENT
+             : v->ident == CSS_KW_FIT     ? STYLE_UNIT_FIT
                                       : STYLE_UNIT_PX;
     break;
   default:
@@ -1113,9 +1114,11 @@ static void copy_prop(style_computed *to, const style_computed *from,
         from->grid_line[p - CSS_PROP_GRID_ROW_START];
     break;
   case CSS_PROP_COLOR: to->color = from->color; break;
+  case CSS_PROP_ACCENT_COLOR: to->accent_color = from->accent_color; break;
   case CSS_PROP_BACKGROUND_COLOR: to->background_color = from->background_color; break;
   case CSS_PROP_OPACITY: to->opacity = from->opacity; break;
   case CSS_PROP_CURSOR: to->cursor = from->cursor; break;
+  case CSS_PROP_POSITION_AREA: to->position_area = from->position_area; break;
   case CSS_PROP_OBJECT_FIT: to->object_fit = from->object_fit; break;
   case CSS_PROP_FONT_FAMILY: to->font_family = from->font_family; break;
   case CSS_PROP_FONT_SIZE: to->font_size = from->font_size; break;
@@ -1492,11 +1495,17 @@ static void apply_value(style_engine *e, const dom_node *el, style_computed *c,
   case CSS_PROP_COLOR:
     c->color = color_value(v, parent ? parent->color : c->color);
     break;
+  case CSS_PROP_ACCENT_COLOR:
+    c->accent_color = color_value(v, c->color);
+    break;
   case CSS_PROP_BACKGROUND_COLOR:
     c->background_color = color_value(v, c->color);
     break;
   case CSS_PROP_OPACITY: c->opacity = v->number; break;
   case CSS_PROP_CURSOR: c->cursor = (uint8_t)v->ident; break;
+  case CSS_PROP_POSITION_AREA:
+    c->position_area = (uint8_t)v->ident;
+    break;
   case CSS_PROP_OBJECT_FIT: c->object_fit = (uint8_t)v->ident; break;
   case CSS_PROP_FONT_FAMILY: {
     const char *f = intern(e, v->str ? v->str : "sans-serif");
@@ -1719,7 +1728,7 @@ static int same_layout(const style_computed *a, const style_computed *b) {
   static const style_color clear = {0, 0, 0, 0};
   for (int i = 0; i < 2; ++i) {
     style_computed *c = both[i];
-    c->color = c->background_color = clear;
+    c->color = c->background_color = c->accent_color = clear;
     memset(c->border_color, 0, sizeof c->border_color);
     memset(c->border_radius, 0, sizeof c->border_radius);
     memset(c->border_radius_y, 0, sizeof c->border_radius_y);
@@ -1906,6 +1915,8 @@ static void restyle_pseudo(style_engine *e, style_node *s, size_t nmatched,
   int any = 0;
   for (size_t i = 0; i < nmatched && !any; ++i)
     any = e->matched[i]->sel->element == which + 1;
+  if (!any && p == NULL)
+    return;
   style_computed c;
   css_env *env = NULL;
   subject subj = {s->node, NULL, slot, &s->cs, holds_items(&s->cs), 0};

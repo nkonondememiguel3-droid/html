@@ -241,3 +241,24 @@ ui_add_test(plat_files_test
   SOURCES platform/plat_files_test.c
   LIBS ui_platform
   LABELS unit)
+
+# An application written with html.h, offscreen
+ui_add_test(bind_test
+  SOURCES app/bind_test.c
+  LIBS ui_html
+  LABELS integration gpu)
+target_include_directories(bind_test PRIVATE ${PROJECT_SOURCE_DIR}/src/ui)
+
+# htmlui dev and htmlui build
+ui_add_test(tool_test
+  SOURCES app/tool_test.c
+  LIBS ui_html_tool
+  LABELS integration gpu)
+add_dependencies(tool_test htmlui_tool)
+target_compile_definitions(tool_test PRIVATE
+  HTMLUI="$<TARGET_FILE:htmlui_tool>")
+
+ui_add_test(ui_elements_test
+  SOURCES ui/ui_elements_test.c
+  LIBS ui_ui
+  LABELS unit)

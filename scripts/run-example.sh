@@ -14,7 +14,7 @@ set -euo pipefail
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 is_example() {
-  [ -f "$root/examples/$1/main.c" ] || [ -f "$root/examples/$1/CMakeLists.txt" ]
+  [ -f "$root/examples/$1/main.c" ] || [ -f "$root/examples/$1/app.c" ] || [ -f "$root/examples/$1/CMakeLists.txt" ]
 }
 
 list() {

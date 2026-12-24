@@ -39,7 +39,9 @@ typedef struct ui_app_options {
   const char *html_path;
   const char *title;  /* NULL: "ui" */
   int width, height;  /* client area; window: CSS px (scaled by DPI),
-                         headless: pixels. 0: 1000 x 700 */
+                         headless: pixels. 0: as the page says with
+                         <meta name="window" content="width=860, height=560">,
+                         or 1000 x 700 */
   int hot_reload;     /* reload the page when a file in its folder changes */
   int headless;
   page_log_fn log;    /* page problems; NULL: stderr */

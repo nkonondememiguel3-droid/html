@@ -2,6 +2,134 @@
 
 Plain HTML and CSS files describe the UI, application logic is written in C,
 and a Vulkan 1.3 renderer draws it in a native window, on Windows and Linux.
+There is no browser inside and no JavaScript.
+
+## An application
+
+An application is a folder with an `index.html`, its CSS and, when it needs
+one, a C file. The page says by name what it shows and what it does. The C
+file has the data and the actions with those names. The library does the
+rest: after each action it changes what the page shows where the data
+differs.
+
+```html
+<!doctype html>
+<title>Counter</title>
+<h1 data-text="clicks">0</h1>
+<button data-do="add 1" data-key="+">Add one</button>
+<button data-do="add -1" data-key="-">Take one away</button>
+<p data-show="clicks: 10">Ten!</p>
+```
+
+```c
+#include "html.h"
+
+static struct { int clicks; } app;
+HTML_STATE(app, clicks)
+
+HTML_ACTION(add) { app.clicks += (int)html_arg(); }
+```
+
+There is no `main()`, nothing to connect and nothing to redraw. The page
+stays ordinary HTML: it opens in a browser as well, and shows there what is
+written in it.
+
+```sh
+htmlui dev counter      # run it; saved HTML, CSS and C show at once
+htmlui build counter    # make one program: counter/dist/counter
+```
+
+- **`htmlui dev`** watches the folder. The C code is compiled again when it
+  is saved and goes on with the data it had (all that is in `HTML_STATE` and
+  `HTML_LIST`; other variables start again). What does not compile is
+  shown over the page, and the old code goes on. So are mistakes in the page:
+  *index.html:4:9: data-do: there is no action "ad"; did you mean "add"?*
+- **`htmlui build`** puts the page, its CSS, its pictures and the compiled
+  code into one program. Other files, such as music, go beside it. It is to
+  be built on each system it is for.
+- A folder without C is an application too: menus, dialogs, tabs and forms
+  work from the HTML alone. It needs no compiler. With C the compiler is
+  `$CC`, or the first of `cc`, `gcc` and `clang` (`cl` first on Windows);
+  `$CFLAGS` and `$LDFLAGS` are passed on. All `*.c` files directly in the
+  folder are compiled.
+- Both work on pictures too: `htmlui dev counter --screenshot c.ppm 800 600`
+  draws it without a window.
+
+To get `htmlui`:
+
+```sh
+cmake --preset linux && cmake --build --preset linux-release --target htmlui_tool
+cmake --install build/linux --config Release --component htmlui --prefix ~/.local
+```
+
+(`msvc` and `release` on Windows.) In a CMake project,
+`html_add_app(counter app.c)` makes a program with the library inside.
+
+### The page's attributes
+
+| Attribute | What it does |
+| --- | --- |
+| `data-text="name"` | the element's text |
+| `data-show="name"`, `data-hide="name"` | whether it is there; `"name: value"` compares |
+| `data-class="on: name, dark"` | has the class `on` while `name` is true; `dark` alone stands for `dark: dark` |
+| `data-bind="src: name, --level: name"` | an attribute or a CSS variable; `volume`, `speed` and `muted` of `<audio>` and `<video>` |
+| `data-value="name"` | a control's value, both ways |
+| `data-as="clock"` | how a number is written: `clock`, `percent`, `size`, `fixed0` to `fixed9` |
+| `data-each="list"` | its first child once for each item; names inside are the item's fields |
+| `data-select="name"` | the number of the item clicked last, from 0 |
+| `data-do="add 1"` | runs an action on a click, on a control's change, or on a form's submit |
+| `data-on="ended: next, wheel: add 5"` | runs actions on other events |
+| `data-key="Ctrl+O, F2"` | keys that click the element, shown or not |
+| `data-toggle="name"`, `data-set="name: value"` | a click changes the value; the element has the class `on` while it is so |
+
+The events of `data-on`: `click dblclick wheel enter leave down up move
+scroll input change submit focus blur loaded error play pause ended time`.
+
+Names the library has: `list.count`, `list.row` (from 1); for an `<audio>`
+or `<video>` with the id `player`, `player.time duration left position
+playing ready ended has_video volume muted speed title artist name error`;
+`window.fullscreen` and `window.idle` (the pointer has rested for two
+seconds). Actions it has: `player.play pause toggle stop jump mute`,
+`window.close fullscreen minimize maximize`.
+
+A name that is not in the C code belongs to the page if the page changes it
+(`data-toggle`, `data-set`, `data-value`). So `data-toggle="dark"` on a button
+and `data-class="dark"` on `<body>` are a dark mode without C.
+
+`<meta name="window" content="width=860, height=560">` is the window's size
+and `<title>` its title. Not yet: a `data-each` inside another.
+
+### From C
+
+`src/app/include/html.h` describes all of it. In short:
+
+| | |
+| --- | --- |
+| `HTML_STATE(app, a, b)` | the fields of a struct variable that the page may use |
+| `HTML_LIST(tracks, count, title)` | an array of structs, or a pointer to one, and how many are in use |
+| `HTML_ACTION(add) { }`, `HTML_START { }` | what `data-do="add"` runs; what runs first |
+| `html_arg()`, `html_arg_text()`, `html_row()` | what follows the action's name; the item it happened in |
+| `html_number("player.time")`, `html_text`, `html_set_number`, `html_set_text` | any name of the page |
+| `html_flash("message", "%d saved", n)` | shows a message and starts its CSS animation |
+| `html_show("about")`, `html_hide` | a `<dialog>` or a popover, by id |
+| `html_after(500, "save")` | an action later; from any thread |
+| `html_play`, `html_pause`, `html_seek`, `html_media_of`, `html_probe` | sound and video |
+| `html_pick_files`, `html_folder`, `html_each_argument` | files |
+| `html_app()` | the `ui_app` underneath, for everything else in this file |
+
+`examples/hello_world_app` is the smallest one and `examples/media_player`
+(Reel) a whole player, with 244 lines of C.
+
+### Elements that open and close
+
+They work as the HTML standard says, without code, in every page:
+`<details>`; `popover` with `popovertarget`; `<dialog>` with
+`command="show-modal"` and `commandfor`, `<form method="dialog">` and
+`::backdrop`; `<select>`; `<input type="range">`. `position-area` places a
+popover at its button and it turns over where there is no room;
+`accent-color` colours the controls. As native menus do, a popover with
+`role="menu"` closes when something in it is chosen, and those of a
+`role="menubar"` follow the pointer while one is open.
 
 ## Requirements
 
@@ -54,7 +182,8 @@ and a Vulkan 1.3 renderer draws it in a native window, on Windows and Linux.
 ./scripts/run-example.ps1 profile --screenshot p.ppm     # the self-test's last frame
 ./scripts/run-example.ps1 dashboard                      # grid, var(), @media, transitions
 ./scripts/run-example.ps1 media_player                   # a player in the manner of VLC
-./scripts/run-example.ps1 media_player --selftest        # the same, headless and silent
+./scripts/run-example.ps1 media_player --screenshot r.ppm   # the same, headless
+./scripts/run-example.ps1 media_player --dev             # its HTML and CSS reload when saved
 ./scripts/run-example.ps1 java_notes                     # htmlui.dll driven from Java
 ./scripts/run-example.ps1 java_notes --selftest          # the same, headless
 ./scripts/run-example.ps1 conc_pages -Config Release     # parallel layout of 400 pages
@@ -84,6 +213,7 @@ Or directly: `cmake --preset linux`, `cmake --build --preset linux-debug`,
 | Path | What |
 | --- | --- |
 | `src/core/` | the allocator every part of the library uses, replaceable by an embedder (`ui_mem.h`); `ui_arena.h`, bulk allocation over vmbla for memory with one lifetime; `ui_os.h`, the operating system calls the library shares (locks, threads, clock, files) for Win32 and POSIX |
+| `src/app/` | applications of a page, data and actions (`html.h`), and the `htmlui` program that runs, reloads and builds them |
 | `src/embed/` | `htmlui.dll` / `libhtmlui.so`: the whole library behind one frozen C ABI (`htmlui.h`, exports in `htmlui.def`) |
 | `src/dom/` | document tree over lexbor (`dom.h`, no lexbor types exposed): parsing, navigation, attributes, classes, id/class lookup, edits, dirty flags |
 | `src/style/` | CSS tokenizer, properties and shorthands, selectors, stylesheet parser, and the cascade engine (`style.h`): computed styles with incremental restyling |
@@ -513,7 +643,7 @@ ui_set_value(u, field, "Ada");                         /* no events */
   state is the `checked` attribute, so `:checked` styles follow. Keep what
   matters in your own state: values do not survive an HTML reload (the
   profile example restores them in a `page_bind`).
-- Not yet: `<select>`, undo, IME composition, blinking caret, a radio
+- Not yet: undo, IME composition, blinking caret, a radio
   group as one Tab stop.
 - Layout knows replaced elements through `layout_set_replaced`: a size
   callback (natural size, with or without an aspect ratio) and a paint
@@ -566,7 +696,7 @@ Explorer's on Windows, the desktop's own on Linux (through its portal, or else
 zenity or kdialog).
 
 `examples/media_player` puts this together: Reel, a player laid out like VLC,
-in HTML and CSS with menus, a playlist with a search field, speed, loop,
+in HTML and CSS and 244 lines of C, with menus, a playlist with a search field, speed, loop,
 random order, full screen with controls that hide themselves, and VLC's keys
 (Space, S, N, P, M, F, L, R, T, C, `+ - =`, Ctrl+O, Ctrl+L, Ctrl+Q; the arrows
 jump 10 seconds, with Shift 3, with Ctrl a minute). It lists the files of its
@@ -684,3 +814,9 @@ blocks holds its worker. A pool task that waits on a wait group keeps
 running queued tasks meanwhile, so nested fork/join cannot deadlock the
 pool. The `conc_pages` example lays out hundreds of pages, first one after
 another and then with a jobs/results pipeline, and checks that both agree.
+
+## Licence
+
+MIT, see `LICENSE`. The libraries it is built with keep their own licences,
+all of them permissive; FFmpeg (LGPL) is not part of it and is only loaded
+when it is there.

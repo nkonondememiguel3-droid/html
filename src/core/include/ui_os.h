@@ -236,6 +236,12 @@ typedef enum os_file_status {
 os_file_status os_read_file(const char *path, size_t max, char **data,
                             size_t *len);
 
+/* Files that are not on disk: os_read_file asks `find` first, which gives
+ * the file's bytes (they stay valid) or 0. For a program that carries its
+ * page inside. Set it before any thread is started. */
+typedef int (*os_find_fn)(void *userdata, const char *path, const char **data,
+                          size_t *len);
+void os_set_files(os_find_fn find, void *userdata);
 /* Is there a file (not a folder) at this UTF-8 path? */
 int os_file_exists(const char *path);
 

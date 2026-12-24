@@ -1,8 +1,8 @@
-/* Reel, a media player: light, with the controls below the picture. main.c
- * puts classes on <body> for what is going on:
+/* Reel, a media player: light, with the controls below the picture. <body>
+ * has a class for what is going on (index.html, data-class):
  *   playing   something plays          video   .. and has a picture
  *   listing   the playlist is shown    full    the whole screen is used
- *   awake     (full) the mouse moved a moment ago
+ *   idle      the mouse has not moved for a moment
  *   crop      the video fills the window */
 
 :root {
@@ -41,33 +41,28 @@ button {
 
 #menubar {
   grid-area: menu;
-  position: relative;
-  z-index: 10;
   display: flex;
   padding: 0 4px;
   background: var(--paper);
   border-bottom: 1px solid var(--line);
 }
-.menu { position: relative }
-.menu > button { padding: 5px 10px; display: block }
-.menu > button:hover, .menu.open > button { background: var(--hover) }
-.drop {
-  display: none;
-  position: absolute;
-  left: 0;
-  top: 100%;
+#menubar > button { padding: 5px 10px }
+#menubar > button:hover { background: var(--hover) }
+[popover] {
+  position-area: bottom span-right;
   width: 270px;
+  margin: 0;
   padding: 4px 0;
   background: var(--paper);
+  color: var(--text);
   border: 1px solid var(--line);
   box-shadow: 0 6px 16px rgba(0, 0, 0, .18);
   animation: unroll .12s ease-out;
 }
-.menu.open .drop { display: block }
-.drop button { display: flex; width: 100%; padding: 6px 14px; text-align: left }
-.drop button:hover { background: var(--hover) }
-.drop i { margin-left: auto; font-style: normal; color: var(--soft) }
-.drop hr { margin: 4px 0; border: 0; border-top: 1px solid var(--line) }
+[popover] button { display: flex; width: 100%; padding: 6px 14px; text-align: left }
+[popover] button:hover { background: var(--hover) }
+[popover] i { margin-left: auto; font-style: normal; color: var(--soft) }
+[popover] hr { margin: 4px 0; border: 0; border-top: 1px solid var(--line) }
 
 /* --- the picture --- */
 
@@ -102,8 +97,10 @@ button {
   text-align: center;
   color: #b3261e;
 }
-.osd { /* made anew for each message: main.c */
+#osd:empty { display: none }
+#osd {
   position: absolute;
+  margin: 0;
   right: 18px;
   top: 14px;
   padding: 6px 12px;
@@ -148,10 +145,9 @@ button {
 #rows .row:nth-child(even) { background: #fafbfc }
 #rows .row:hover { background: #f0f5f9 }
 #rows .row.chosen { background: var(--hover) }
-#rows .row.current .title { font-weight: bold; color: var(--accent) }
+#rows .row.playing .title { font-weight: bold; color: var(--accent) }
 #rows .row.broken .title { color: #b3261e }
-#rows .row.other { display: none }
-#empty { display: none; margin: 0; padding: 30px; text-align: center; color: var(--soft) }
+#empty { margin: 0; padding: 30px; text-align: center; color: var(--soft) }
 
 /* --- the controls --- */
 
@@ -164,34 +160,7 @@ button {
 #progress { display: flex; align-items: center; gap: 10px }
 #at, #of { font-size: 12px; min-width: 40px }
 #of { text-align: right; cursor: pointer }
-#seek { flex: 1; position: relative; height: 18px; cursor: pointer }
-.rail {
-  position: absolute;
-  left: 0;
-  right: 0;
-  top: 6px;
-  height: 6px;
-  overflow: hidden;
-  border-radius: 3px;
-  background: #d5d9de;
-  box-shadow: inset 0 1px 2px rgba(0, 0, 0, .18);
-}
-.rail .fill { width: 0; height: 6px; background: var(--accent) }
-.knob {
-  position: absolute;
-  left: 0;
-  top: 2px;
-  width: 14px;
-  height: 14px;
-  margin-left: -7px;
-  border-radius: 50%;
-  background: white;
-  border: 1px solid #9aa2ad;
-  box-shadow: 0 1px 2px rgba(0, 0, 0, .25);
-  opacity: 0;
-  transition: opacity .15s;
-}
-.loaded #seek:hover .knob { opacity: 1 }
+#seek { flex: 1; min-width: 0; margin: 0; accent-color: var(--accent); cursor: pointer }
 
 #buttons { display: flex; align-items: center; gap: 12px; padding-top: 5px }
 .group { display: flex; gap: 2px }
@@ -213,7 +182,7 @@ button {
 #now { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; color: var(--soft) }
 #speed { padding: 3px 7px; font-size: 12px; color: var(--soft); border-radius: 3px }
 #speed:hover { background: var(--hover) }
-#speed.on { color: var(--accent); font-weight: bold }
+#speed:not([data-speed="1"]) { color: var(--accent); font-weight: bold }
 #volume { position: relative; width: 102px; height: 30px; cursor: pointer }
 /* a wedge: what a slanted box leaves in view */
 .wedge { position: absolute; left: 0; top: 6px; width: 102px; height: 20px; overflow: hidden }
@@ -229,8 +198,10 @@ button {
   transform-origin: 0 0;
 }
 #volume .fill .wedge::before { background: var(--accent) }
-#volume .fill { position: absolute; left: 0; top: 0; width: 100%; height: 30px; overflow: hidden }
+#volume .fill { position: absolute; left: 0; top: 0; width: calc(var(--volume, .8) * 100%); height: 30px; overflow: hidden }
 #percent { position: absolute; left: 4px; top: 1px; font-size: 11px; color: var(--soft) }
+/* the control itself, over its picture */
+#volume input { position: absolute; left: 0; top: 0; width: 100%; height: 100%; margin: 0; opacity: 0; cursor: pointer }
 .muted #volume .fill { opacity: .3 }
 
 /* --- full screen: the controls float over the picture --- */
@@ -246,13 +217,10 @@ button {
   border: 1px solid var(--line);
   border-radius: 6px;
   box-shadow: 0 8px 30px rgba(0, 0, 0, .45);
-  opacity: 0;
-  transform: translateY(20px);
   transition: opacity .3s, transform .3s;
 }
-.full.awake #controls { opacity: 1; transform: none }
-.full #stage { cursor: none }
-.full.awake #stage { cursor: default }
+.full.idle #controls { opacity: 0; transform: translateY(20px) }
+.full.idle #stage { cursor: none }
 
 @keyframes turn { to { transform: rotate(360deg) } }
 @keyframes unroll { from { opacity: 0; transform: translateY(-6px) } }

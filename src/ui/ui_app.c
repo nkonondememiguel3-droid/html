@@ -8,6 +8,7 @@
  */
 #include "ui_mem.h"
 #include "ui_app.h"
+#include "ui_app_internal.h"
 
 #include "conc.h"
 #include "ui_images.h"
@@ -68,6 +69,11 @@ struct ui_app {
   int own_clock;
   double played_to; /* headless: the clock when media last went on */
   int fullscreen; /* headless */
+  void (*turn)(void *ud); /* may be NULL */
+  void *turn_ud;
+  void (*saved)(const char *path, void *ud); /* may be NULL */
+  void *saved_ud;
+  volatile long woken; /* headless: turn is due */
   int atlas_retry; /* this frame is the second try */
 };
 
@@ -131,7 +137,6 @@ static void draw(ui_app *a) {
   physical_size(a, &pw, &ph);
   if (pw <= 0 || ph <= 0 || a->failed)
     return;
-  os_atomic_swap(&a->dirty, 0);
   if (!a->headless)
     a->scale = (float)plat_window_dpi(a->window) / 96.0f;
   ui_set_scale(a->ui, a->scale);
@@ -142,11 +147,15 @@ static void draw(ui_app *a) {
     a->played_to = now;
   }
   ui_media_tick(a->media);
+  if (a->turn != NULL)
+    a->turn(a->turn_ud);
+  os_atomic_swap(&a->dirty, 0);
   if (ui_update(a->ui, (float)pw / a->scale, (float)ph / a->scale, NULL) !=
       UI_OK) {
     a->failed = 1;
     return;
   }
+  /* (what the turn has changed is in this frame) */
   layout_engine *lay = page_layout(ui_page(a->ui));
   a->tl.scale = a->scale;
   text_layout_prepare(&a->tl, lay);
@@ -317,6 +326,8 @@ static void apply_changes(ui_app *a) {
   size_t n = watch_take(a->watch, &paths);
   unsigned done = 0;
   for (size_t i = 0; i < n; ++i) {
+    if (a->saved != NULL)
+      a->saved(paths[i], a->saved_ud);
     done |= ui_file_changed(a->ui, paths[i]);
     if (ui_images_file_changed(a->images, paths[i])) {
       /* its natural size may differ: lay everything out again */
@@ -348,6 +359,8 @@ static void handle(ui_app *a, const plat_event *e) {
     finish_files(a);
     if (ui_media_tick(a->media))
       mark_dirty(a);
+    if (a->turn != NULL)
+      a->turn(a->turn_ud);
     break;
   default:
     /* states and DOM settle in the layout of the next frame */
@@ -380,11 +393,31 @@ void ui_app_invalidate(ui_app *a) {
     plat_wake(a->window);
 }
 
+void ui_app__set_turn(ui_app *a, void (*turn)(void *), void *ud) {
+  a->turn = turn;
+  a->turn_ud = ud;
+}
+
+void ui_app__set_saved(ui_app *a, void (*saved)(const char *, void *),
+                       void *ud) {
+  a->saved = saved;
+  a->saved_ud = ud;
+}
+
+void ui_app__wake(ui_app *a) {
+  if (a->window != NULL)
+    plat_wake(a->window);
+  else
+    os_atomic_swap(&a->woken, 1);
+}
+
 int ui_app_step(ui_app *a, int wait) {
   if (a == NULL)
     return 0;
   if (a->headless) {
     apply_changes(a);
+    if (os_atomic_swap(&a->woken, 0) && a->turn != NULL)
+      a->turn(a->turn_ud);
     if (a->dirty)
       draw(a);
     return !a->failed;
@@ -493,12 +526,38 @@ static void set_icon(ui_app *a) {
   }
 }
 
+/* <meta name="window" content="width=860, height=560">: how large the window
+ * is to be, if the program does not say. */
+static void size_from_page(const ui_app *a, int *w, int *h) {
+  dom_node *head = dom_head(ui_document(a->ui));
+  for (dom_node *n = head; n != NULL; n = dom_next_in_tree(head, n)) {
+    size_t len = 0;
+    const char *name = dom_type(n) == DOM_NODE_ELEMENT
+                           ? dom_attr(n, "name", &len)
+                           : NULL;
+    const char *c = name != NULL && strcmp(name, "window") == 0
+                        ? dom_attr(n, "content", &len)
+                        : NULL;
+    if (c == NULL)
+      continue;
+    const char *ws = strstr(c, "width="), *hs = strstr(c, "height=");
+    int x = ws != NULL ? atoi(ws + 6) : 0, y = hs != NULL ? atoi(hs + 7) : 0;
+    if (*w <= 0 && x >= 50 && x <= 10000)
+      *w = x;
+    if (*h <= 0 && y >= 50 && y <= 10000)
+      *h = y;
+    return;
+  }
+}
+
 static ui_status open_window(ui_app *a, const ui_app_options *o) {
   plat_enable_dpi_awareness();
   plat_window_desc wd = {0};
   wd.title = o->title ? o->title : "ui";
-  wd.width = o->width > 0 ? o->width : DEFAULT_W;
-  wd.height = o->height > 0 ? o->height : DEFAULT_H;
+  int w = o->width, h = o->height;
+  size_from_page(a, &w, &h);
+  wd.width = w > 0 ? w : DEFAULT_W;
+  wd.height = h > 0 ? h : DEFAULT_H;
   wd.visible = 1;
   wd.resizable = 1;
   wd.on_refresh = on_refresh;
@@ -587,6 +646,12 @@ ui_status ui_app_create(const ui_app_options *o, ui_app **out) {
   if (dl_create(&a->list) != DL_OK) {
     st = UI_ERR_NOMEM;
     goto fail;
+  }
+  if (a->headless) {
+    int w = o->width, h = o->height;
+    size_from_page(a, &w, &h);
+    a->hw = w > 0 ? w : DEFAULT_W;
+    a->hh = h > 0 ? h : DEFAULT_H;
   }
   if (!a->headless) {
     if ((st = open_window(a, o)) != UI_OK)

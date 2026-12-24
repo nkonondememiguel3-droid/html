@@ -3,11 +3,14 @@
  */
 #include "ui_mem.h"
 #include "page.h"
+#include "page_source.h"
 #include "ui_os.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#define MAX_FILE (256 * 1024 * 1024)
 
 typedef struct sheet {
   char *path; /* relative to the folder, as written */
@@ -89,7 +92,7 @@ static char *read_file(const page *p, const char *rel, size_t *len) {
     if (attempt > 0)
       os_sleep_ms(10);
     char *buf;
-    os_file_status st = os_read_file(path, 256 * 1024 * 1024, &buf, len);
+    os_file_status st = os_read_file(path, MAX_FILE, &buf, len);
     if (st == OS_FILE_OK)
       return buf;
     if (st == OS_FILE_NOT_FOUND)
@@ -475,4 +478,12 @@ const char *page_status_str(page_status s) {
     return "I/O error";
   }
   return "unknown status";
+}
+
+char *page__source(const page *p, const char **name) {
+  char path[OS_PATH_MAX], *html = NULL;
+  size_t len;
+  *name = p->html_name;
+  snprintf(path, sizeof path, "%s/%s", p->folder, p->html_name);
+  return os_read_file(path, MAX_FILE, &html, &len) == OS_FILE_OK ? html : NULL;
 }

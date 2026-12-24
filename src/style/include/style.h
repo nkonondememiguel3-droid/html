@@ -50,7 +50,8 @@ typedef enum style_unit {
   STYLE_UNIT_NORMAL,  /* line-height: normal */
   STYLE_UNIT_NUMBER,  /* line-height: 1.5 */
   STYLE_UNIT_CONTENT, /* flex-basis: content */
-  STYLE_UNIT_CALC     /* math with percentages: calc(100% - 20px) */
+  STYLE_UNIT_CALC,    /* math with percentages: calc(100% - 20px) */
+  STYLE_UNIT_FIT      /* width: fit-content */
 } style_unit;
 
 typedef struct style_calc style_calc;
@@ -87,7 +88,8 @@ typedef enum { STYLE_VISIBILITY_VISIBLE = 0, STYLE_VISIBILITY_HIDDEN,
 typedef enum { STYLE_LIST_DISC = 0, STYLE_LIST_CIRCLE, STYLE_LIST_SQUARE,
                STYLE_LIST_DECIMAL, STYLE_LIST_LOWER_ALPHA,
                STYLE_LIST_UPPER_ALPHA, STYLE_LIST_LOWER_ROMAN,
-               STYLE_LIST_UPPER_ROMAN, STYLE_LIST_NONE } style_list_type;
+               STYLE_LIST_UPPER_ROMAN, STYLE_LIST_NONE,
+               STYLE_LIST_CLOSED, STYLE_LIST_OPEN } style_list_type;
 typedef enum { STYLE_LIST_OUTSIDE = 0, STYLE_LIST_INSIDE } style_list_position;
 
 typedef enum { STYLE_WS_NORMAL = 0, STYLE_WS_NOWRAP, STYLE_WS_PRE,
@@ -114,6 +116,10 @@ typedef enum { STYLE_ALIGN_AUTO = 0, STYLE_ALIGN_NORMAL, STYLE_ALIGN_STRETCH,
                STYLE_ALIGN_BASELINE, STYLE_ALIGN_SPACE_BETWEEN,
                STYLE_ALIGN_SPACE_AROUND, STYLE_ALIGN_SPACE_EVENLY }
     style_align;
+/* position-area, in one direction: before is left of or above the anchor;
+ * SPAN_AFTER starts where the anchor does and goes right or down. */
+typedef enum { STYLE_AREA_CENTER = 0, STYLE_AREA_BEFORE, STYLE_AREA_AFTER,
+               STYLE_AREA_SPAN_BEFORE, STYLE_AREA_SPAN_AFTER } style_area;
 typedef enum { STYLE_CURSOR_AUTO = 0, STYLE_CURSOR_DEFAULT,
                STYLE_CURSOR_POINTER, STYLE_CURSOR_TEXT, STYLE_CURSOR_MOVE,
                STYLE_CURSOR_NOT_ALLOWED, STYLE_CURSOR_WAIT,
@@ -252,6 +258,11 @@ typedef struct style_computed {
   style_color color, background_color;
   float opacity;
   uint8_t cursor;
+  uint8_t position_area; /* where a popover is beside the button that opened
+                            it: 0 none, else (across + 1) | (down + 1) << 3,
+                            each a style_area */
+  style_color accent_color; /* of checkboxes, radios and ranges; alpha 0:
+                               auto */
   uint8_t object_fit; /* pictures and videos in their box */
   const style_shadows *box_shadow; /* NULL: none */
   const style_transform *transform; /* NULL: none */
@@ -338,7 +349,8 @@ const style_computed *style_get(const style_engine *engine,
 
 /* ::before and ::after: their style, or NULL if the element has none (no
  * rule gives it `content`). */
-typedef enum { STYLE_BEFORE = 0, STYLE_AFTER, STYLE_PSEUDO_COUNT }
+typedef enum { STYLE_BEFORE = 0, STYLE_AFTER, STYLE_BACKDROP,
+               STYLE_PSEUDO_COUNT }
     style_pseudo;
 const style_computed *style_get_pseudo(const style_engine *engine,
                                        const dom_node *element,

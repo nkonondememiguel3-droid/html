@@ -16,12 +16,45 @@ static int cut_name(char *path) {
   return 1;
 }
 
+static os_find_fn g_find;
+static void *g_find_ud;
+
+void os_set_files(os_find_fn find, void *ud) {
+  g_find = find;
+  g_find_ud = ud;
+}
+
+/* 1: it is one of those not on disk, and *st says how it went. */
+static int read_inside(const char *path, size_t max, char **data, size_t *len,
+                       os_file_status *st) {
+  const char *from;
+  size_t n;
+  if (g_find == NULL || !g_find(g_find_ud, path, &from, &n))
+    return 0;
+  *st = OS_FILE_ERROR;
+  if (n > max)
+    return 1;
+  char *copy = ui_mem_malloc(n + 1);
+  *st = OS_FILE_NOMEM;
+  if (copy == NULL)
+    return 1;
+  memcpy(copy, from, n);
+  copy[n] = '\0';
+  *data = copy;
+  *len = n;
+  *st = OS_FILE_OK;
+  return 1;
+}
+
 #ifdef _WIN32
 
 os_file_status os_read_file(const char *path, size_t max, char **data,
                             size_t *len) {
+  os_file_status inside;
   *data = NULL;
   *len = 0;
+  if (read_inside(path, max, data, len, &inside))
+    return inside;
   int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, NULL,
                               0);
   if (n <= 0)
@@ -62,6 +95,10 @@ os_file_status os_read_file(const char *path, size_t max, char **data,
 }
 
 int os_file_exists(const char *path) {
+  const char *data;
+  size_t len;
+  if (g_find != NULL && g_find(g_find_ud, path, &data, &len))
+    return 1;
   wchar_t w[OS_PATH_MAX];
   if (MultiByteToWideChar(CP_UTF8, 0, path, -1, w, OS_PATH_MAX) == 0)
     return 0;
@@ -107,8 +144,11 @@ int os_list_folder(const char *path,
 
 os_file_status os_read_file(const char *path, size_t max, char **data,
                             size_t *len) {
+  os_file_status inside;
   *data = NULL;
   *len = 0;
+  if (read_inside(path, max, data, len, &inside))
+    return inside;
   /* (a pipe is refused below, but opening one would wait for its writer) */
   int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
   if (fd < 0)
@@ -146,6 +186,10 @@ os_file_status os_read_file(const char *path, size_t max, char **data,
 }
 
 int os_file_exists(const char *path) {
+  const char *data;
+  size_t len;
+  if (g_find != NULL && g_find(g_find_ud, path, &data, &len))
+    return 1;
   struct stat info;
   return stat(path, &info) == 0 && !S_ISDIR(info.st_mode);
 }
