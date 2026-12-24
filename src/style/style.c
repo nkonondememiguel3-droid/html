@@ -1138,6 +1138,165 @@ static void copy_prop(style_computed *to, const style_computed *from,
   }
 }
 
+static int same_length(const style_length *a, const style_length *b) {
+  return a->value == b->value && a->unit == b->unit && a->calc == b->calc;
+}
+
+static int same_color(const style_color *a, const style_color *b) {
+  return a->r == b->r && a->g == b->g && a->b == b->b && a->a == b->a;
+}
+
+/* Is a property the same in two styles? By its values: the padding between
+ * the fields of a struct holds anything, so memcmp would find differences
+ * that are none. */
+static int same_prop(const style_computed *a, const style_computed *b,
+                     css_prop p) {
+  int i;
+  switch (p) {
+  case CSS_PROP_DISPLAY: return a->display == b->display;
+  case CSS_PROP_POSITION: return a->position == b->position;
+  case CSS_PROP_BOX_SIZING: return a->box_sizing == b->box_sizing;
+  case CSS_PROP_VISIBILITY: return a->visibility == b->visibility;
+  case CSS_PROP_OVERFLOW_X: return a->overflow_x == b->overflow_x;
+  case CSS_PROP_OVERFLOW_Y: return a->overflow_y == b->overflow_y;
+  case CSS_PROP_WIDTH: return same_length(&a->width, &b->width);
+  case CSS_PROP_HEIGHT: return same_length(&a->height, &b->height);
+  case CSS_PROP_MIN_WIDTH: return same_length(&a->min_width, &b->min_width);
+  case CSS_PROP_MIN_HEIGHT: return same_length(&a->min_height, &b->min_height);
+  case CSS_PROP_MAX_WIDTH: return same_length(&a->max_width, &b->max_width);
+  case CSS_PROP_MAX_HEIGHT: return same_length(&a->max_height, &b->max_height);
+  case CSS_PROP_MARGIN_TOP:
+  case CSS_PROP_MARGIN_RIGHT:
+  case CSS_PROP_MARGIN_BOTTOM:
+  case CSS_PROP_MARGIN_LEFT:
+    i = p - CSS_PROP_MARGIN_TOP;
+    return same_length(&a->margin[i], &b->margin[i]);
+  case CSS_PROP_PADDING_TOP:
+  case CSS_PROP_PADDING_RIGHT:
+  case CSS_PROP_PADDING_BOTTOM:
+  case CSS_PROP_PADDING_LEFT:
+    i = p - CSS_PROP_PADDING_TOP;
+    return same_length(&a->padding[i], &b->padding[i]);
+  case CSS_PROP_TOP:
+  case CSS_PROP_RIGHT:
+  case CSS_PROP_BOTTOM:
+  case CSS_PROP_LEFT:
+    i = p - CSS_PROP_TOP;
+    return same_length(&a->inset[i], &b->inset[i]);
+  case CSS_PROP_BORDER_TOP_WIDTH:
+  case CSS_PROP_BORDER_RIGHT_WIDTH:
+  case CSS_PROP_BORDER_BOTTOM_WIDTH:
+  case CSS_PROP_BORDER_LEFT_WIDTH:
+    i = p - CSS_PROP_BORDER_TOP_WIDTH;
+    return a->border_width[i] == b->border_width[i];
+  case CSS_PROP_BORDER_TOP_STYLE:
+  case CSS_PROP_BORDER_RIGHT_STYLE:
+  case CSS_PROP_BORDER_BOTTOM_STYLE:
+  case CSS_PROP_BORDER_LEFT_STYLE:
+    i = p - CSS_PROP_BORDER_TOP_STYLE;
+    return a->border_style[i] == b->border_style[i];
+  case CSS_PROP_BORDER_TOP_COLOR:
+  case CSS_PROP_BORDER_RIGHT_COLOR:
+  case CSS_PROP_BORDER_BOTTOM_COLOR:
+  case CSS_PROP_BORDER_LEFT_COLOR:
+    i = p - CSS_PROP_BORDER_TOP_COLOR;
+    return same_color(&a->border_color[i], &b->border_color[i]);
+  case CSS_PROP_BORDER_TOP_LEFT_RADIUS:
+  case CSS_PROP_BORDER_TOP_RIGHT_RADIUS:
+  case CSS_PROP_BORDER_BOTTOM_RIGHT_RADIUS:
+  case CSS_PROP_BORDER_BOTTOM_LEFT_RADIUS:
+    i = p - CSS_PROP_BORDER_TOP_LEFT_RADIUS;
+    return same_length(&a->border_radius[i], &b->border_radius[i]) &&
+           same_length(&a->border_radius_y[i], &b->border_radius_y[i]);
+  case CSS_PROP_Z_INDEX:
+    return a->z_index == b->z_index && a->z_index_auto == b->z_index_auto;
+  case CSS_PROP_FLEX_DIRECTION: return a->flex_direction == b->flex_direction;
+  case CSS_PROP_FLEX_WRAP: return a->flex_wrap == b->flex_wrap;
+  case CSS_PROP_JUSTIFY_CONTENT:
+    return a->justify_content == b->justify_content;
+  case CSS_PROP_ALIGN_ITEMS: return a->align_items == b->align_items;
+  case CSS_PROP_ALIGN_SELF: return a->align_self == b->align_self;
+  case CSS_PROP_ALIGN_CONTENT: return a->align_content == b->align_content;
+  case CSS_PROP_FLEX_GROW: return a->flex_grow == b->flex_grow;
+  case CSS_PROP_FLEX_SHRINK: return a->flex_shrink == b->flex_shrink;
+  case CSS_PROP_FLEX_BASIS: return same_length(&a->flex_basis, &b->flex_basis);
+  case CSS_PROP_ROW_GAP: return same_length(&a->row_gap, &b->row_gap);
+  case CSS_PROP_COLUMN_GAP: return same_length(&a->column_gap, &b->column_gap);
+  case CSS_PROP_ORDER: return a->order == b->order;
+  case CSS_PROP_BOX_SHADOW: return a->box_shadow == b->box_shadow;
+  case CSS_PROP_CONTENT: return a->content == b->content;
+  case CSS_PROP_TRANSITION_PROPERTY:
+    return a->transition_property == b->transition_property;
+  case CSS_PROP_TRANSITION_DURATION:
+    return a->transition_duration == b->transition_duration;
+  case CSS_PROP_TRANSITION_TIMING_FUNCTION:
+    return a->transition_timing == b->transition_timing;
+  case CSS_PROP_TRANSITION_DELAY:
+    return a->transition_delay == b->transition_delay;
+  case CSS_PROP_ANIMATION_NAME:
+  case CSS_PROP_ANIMATION_DURATION:
+  case CSS_PROP_ANIMATION_TIMING_FUNCTION:
+  case CSS_PROP_ANIMATION_DELAY:
+  case CSS_PROP_ANIMATION_ITERATION_COUNT:
+  case CSS_PROP_ANIMATION_DIRECTION:
+  case CSS_PROP_ANIMATION_FILL_MODE:
+  case CSS_PROP_ANIMATION_PLAY_STATE:
+    i = p - CSS_PROP_ANIMATION_NAME;
+    return a->animation[i] == b->animation[i];
+  case CSS_PROP_TRANSFORM: return a->transform == b->transform;
+  case CSS_PROP_TRANSFORM_ORIGIN:
+    return same_length(&a->transform_origin[0], &b->transform_origin[0]) &&
+           same_length(&a->transform_origin[1], &b->transform_origin[1]);
+  case CSS_PROP_JUSTIFY_ITEMS: return a->justify_items == b->justify_items;
+  case CSS_PROP_JUSTIFY_SELF: return a->justify_self == b->justify_self;
+  case CSS_PROP_GRID_TEMPLATE_ROWS:
+    return a->grid_template_rows == b->grid_template_rows;
+  case CSS_PROP_GRID_TEMPLATE_COLUMNS:
+    return a->grid_template_columns == b->grid_template_columns;
+  case CSS_PROP_GRID_TEMPLATE_AREAS:
+    return a->grid_template_areas == b->grid_template_areas;
+  case CSS_PROP_GRID_AUTO_ROWS: return a->grid_auto_rows == b->grid_auto_rows;
+  case CSS_PROP_GRID_AUTO_COLUMNS:
+    return a->grid_auto_columns == b->grid_auto_columns;
+  case CSS_PROP_GRID_AUTO_FLOW: return a->grid_auto_flow == b->grid_auto_flow;
+  case CSS_PROP_GRID_ROW_START:
+  case CSS_PROP_GRID_COLUMN_START:
+  case CSS_PROP_GRID_ROW_END:
+  case CSS_PROP_GRID_COLUMN_END:
+    i = p - CSS_PROP_GRID_ROW_START;
+    return a->grid_line[i].name == b->grid_line[i].name &&
+           a->grid_line[i].number == b->grid_line[i].number &&
+           a->grid_line[i].span == b->grid_line[i].span;
+  case CSS_PROP_COLOR: return same_color(&a->color, &b->color);
+  case CSS_PROP_ACCENT_COLOR:
+    return same_color(&a->accent_color, &b->accent_color);
+  case CSS_PROP_BACKGROUND_COLOR:
+    return same_color(&a->background_color, &b->background_color);
+  case CSS_PROP_OPACITY: return a->opacity == b->opacity;
+  case CSS_PROP_CURSOR: return a->cursor == b->cursor;
+  case CSS_PROP_POSITION_AREA: return a->position_area == b->position_area;
+  case CSS_PROP_OBJECT_FIT: return a->object_fit == b->object_fit;
+  case CSS_PROP_FONT_FAMILY: return a->font_family == b->font_family;
+  case CSS_PROP_FONT_SIZE: return a->font_size == b->font_size;
+  case CSS_PROP_FONT_WEIGHT: return a->font_weight == b->font_weight;
+  case CSS_PROP_FONT_STYLE: return a->font_style == b->font_style;
+  case CSS_PROP_TEXT_ALIGN: return a->text_align == b->text_align;
+  case CSS_PROP_WHITE_SPACE: return a->white_space == b->white_space;
+  case CSS_PROP_DIRECTION: return a->direction == b->direction;
+  case CSS_PROP_TEXT_DECORATION_LINE:
+    return a->text_decoration == b->text_decoration;
+  case CSS_PROP_LINE_HEIGHT:
+    return same_length(&a->line_height, &b->line_height);
+  case CSS_PROP_LETTER_SPACING: return a->letter_spacing == b->letter_spacing;
+  case CSS_PROP_LIST_STYLE_TYPE:
+    return a->list_style_type == b->list_style_type;
+  case CSS_PROP_LIST_STYLE_POSITION:
+    return a->list_style_position == b->list_style_position;
+  case CSS_PROP_COUNT: break;
+  }
+  return 1;
+}
+
 /* --- grid values: everything they point to goes to the pool -------------- */
 
 static const char *grid_string(style_engine *e, const char *s) {
@@ -1719,32 +1878,43 @@ static int holds_items(const style_computed *c) {
                        c->display == STYLE_DISPLAY_INLINE_GRID);
 }
 
-/* Do two styles put everything in the same place? What only the painter
- * looks at may differ. (Padding can make equal styles look different, which
- * costs a layout and nothing else.) */
-static int same_layout(const style_computed *a, const style_computed *b) {
-  style_computed x = *a, y = *b;
-  style_computed *both[2] = {&x, &y};
-  static const style_color clear = {0, 0, 0, 0};
-  for (int i = 0; i < 2; ++i) {
-    style_computed *c = both[i];
-    c->color = c->background_color = c->accent_color = clear;
-    memset(c->border_color, 0, sizeof c->border_color);
-    memset(c->border_radius, 0, sizeof c->border_radius);
-    memset(c->border_radius_y, 0, sizeof c->border_radius_y);
-    memset(c->transform_origin, 0, sizeof c->transform_origin);
-    memset(c->animation, 0, sizeof c->animation);
-    /* having one or not makes a difference: boxes inside may hang on it */
-    static const style_transform some;
-    if (c->transform != NULL)
-      c->transform = &some;
-    c->opacity = 0;
-    c->box_shadow = NULL;
-    c->cursor = c->object_fit = 0;
-    c->transition_property = c->transition_duration = c->transition_timing =
-        c->transition_delay = NULL;
+/* Does it matter to the painter alone? */
+static int only_painted(css_prop p) {
+  switch (p) {
+  case CSS_PROP_COLOR:
+  case CSS_PROP_BACKGROUND_COLOR:
+  case CSS_PROP_ACCENT_COLOR:
+  case CSS_PROP_BORDER_TOP_COLOR:
+  case CSS_PROP_BORDER_RIGHT_COLOR:
+  case CSS_PROP_BORDER_BOTTOM_COLOR:
+  case CSS_PROP_BORDER_LEFT_COLOR:
+  case CSS_PROP_BORDER_TOP_LEFT_RADIUS:
+  case CSS_PROP_BORDER_TOP_RIGHT_RADIUS:
+  case CSS_PROP_BORDER_BOTTOM_RIGHT_RADIUS:
+  case CSS_PROP_BORDER_BOTTOM_LEFT_RADIUS:
+  case CSS_PROP_OPACITY:
+  case CSS_PROP_BOX_SHADOW:
+  case CSS_PROP_CURSOR:
+  case CSS_PROP_OBJECT_FIT:
+  case CSS_PROP_TRANSFORM_ORIGIN: return 1;
+  default:
+    /* nor do the ways to change matter, only what they change */
+    return p >= CSS_PROP_TRANSITION_PROPERTY &&
+           p <= CSS_PROP_ANIMATION_PLAY_STATE;
   }
-  return memcmp(&x, &y, sizeof x) == 0;
+}
+
+/* Do two styles put everything in the same place? What only the painter
+ * looks at may differ. */
+static int same_layout(const style_computed *a, const style_computed *b) {
+  /* having one or not makes a difference: boxes inside may hang on it */
+  if ((a->transform != NULL) != (b->transform != NULL))
+    return 0;
+  for (int p = 0; p < CSS_PROP_COUNT; ++p)
+    if (p != CSS_PROP_TRANSFORM && !only_painted((css_prop)p) &&
+        !same_prop(a, b, (css_prop)p))
+      return 0;
+  return 1;
 }
 
 /* --- keyframe animations -------------------------------------------------- */
@@ -2059,16 +2229,10 @@ int style_animating(const style_engine *e) {
 /* Are the inherited properties of two styles the same? */
 static int passes_on_the_same(const style_computed *a,
                               const style_computed *b) {
-  /* a style with nothing but those: padding can only make it differ */
-  style_computed x, y;
-  memset(&x, 0, sizeof x);
-  memset(&y, 0, sizeof y);
   for (int p = 0; p < CSS_PROP_COUNT; ++p)
-    if (css_prop_inherited((css_prop)p)) {
-      copy_prop(&x, a, (css_prop)p);
-      copy_prop(&y, b, (css_prop)p);
-    }
-  return memcmp(&x, &y, sizeof x) == 0;
+    if (css_prop_inherited((css_prop)p) && !same_prop(a, b, (css_prop)p))
+      return 0;
+  return 1;
 }
 
 /* Only time has passed: restyles the elements in transition, and what is

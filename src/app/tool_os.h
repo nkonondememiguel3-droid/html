@@ -27,7 +27,7 @@ void *tool_load_bytes(const char *data, size_t len, const char *symbol,
                       const char **why);
 /* Path of the running program. */
 int tool_self(char *out, size_t cap);
-/* The path without "..", links and the like. */
+/* The path without "..", links and the like, or a / at its end. */
 int tool_full_path(const char *path, char *out, size_t cap);
 /* fopen, by UTF-8 path. */
 FILE *tool_open(const char *path);

@@ -126,9 +126,14 @@ int tool_self(char *out, size_t cap) {
 
 int tool_full_path(const char *path, char *out, size_t cap) {
   wchar_t w[OS_PATH_MAX], full[OS_PATH_MAX];
-  return to_wide(path, w, OS_PATH_MAX) &&
-         _wfullpath(full, w, OS_PATH_MAX) != NULL &&
-         WideCharToMultiByte(CP_UTF8, 0, full, -1, out, (int)cap, NULL,
+  if (!to_wide(path, w, OS_PATH_MAX) ||
+      _wfullpath(full, w, OS_PATH_MAX) == NULL)
+    return 0;
+  /* it keeps a \ at the end, which only "C:\" needs */
+  size_t n = wcslen(full);
+  while (n > 3 && (full[n - 1] == L'\\' || full[n - 1] == L'/'))
+    full[--n] = L'\0';
+  return WideCharToMultiByte(CP_UTF8, 0, full, -1, out, (int)cap, NULL,
                              NULL) != 0;
 }
 

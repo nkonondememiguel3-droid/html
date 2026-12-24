@@ -211,6 +211,34 @@ UT_TEST(build_makes_one_program) {
   ui_mem_free(shot);
 }
 
+UT_TEST(a_folder_may_end_with_a_slash) {
+  char given[600], plain[512], full[512], program[600];
+  UT_ASSERT(tool_full_path(dir, plain, sizeof plain));
+  snprintf(given, sizeof given, "%s//", dir);
+  UT_ASSERT(tool_full_path(given, full, sizeof full));
+  UT_ASSERT_EQ_STR(plain, full);
+#ifdef _WIN32
+  snprintf(given, sizeof given, "%s\\", dir);
+  UT_ASSERT(tool_full_path(given, full, sizeof full));
+  UT_ASSERT_EQ_STR(plain, full);
+  UT_ASSERT(tool_full_path("C:\\", full, sizeof full));
+  UT_ASSERT_EQ_STR("C:\\", full);
+#endif
+  /* the program is called as the folder */
+  const char *argv[] = {HTMLUI, "build", given, NULL};
+  char *out;
+  const char *name = plain;
+  for (const char *c = plain; *c; ++c)
+    if (*c == '/' || *c == '\\')
+      name = c + 1;
+  snprintf(program, sizeof program, "%s/dist/%s" TOOL_PROGRAM_END, plain,
+           name);
+  UT_ASSERT(!os_file_exists(program)); /* moved away above */
+  UT_ASSERT_EQ_INT(0, tool_run(argv, &out));
+  ui_mem_free(out);
+  UT_ASSERT(os_file_exists(program));
+}
+
 UT_TEST(mistakes_are_told) {
   save("app.c", "int wrong(void) { return nothing_there; }\n");
   UT_ASSERT_EQ_INT(1, run(HTMLUI, "build", NULL));
@@ -232,7 +260,8 @@ int main(void) {
     return 1;
   static const ut_case cases[] = {
       UT_CASE(data_goes_over_by_name), UT_CASE(dev_goes_on_with_new_code),
-      UT_CASE(build_makes_one_program), UT_CASE(mistakes_are_told)};
+      UT_CASE(build_makes_one_program),
+      UT_CASE(a_folder_may_end_with_a_slash), UT_CASE(mistakes_are_told)};
   int rc = ut_run("tool", cases, UT_COUNT(cases));
   os_remove_tree(dir);
   return rc;
