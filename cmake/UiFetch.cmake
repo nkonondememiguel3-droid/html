@@ -13,16 +13,19 @@ function(ui_fetch_archive name)
   cmake_parse_arguments(A "" "URL;SHA256;FILE;SOURCE_SUBDIR" "" ${ARGN})
   set(file "${UI_DEPS_DIR}/${A_FILE}")
   set(ok FALSE)
+
   if(EXISTS "${file}")
     file(SHA256 "${file}" have)
     if(have STREQUAL A_SHA256)
       set(ok TRUE)
     endif()
   endif()
+
   foreach(attempt RANGE 1 5)
     if(ok)
       break()
     endif()
+
     message(STATUS "Downloading ${A_FILE} (attempt ${attempt})")
     file(DOWNLOAD "${A_URL}" "${file}.part" STATUS st TIMEOUT 600
          INACTIVITY_TIMEOUT 60)
