@@ -7,8 +7,7 @@
 # filled by hand when the network is down.
 include(FetchContent)
 
-set(UI_DEPS_DIR "${CMAKE_SOURCE_DIR}/.deps" CACHE PATH
-    "Where downloaded third-party archives are kept")
+set(UI_DEPS_DIR "${CMAKE_SOURCE_DIR}/.deps" CACHE PATH "Where downloaded third-party archives are kept")
 
 function(ui_fetch_archive name)
   cmake_parse_arguments(A "" "URL;SHA256;FILE;SOURCE_SUBDIR" "" ${ARGN})
@@ -47,8 +46,7 @@ function(ui_fetch_archive name)
   if(A_SOURCE_SUBDIR)
     set(extra SOURCE_SUBDIR ${A_SOURCE_SUBDIR})
   endif()
-  FetchContent_Declare(${name} URL "${file}" URL_HASH SHA256=${A_SHA256}
-                       DOWNLOAD_EXTRACT_TIMESTAMP TRUE ${extra} SYSTEM)
+  FetchContent_Declare(${name} URL "${file}" URL_HASH SHA256=${A_SHA256} DOWNLOAD_EXTRACT_TIMESTAMP TRUE ${extra} SYSTEM)
 endfunction()
 
 # ui_fetch_file(<var> URL <url> SHA256 <hash> FILE <file name>)
@@ -85,8 +83,7 @@ function(ui_fetch_file var)
     file(REMOVE "${file}.part")
   endforeach()
   if(NOT ok)
-    message(FATAL_ERROR "Could not download ${A_URL}. Put the file at "
-            "${file} (SHA-256 ${A_SHA256}) and configure again.")
+    message(FATAL_ERROR "Could not download ${A_URL}. Put the file at " "${file} (SHA-256 ${A_SHA256}) and configure again.")
   endif()
   set(${var} "${UI_DEPS_DIR}" PARENT_SCOPE)
 endfunction()
