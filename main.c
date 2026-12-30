@@ -15,20 +15,20 @@ main (int argc, char **argv)
 {
     static const char snippet[] = "<div>Hello, world!</div>\n";
 
-    dom_document *doc = nullptr;
-    dom_status st = argc > 1 ? dom_load_file (argv[1], &doc)
-                             : dom_parse (snippet, strlen (snippet), &doc);
+    domDocument *doc = nullptr;
+    domStatus st = argc > 1 ? domLoadFile (argv[1], &doc)
+                             : domParse (snippet, strlen (snippet), &doc);
     if (st == DOM_OK)
-        st = dom_serialize (dom_root (doc), write_stdout, NULL);
+        st = domSerialize (domRoot (doc), write_stdout, NULL);
 
     if (st == DOM_OK && (fputc ('\n', stdout) == EOF || fflush (stdout) != 0))
         st = DOM_ERR_IO;
 
     if (st != DOM_OK)
         fprintf (stderr, "html: %s%s%s\n", argc > 1 ? argv[1] : "",
-                 argc > 1 ? ": " : "", dom_status_str (st));
+                 argc > 1 ? ": " : "", domStatusStr (st));
 
-    dom_destroy (doc);
+    domDestroy (doc);
     return st == DOM_OK ? 0 : 1;
 }
 

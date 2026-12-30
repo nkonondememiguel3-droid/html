@@ -4,7 +4,7 @@ include(FetchContent)
 FetchContent_Declare(
   vmbla
   GIT_REPOSITORY "https://github.com/nkonondememiguel3-droid/virtual-memory-backed-linear-arena.git"
-  GIT_TAG main
+  GIT_TAG ac6929ba75076bb929b2baceb2179517d65fb684
   GIT_SHALLOW TRUE
 )
 FetchContent_MakeAvailable(vmbla)

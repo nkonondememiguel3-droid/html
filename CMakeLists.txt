@@ -14,10 +14,7 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 find_package(Vulkan REQUIRED COMPONENTS glslc)
 
-# The allocator hook (ui_mem.h) every library goes through
 add_subdirectory(src/core)
-
-# Document tree (lexbor wrapped, never exposed)
 add_subdirectory(src/dom)
 
 # CSS parsing, selectors and the cascade
@@ -51,7 +48,7 @@ add_subdirectory(src/dom)
 
 # Command-line tool: parse an HTML file and print it back.
 add_executable(${PROJECT_NAME} main.c)
-# ui_target_defaults(${PROJECT_NAME})
+ui_target_defaults(${PROJECT_NAME})
 # ui_executable_runtime(${PROJECT_NAME})
 target_link_libraries(${PROJECT_NAME} PRIVATE ui_dom)
 

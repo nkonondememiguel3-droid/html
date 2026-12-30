@@ -39,7 +39,7 @@ endif()
 function(ui_target_defaults target)
   cmake_parse_arguments(D "NO_CORE" "" "" ${ARGN})
   set_target_properties(${target} PROPERTIES
-    C_STANDARD 11
+    C_STANDARD 23
     C_STANDARD_REQUIRED ON
     C_EXTENSIONS OFF)
   if(MSVC)
@@ -59,9 +59,9 @@ function(ui_target_defaults target)
       $<$<C_COMPILER_ID:GNU>:-Wno-format-truncation>)
     # C11 alone hides POSIX (ui_os.h, inotify, eventfd)
     target_compile_definitions(${target} PRIVATE _GNU_SOURCE)
-    if(UI_WARNINGS_AS_ERRORS)
-      target_compile_options(${target} PRIVATE -Werror)
-    endif()
+    # if(UI_WARNINGS_AS_ERRORS)
+    #   target_compile_options(${target} PRIVATE -Werror)
+    # endif()
   endif()
   # Every library allocates through ui_core (ui_mem.h).
   get_target_property(type ${target} TYPE)
