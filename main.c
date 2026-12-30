@@ -4,7 +4,7 @@
 #include <string.h>
 
 static int
-write_stdout (const char data[static 1], size_t len,
+write_stdout (const char *data, size_t len,
               __attribute__ ((unused)) void *userdata)
 {
     return fwrite (data, 1, len, stdout) == len ? 0 : -1;
@@ -13,7 +13,7 @@ write_stdout (const char data[static 1], size_t len,
 int
 main (int argc, char **argv)
 {
-    static const char snippet[] = "<div>Hello, world!</div>\n";
+    static constexpr char snippet[] = "<div>Hello, world!</div>\n";
 
     domDocument *doc = nullptr;
     domStatus st = argc > 1 ? domLoadFile (argv[1], &doc)
